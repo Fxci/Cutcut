@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Local configs & outputs
+cutcut.toml
+output/
+demo/
+clips/
+*.dem
+*.mp4
+*.mkv
+*.mov
+*.wav
+*.log

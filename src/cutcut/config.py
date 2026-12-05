@@ -1,0 +1,193 @@
+"""Configuration schema and TOML loader for Cutcut."""
+
+from __future__ import annotations
+
+import tomllib
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class HighlightRulesConfig(BaseModel):
+    """Rules controlling how CS2 highlights are detected and clustered."""
+
+    min_kills_per_round: int = Field(default=3, ge=1, le=5)
+    include_clutches: bool = True
+    min_clutch_vs: int = Field(default=2, ge=1, le=5)
+    include_fast_2k: bool = False
+    fast_2k_window_sec: float = Field(default=2.5, gt=0.0)
+    max_kill_gap_sec: float = Field(default=12.0, gt=0.0)
+    pre_roll_sec: float = Field(default=3.5, ge=0.0)
+    post_roll_sec: float = Field(default=2.5, ge=0.0)
+    skip_warmup: bool = True
+    ignore_teamkills: bool = True
+    sort_by: Literal["chronological", "score"] = "chronological"
+    max_clips: int | None = Field(default=None, ge=1)
+
+
+class CS2Config(BaseModel):
+    """Settings for launching and automating CS2 demo playback via -netconport."""
+
+    exe_path: str = (
+        r"C:\Program Files (x86)\Steam\steamapps\common\Counter-Strike Global Offensive"
+        r"\game\bin\win64\cs2.exe"
+    )
+    csgo_dir: str = (
+        r"C:\Program Files (x86)\Steam\steamapps\common\Counter-Strike Global Offensive"
+        r"\game\csgo"
+    )
+    netcon_host: str = "127.0.0.1"
+    netcon_port: int = Field(default=2121, ge=1024, le=65535)
+    launch_args: list[str] = Field(
+        default_factory=lambda: [
+            "-insecure",
+            "-novid",
+            "-sw",
+            "-w",
+            "1920",
+            "-h",
+            "1080",
+            "+developer",
+            "1",
+        ]
+    )
+    auto_launch: bool = True
+    hide_hud: bool = False
+    disable_xray: bool = True
+    mute_chat: bool = True
+    seek_buffer_sec: float = Field(default=3.0, ge=0.0)
+    seek_wait_sec: float = Field(default=2.5, ge=0.0)
+    demo_load_wait_sec: float = Field(default=12.0, ge=0.0)
+    netcon_connect_timeout_sec: float = Field(default=60.0, ge=2.0)
+    tick_poll_interval_sec: float = Field(default=0.15, ge=0.05)
+    spec_command_template: str = 'spec_player "{player_name}"'
+    extra_console_commands: list[str] = Field(default_factory=list)
+
+
+class OBSConfig(BaseModel):
+    """Settings for controlling OBS Studio via built-in obs-websocket v5."""
+
+    host: str = "127.0.0.1"
+    port: int = Field(default=4455, ge=1, le=65535)
+    password: str = ""
+    timeout_sec: float = Field(default=5.0, ge=1.0)
+    post_stop_settle_sec: float = Field(default=1.0, ge=0.0)
+    recording_dir: str | None = None
+
+
+class RenderConfig(BaseModel):
+    """Settings for FFmpeg clip trimming and final native compilation export."""
+
+    ffmpeg_path: str = "ffmpeg"
+    ffprobe_path: str = "ffprobe"
+    encoder: Literal[
+        "auto", "h264_nvenc", "hevc_nvenc", "av1_nvenc", "libx264", "copy"
+    ] = "auto"
+    nvenc_preset: str = "p6"
+    cq: int = Field(default=19, ge=0, le=51)
+    crf: int = Field(default=18, ge=0, le=51)
+    audio_codec: str = "aac"
+    audio_bitrate: str = "256k"
+    fps: int | None = Field(default=60, ge=1)
+    crossfade_sec: float = Field(default=0.0, ge=0.0, le=2.0)
+    trim_head_sec: float = Field(default=0.0, ge=0.0)
+    normalize_audio: bool = False
+    keep_raw_clips: bool = True
+
+
+class CutcutConfig(BaseModel):
+    """Root application configuration."""
+
+    workspace_dir: str = "output"
+    highlight: HighlightRulesConfig = Field(default_factory=HighlightRulesConfig)
+    cs2: CS2Config = Field(default_factory=CS2Config)
+    obs: OBSConfig = Field(default_factory=OBSConfig)
+    render: RenderConfig = Field(default_factory=RenderConfig)
+
+    @classmethod
+    def load(cls, path: str | Path | None = None) -> CutcutConfig:
+        """Load configuration from TOML file, falling back to defaults."""
+        if path is None:
+            default_path = Path("cutcut.toml")
+            if default_path.exists():
+                path = default_path
+            else:
+                return cls()
+
+        cfg_path = Path(path)
+        if not cfg_path.exists():
+            raise FileNotFoundError(f"Config file not found: {cfg_path}")
+
+        raw = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+        return cls.model_validate(raw)
+
+
+EXAMPLE_TOML = """# Cutcut v1 Configuration (CS2 .dem -> OBS -> FFmpeg NVENC)
+workspace_dir = "output"
+
+[highlight]
+# 单局至少多少杀才计入高光（默认 3K / 4K / ACE）
+min_kills_per_round = 3
+# 是否把 1vN 残局获胜也计入高光（即使该回合击杀数低于 min_kills_per_round）
+include_clutches = true
+min_clutch_vs = 2
+# 是否把极速双杀（2.5秒内 2K）也计入高光
+include_fast_2k = false
+fast_2k_window_sec = 2.5
+# 同一回合两次击杀间隔超过多少秒时，拆成两段紧凑镜头跳过跑图时间
+max_kill_gap_sec = 12.0
+# 首杀前摇 & 尾杀收尾（秒）
+pre_roll_sec = 3.5
+post_roll_sec = 2.5
+skip_warmup = true
+ignore_teamkills = true
+# 排序方式: "chronological"（按回合顺序）或 "score"（按精彩度评分降序）
+sort_by = "chronological"
+
+[cs2]
+exe_path = 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\Counter-Strike Global Offensive\\game\\bin\\win64\\cs2.exe'
+csgo_dir = 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\Counter-Strike Global Offensive\\game\\csgo'
+netcon_host = "127.0.0.1"
+netcon_port = 2121
+launch_args = ["-insecure", "-novid", "-sw", "-w", "1920", "-h", "1080", "+developer", "1"]
+auto_launch = true
+# v1 默认保留原生 HUD，设为 true 可只留击杀提示 (cl_draw_only_deathnotices 1)
+hide_hud = false
+# 回放默认关闭透视红框，观感更贴近实战第一视角
+disable_xray = true
+mute_chat = true
+# 跳转 tick 时额外提前的缓冲秒数，确保画面/贴图稳定后再开录
+seek_buffer_sec = 3.0
+seek_wait_sec = 2.5
+demo_load_wait_sec = 12.0
+spec_command_template = 'spec_player "{player_name}"'
+extra_console_commands = []
+
+[obs]
+host = "127.0.0.1"
+port = 4455
+password = ""
+timeout_sec = 5.0
+post_stop_settle_sec = 1.0
+# 可选：指定 OBS 录制输出目录；留空则使用 OBS 当前默认目录
+# recording_dir = 'D:\\Play\\Cutcut\\output\\raw_clips'
+
+[render]
+ffmpeg_path = "ffmpeg"
+ffprobe_path = "ffprobe"
+# "auto" 会自动检测 RTX 显卡的 h264_nvenc，否则降级到 libx264
+# 可选: "auto", "h264_nvenc", "hevc_nvenc", "av1_nvenc", "libx264", "copy"
+encoder = "auto"
+nvenc_preset = "p6"
+cq = 19
+crf = 18
+audio_codec = "aac"
+audio_bitrate = "256k"
+fps = 60
+# 片段间转场秒数，0.0 表示原生硬切；可设 0.25 做轻微音画交叉淡化
+crossfade_sec = 0.0
+trim_head_sec = 0.0
+normalize_audio = false
+keep_raw_clips = true
+"""
