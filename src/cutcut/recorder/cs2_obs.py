@@ -1,0 +1,294 @@
+"""CS2 (-netconport) + OBS Studio (obs-websocket v5) automated clip recorder."""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import shutil
+import socket
+import subprocess
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+from cutcut.config import CS2Config, OBSConfig
+from cutcut.models import HighlightClip, TimelinePlan
+from cutcut.recorder.base import RecorderBackend
+from cutcut.recorder.netcon import CS2NetconClient
+from cutcut.recorder.obs import OBSClientProtocol, OBSRecorderClient
+
+logger = logging.getLogger(__name__)
+
+STAGED_DEMO_NAME = "_cutcut_active.dem"
+
+
+def _is_port_open(host: str, port: int, timeout: float = 0.5) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        return sock.connect_ex((host, port)) == 0
+
+
+def _sanitize_console_arg(value: str) -> str:
+    return value.replace('"', "").replace(";", "").replace("\n", "").replace("\r", "").strip()
+
+
+class CS2OBSRecorder(RecorderBackend):
+    """Controls CS2 demo playback via TCP netcon and records clips with OBS."""
+
+    def __init__(
+        self,
+        cs2_config: CS2Config,
+        obs_config: OBSConfig,
+        *,
+        netcon_factory: Callable[[], CS2NetconClient] | None = None,
+        obs_factory: Callable[[], OBSClientProtocol] | None = None,
+        on_clip_progress: Callable[[int, int, HighlightClip, str], None] | None = None,
+    ) -> None:
+        self.cs2_config = cs2_config
+        self.obs_config = obs_config
+        self._netcon_factory = netcon_factory or (
+            lambda: CS2NetconClient(
+                host=cs2_config.netcon_host,
+                port=cs2_config.netcon_port,
+            )
+        )
+        self._obs_factory = obs_factory or (lambda: OBSRecorderClient(obs_config))
+        self._on_clip_progress = on_clip_progress
+        self._cs2_proc: subprocess.Popen[bytes] | None = None
+
+    def build_setup_commands(self, demo_play_arg: str) -> list[str]:
+        """Return console commands executed right after loading a demo."""
+        cmds = [f'playdemo "{demo_play_arg}"']
+        if self.cs2_config.disable_xray:
+            cmds.append("spec_show_xray 0")
+        if self.cs2_config.hide_hud:
+            cmds.append("cl_draw_only_deathnotices 1")
+        else:
+            cmds.append("cl_draw_only_deathnotices 0")
+        if self.cs2_config.mute_chat:
+            cmds.append("tv_nochat 1")
+        cmds.extend(self.cs2_config.extra_console_commands)
+        return cmds
+
+    def build_clip_commands(self, clip: HighlightClip, tickrate: float) -> tuple[int, list[str]]:
+        """Compute seek tick and CS2 commands needed to frame a single highlight clip."""
+        buffer_ticks = round(self.cs2_config.seek_buffer_sec * tickrate)
+        seek_tick = max(0, clip.start_tick - buffer_ticks)
+        safe_name = _sanitize_console_arg(clip.player_name)
+        spec_cmd = self.cs2_config.spec_command_template.format(
+            player_name=safe_name,
+            player_steamid=clip.player_steamid,
+        )
+        commands = [
+            "demo_pause",
+            f"demo_gototick {seek_tick}",
+            "spec_mode 4",
+            spec_cmd,
+        ]
+        return seek_tick, commands
+
+    def _stage_demo_if_needed(self, demo_path: Path) -> tuple[str, Path | None]:
+        """Stage external `.dem` files into CS2's `game/csgo/` dir for reliable `playdemo`."""
+        csgo_dir = Path(self.cs2_config.csgo_dir)
+        if not csgo_dir.exists():
+            return str(demo_path), None
+
+        resolved_demo = demo_path.resolve()
+        resolved_csgo = csgo_dir.resolve()
+        try:
+            rel = resolved_demo.relative_to(resolved_csgo)
+            if rel.as_posix().isascii() and " " not in rel.as_posix():
+                return rel.as_posix(), None
+        except ValueError:
+            pass
+
+        staged_path = resolved_csgo / STAGED_DEMO_NAME
+        shutil.copy2(resolved_demo, staged_path)
+        return STAGED_DEMO_NAME, staged_path
+
+    def _ensure_cs2_running(self) -> None:
+        if not self.cs2_config.auto_launch:
+            return
+
+        if _is_port_open(self.cs2_config.netcon_host, self.cs2_config.netcon_port):
+            logger.info(
+                "Attached to existing CS2 netcon on %s:%s",
+                self.cs2_config.netcon_host,
+                self.cs2_config.netcon_port,
+            )
+            return
+
+        exe = Path(self.cs2_config.exe_path)
+        if not exe.exists():
+            raise FileNotFoundError(
+                f"CS2 executable not found at: {exe}\n"
+                "Please update [cs2].exe_path in cutcut.toml."
+            )
+
+        cmd = [
+            str(exe),
+            *self.cs2_config.launch_args,
+            "-netconport",
+            str(self.cs2_config.netcon_port),
+        ]
+        logger.info("Launching CS2: %s", " ".join(cmd))
+        self._cs2_proc = subprocess.Popen(cmd)
+
+    def record_plan(
+        self,
+        plan: TimelinePlan,
+        output_dir: str | Path,
+        *,
+        dry_run: bool = False,
+    ) -> TimelinePlan:
+        selected = plan.selected_clips
+        out_dir = Path(output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        if not selected:
+            return plan
+
+        if dry_run:
+            return self._dry_run(plan, selected, out_dir)
+
+        demo_path = Path(plan.demo_path)
+        if not demo_path.exists():
+            raise FileNotFoundError(f"Demo file not found: {demo_path}")
+
+        staged_cleanup: Path | None = None
+        netcon = self._netcon_factory()
+        obs = self._obs_factory()
+
+        try:
+            demo_play_arg, staged_cleanup = self._stage_demo_if_needed(demo_path)
+            self._ensure_cs2_running()
+
+            netcon.connect(retry_timeout_sec=self.cs2_config.netcon_connect_timeout_sec)
+            obs.connect()
+
+            target_rec_dir = (
+                Path(self.obs_config.recording_dir)
+                if self.obs_config.recording_dir
+                else out_dir
+            )
+            obs.set_record_directory(target_rec_dir)
+
+            setup_cmds = self.build_setup_commands(demo_play_arg)
+            netcon.send(setup_cmds[0])  # playdemo
+            time.sleep(self.cs2_config.demo_load_wait_sec)
+            for cmd in setup_cmds[1:]:
+                netcon.send(cmd)
+                time.sleep(0.05)
+
+            total = len(selected)
+            for idx, clip in enumerate(selected, start=1):
+                self._notify(idx, total, clip, "seeking")
+                seek_tick, clip_cmds = self.build_clip_commands(clip, plan.tickrate)
+
+                netcon.send(clip_cmds[0])  # demo_pause
+                time.sleep(0.1)
+                netcon.send(clip_cmds[1])  # demo_gototick
+                time.sleep(self.cs2_config.seek_wait_sec)
+
+                for cmd in clip_cmds[2:]:  # spec_mode & spec_player
+                    netcon.send(cmd)
+                    time.sleep(0.1)
+
+                observed_start = netcon.get_current_tick()
+                actual_start_tick = observed_start if observed_start is not None else seek_tick
+
+                self._notify(idx, total, clip, "recording")
+                obs.start_record()
+                netcon.send("demo_resume")
+
+                expected_sec = max(
+                    0.5,
+                    (clip.end_tick - actual_start_tick) / max(plan.tickrate, 1.0),
+                )
+                netcon.wait_for_tick(
+                    clip.end_tick,
+                    fallback_duration_sec=expected_sec,
+                    poll_interval_sec=self.cs2_config.tick_poll_interval_sec,
+                )
+
+                netcon.send("demo_pause")
+                raw_path = obs.stop_record()
+
+                clip.recorded_path = self._relocate_recording(raw_path, out_dir, clip.clip_id)
+                clip.trim_start_sec = round(
+                    max(0.0, (clip.start_tick - actual_start_tick) / max(plan.tickrate, 1.0)),
+                    3,
+                )
+                self._notify(idx, total, clip, "done")
+
+        finally:
+            with contextlib.suppress(Exception):
+                obs.close()
+            with contextlib.suppress(Exception):
+                netcon.close()
+            if staged_cleanup is not None and staged_cleanup.exists():
+                with contextlib.suppress(OSError):
+                    staged_cleanup.unlink()
+
+        return plan
+
+    def _dry_run(
+        self,
+        plan: TimelinePlan,
+        selected: list[HighlightClip],
+        out_dir: Path,
+    ) -> TimelinePlan:
+        """Simulate recording without CS2/OBS, writing a human-readable script."""
+        lines: list[str] = [
+            "# Cutcut Dry-Run Recording Script",
+            f"# Demo: {plan.demo_path} (map={plan.map_name}, tickrate={plan.tickrate})",
+            "",
+            "## Setup Commands",
+        ]
+        for cmd in self.build_setup_commands(Path(plan.demo_path).name):
+            lines.append(f"CS2> {cmd}")
+        lines.append("")
+
+        for idx, clip in enumerate(selected, start=1):
+            seek_tick, clip_cmds = self.build_clip_commands(clip, plan.tickrate)
+            trim_sec = round(max(0.0, (clip.start_tick - seek_tick) / max(plan.tickrate, 1.0)), 3)
+            lines.append(
+                f"## Clip {idx}/{len(selected)}: {clip.title} "
+                f"(ticks {clip.start_tick}..{clip.end_tick}, {clip.duration_sec}s)"
+            )
+            for cmd in clip_cmds:
+                lines.append(f"CS2> {cmd}")
+            lines.append("OBS> StartRecord")
+            lines.append("CS2> demo_resume")
+            est_sec = clip.duration_sec + trim_sec
+            lines.append(f"WAIT> until tick >= {clip.end_tick} (~{est_sec:.2f}s)")
+            lines.append("CS2> demo_pause")
+            lines.append("OBS> StopRecord")
+            lines.append("")
+
+            clip.recorded_path = str(out_dir / f"{clip.clip_id}.mp4")
+            clip.trim_start_sec = trim_sec
+            self._notify(idx, len(selected), clip, "dry-run")
+
+        script_path = out_dir / "recording_dry_run.txt"
+        script_path.write_text("\n".join(lines), encoding="utf-8")
+        return plan
+
+    def _relocate_recording(self, raw_path: str, out_dir: Path, clip_id: str) -> str:
+        if not raw_path:
+            return str(out_dir / f"{clip_id}.mp4")
+        src = Path(raw_path)
+        if not src.exists():
+            return raw_path
+        dest = out_dir / f"{clip_id}{src.suffix or '.mp4'}"
+        if src.resolve() == dest.resolve():
+            return str(dest)
+        try:
+            shutil.move(str(src), str(dest))
+            return str(dest)
+        except OSError:
+            return str(src)
+
+    def _notify(self, index: int, total: int, clip: HighlightClip, stage: str) -> None:
+        if self._on_clip_progress is not None:
+            self._on_clip_progress(index, total, clip, stage)

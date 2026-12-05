@@ -1,0 +1,168 @@
+"""TCP client for CS2's built-in -netconport developer console."""
+
+from __future__ import annotations
+
+import re
+import socket
+import time
+from typing import Self
+
+# Matches common CS2 `demo_info` outputs such as:
+#   "Currently playing demo.dem at tick 12345 / 98765"
+#   "tick: 12345"
+#   "Tick 12345"
+_TICK_PATTERNS = (
+    re.compile(r"at\s+tick\s+(\d+)", re.IGNORECASE),
+    re.compile(r"current\s+tick\s*[:=]?\s*(\d+)", re.IGNORECASE),
+    re.compile(r"\btick\s*[:=]\s*(\d+)", re.IGNORECASE),
+    re.compile(r"\btick\s+(\d+)\s*/\s*\d+", re.IGNORECASE),
+)
+
+
+def parse_tick_from_console(output: str) -> int | None:
+    """Extract the latest demo tick number reported by CS2 console output."""
+    matches: list[int] = []
+    for pattern in _TICK_PATTERNS:
+        for found in pattern.findall(output):
+            try:
+                matches.append(int(found))
+            except ValueError:
+                continue
+    return matches[-1] if matches else None
+
+
+class CS2NetconClient:
+    """Synchronous TCP client for sending commands and reading console output from CS2."""
+
+    def __init__(self, host: str = "127.0.0.1", port: int = 2121, timeout: float = 2.0) -> None:
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+        self._sock: socket.socket | None = None
+
+    @property
+    def connected(self) -> bool:
+        return self._sock is not None
+
+    def connect(self, retry_timeout_sec: float = 30.0, retry_interval_sec: float = 0.5) -> None:
+        """Connect to CS2 netcon TCP server, retrying until CS2 finishes starting."""
+        deadline = time.monotonic() + retry_timeout_sec
+        last_err: Exception | None = None
+
+        while True:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(self.timeout)
+            try:
+                sock.connect((self.host, self.port))
+                self._sock = sock
+                return
+            except OSError as exc:
+                sock.close()
+                last_err = exc
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Could not connect to CS2 netcon at {self.host}:{self.port} "
+                        f"within {retry_timeout_sec:.1f}s. "
+                        f"Ensure CS2 was launched with `-netconport {self.port}`."
+                    ) from last_err
+                time.sleep(retry_interval_sec)
+
+    def close(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            finally:
+                self._sock = None
+
+    def __enter__(self) -> Self:
+        self.connect()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def send(self, command: str) -> None:
+        """Send a single console command to CS2."""
+        if self._sock is None:
+            raise RuntimeError("CS2NetconClient is not connected.")
+        payload = (command.strip() + "\n").encode("utf-8")
+        self._sock.sendall(payload)
+
+    def read_available(self, wait_sec: float = 0.15) -> str:
+        """Drain any pending output currently buffered on the TCP socket."""
+        if self._sock is None:
+            raise RuntimeError("CS2NetconClient is not connected.")
+
+        chunks: list[bytes] = []
+        end_time = time.monotonic() + wait_sec
+        prev_timeout = self._sock.gettimeout()
+        try:
+            while True:
+                remaining = end_time - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._sock.settimeout(min(0.05, remaining))
+                try:
+                    data = self._sock.recv(4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+                except TimeoutError:
+                    if chunks:
+                        break
+                except OSError:
+                    break
+        finally:
+            self._sock.settimeout(prev_timeout)
+
+        return b"".join(chunks).decode("utf-8", errors="replace")
+
+    def query(self, command: str, wait_sec: float = 0.25) -> str:
+        """Drain stale output, send command, and collect its console response."""
+        self.read_available(wait_sec=0.02)
+        self.send(command)
+        return self.read_available(wait_sec=wait_sec)
+
+    def get_current_tick(self, wait_sec: float = 0.2) -> int | None:
+        """Ask CS2 for the active demo tick via `demo_info`."""
+        response = self.query("demo_info", wait_sec=wait_sec)
+        return parse_tick_from_console(response)
+
+    def wait_for_tick(
+        self,
+        target_tick: int,
+        *,
+        fallback_duration_sec: float,
+        poll_interval_sec: float = 0.15,
+        timeout_margin_sec: float = 10.0,
+    ) -> int | None:
+        """Wait until demo reaches `target_tick`, falling back to wall-clock duration.
+
+        If CS2 replies to `demo_info` with parseable tick numbers, we stop as soon
+        as `current_tick >= target_tick`. Otherwise we sleep for `fallback_duration_sec`
+        so recording stays robust across CS2 console output changes.
+        """
+        start = time.monotonic()
+        hard_deadline = start + max(fallback_duration_sec, 1.0) + timeout_margin_sec
+        fallback_deadline = start + max(fallback_duration_sec, 0.1)
+
+        observed_valid_tick = False
+        last_tick: int | None = None
+
+        while True:
+            now = time.monotonic()
+            if now >= hard_deadline:
+                return last_tick
+
+            tick = self.get_current_tick(wait_sec=min(0.15, poll_interval_sec))
+            if tick is not None:
+                observed_valid_tick = True
+                last_tick = tick
+                if tick >= target_tick:
+                    return tick
+            elif not observed_valid_tick and now >= fallback_deadline:
+                return None
+
+            sleep_for = min(poll_interval_sec, max(0.0, hard_deadline - time.monotonic()))
+            if sleep_for > 0:
+                time.sleep(sleep_for)
