@@ -37,6 +37,7 @@ class CS2Config(BaseModel):
         r"C:\Program Files (x86)\Steam\steamapps\common\Counter-Strike Global Offensive"
         r"\game\csgo"
     )
+    region: Literal["perfectworld", "worldwide", ""] = "perfectworld"
     netcon_host: str = "127.0.0.1"
     netcon_port: int = Field(default=2121, ge=1024, le=65535)
     launch_args: list[str] = Field(
@@ -54,11 +55,15 @@ class CS2Config(BaseModel):
     )
     auto_launch: bool = True
     hide_hud: bool = False
+    hide_demoui: bool = True
     disable_xray: bool = True
+    disable_autodirector: bool = True
     mute_chat: bool = True
+    spec_mode: int = Field(default=1, ge=0, le=7)
     seek_buffer_sec: float = Field(default=3.0, ge=0.0)
     seek_wait_sec: float = Field(default=2.5, ge=0.0)
     demo_load_wait_sec: float = Field(default=12.0, ge=0.0)
+    demo_ready_timeout_sec: float = Field(default=45.0, ge=1.0)
     netcon_connect_timeout_sec: float = Field(default=60.0, ge=2.0)
     tick_poll_interval_sec: float = Field(default=0.15, ge=0.05)
     spec_command_template: str = 'spec_player "{player_name}"'
@@ -148,19 +153,29 @@ sort_by = "chronological"
 [cs2]
 exe_path = 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\Counter-Strike Global Offensive\\game\\bin\\win64\\cs2.exe'
 csgo_dir = 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\Counter-Strike Global Offensive\\game\\csgo'
+# 启动区服："perfectworld"（国服 -perfectworld） / "worldwide"（国际服 -worldwide） / ""（不指定）
+region = "perfectworld"
 netcon_host = "127.0.0.1"
 netcon_port = 2121
 launch_args = ["-insecure", "-novid", "-sw", "-w", "1920", "-h", "1080", "+developer", "1"]
 auto_launch = true
 # v1 默认保留原生 HUD，设为 true 可只留击杀提示 (cl_draw_only_deathnotices 1)
 hide_hud = false
+# 自动隐藏底部 demoui 播放进度条与鼠标指针
+hide_demoui = true
 # 回放默认关闭透视红框，观感更贴近实战第一视角
 disable_xray = true
+# 关闭自动导播，避免镜头抢夺或漂移
+disable_autodirector = true
 mute_chat = true
-# 跳转 tick 时额外提前的缓冲秒数，确保画面/贴图稳定后再开录
+# CS2 观战模式：1 = 第一人称主视角 (In-Eye)，3 = 第三人称，4 = 自由视角
+spec_mode = 1
+# 跳转 tick 时额外提前的缓冲秒数，确保画面/贴图与视角切换稳定后再开录
 seek_buffer_sec = 3.0
 seek_wait_sec = 2.5
 demo_load_wait_sec = 12.0
+demo_ready_timeout_sec = 45.0
+# 支持占位符: {player_name}, {player_steamid}, {player_accountid}, {player_slot}
 spec_command_template = 'spec_player "{player_name}"'
 extra_console_commands = []
 

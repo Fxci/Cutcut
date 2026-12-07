@@ -20,6 +20,7 @@ from cutcut.recorder.obs import OBSClientProtocol, OBSRecorderClient
 logger = logging.getLogger(__name__)
 
 STAGED_DEMO_NAME = "_cutcut_active.dem"
+STEAMID64_BASE = 76561197960265728
 
 
 def _is_port_open(host: str, port: int, timeout: float = 0.5) -> bool:
@@ -30,6 +31,16 @@ def _is_port_open(host: str, port: int, timeout: float = 0.5) -> bool:
 
 def _sanitize_console_arg(value: str) -> str:
     return value.replace('"', "").replace(";", "").replace("\n", "").replace("\r", "").strip()
+
+
+def _steamid64_to_accountid(steamid: str) -> str:
+    try:
+        sid = int(steamid)
+        if sid > STEAMID64_BASE:
+            return str(sid - STEAMID64_BASE)
+    except (TypeError, ValueError):
+        pass
+    return steamid
 
 
 class CS2OBSRecorder(RecorderBackend):
@@ -56,9 +67,35 @@ class CS2OBSRecorder(RecorderBackend):
         self._on_clip_progress = on_clip_progress
         self._cs2_proc: subprocess.Popen[bytes] | None = None
 
+    def build_launch_command(self, exe_path: str | Path | None = None) -> list[str]:
+        """Build full `cs2.exe` launch arguments including region flag and `-netconport`."""
+        exe = str(exe_path if exe_path is not None else self.cs2_config.exe_path)
+        args = list(self.cs2_config.launch_args)
+
+        lower_args = {a.lower() for a in args}
+        if self.cs2_config.region == "perfectworld":
+            if "-perfectworld" not in lower_args and "-worldwide" not in lower_args:
+                args.append("-perfectworld")
+        elif (
+            self.cs2_config.region == "worldwide"
+            and "-worldwide" not in lower_args
+            and "-perfectworld" not in lower_args
+        ):
+            args.append("-worldwide")
+
+        if "-netconport" not in lower_args:
+            args.extend(["-netconport", str(self.cs2_config.netcon_port)])
+
+        return [exe, *args]
+
     def build_setup_commands(self, demo_play_arg: str) -> list[str]:
-        """Return console commands executed right after loading a demo."""
+        """Return console commands executed to load a demo and configure clean playback."""
         cmds = [f'playdemo "{demo_play_arg}"']
+        if self.cs2_config.hide_demoui:
+            cmds.append("sv_cheats 1")
+        if self.cs2_config.disable_autodirector:
+            cmds.append("spec_autodirector 0")
+            cmds.append("tv_autodirector 0")
         if self.cs2_config.disable_xray:
             cmds.append("spec_show_xray 0")
         if self.cs2_config.hide_hud:
@@ -67,23 +104,44 @@ class CS2OBSRecorder(RecorderBackend):
             cmds.append("cl_draw_only_deathnotices 0")
         if self.cs2_config.mute_chat:
             cmds.append("tv_nochat 1")
+        if self.cs2_config.hide_demoui:
+            cmds.append("demoui false")
         cmds.extend(self.cs2_config.extra_console_commands)
+        return cmds
+
+    def build_pov_commands(self, clip: HighlightClip) -> list[str]:
+        """Build CS2 Source 2 spectator commands that reliably lock first-person POV.
+
+        In CS2, `spec_mode 1` (In-Eye / First-Person) must be issued BEFORE `spec_player`
+        so the camera exits free-roam/fixed mode and focuses on the target player.
+        """
+        safe_name = _sanitize_console_arg(clip.player_name)
+        account_id = _steamid64_to_accountid(clip.player_steamid)
+        slot_val = clip.player_slot if clip.player_slot is not None else 1
+
+        spec_cmd = self.cs2_config.spec_command_template.format(
+            player_name=safe_name,
+            player_steamid=clip.player_steamid,
+            player_accountid=account_id,
+            player_slot=slot_val,
+        )
+        cmds: list[str] = []
+        if self.cs2_config.disable_autodirector:
+            cmds.append("spec_autodirector 0")
+        cmds.append(f"spec_mode {self.cs2_config.spec_mode}")
+        cmds.append(spec_cmd)
+        cmds.append(f"spec_mode {self.cs2_config.spec_mode}")
         return cmds
 
     def build_clip_commands(self, clip: HighlightClip, tickrate: float) -> tuple[int, list[str]]:
         """Compute seek tick and CS2 commands needed to frame a single highlight clip."""
         buffer_ticks = round(self.cs2_config.seek_buffer_sec * tickrate)
         seek_tick = max(0, clip.start_tick - buffer_ticks)
-        safe_name = _sanitize_console_arg(clip.player_name)
-        spec_cmd = self.cs2_config.spec_command_template.format(
-            player_name=safe_name,
-            player_steamid=clip.player_steamid,
-        )
         commands = [
             "demo_pause",
             f"demo_gototick {seek_tick}",
-            "spec_mode 4",
-            spec_cmd,
+            "demo_resume",
+            *self.build_pov_commands(clip),
         ]
         return seek_tick, commands
 
@@ -125,14 +183,36 @@ class CS2OBSRecorder(RecorderBackend):
                 "Please update [cs2].exe_path in cutcut.toml."
             )
 
-        cmd = [
-            str(exe),
-            *self.cs2_config.launch_args,
-            "-netconport",
-            str(self.cs2_config.netcon_port),
-        ]
+        cmd = self.build_launch_command(exe)
         logger.info("Launching CS2: %s", " ".join(cmd))
         self._cs2_proc = subprocess.Popen(cmd)
+
+    def _wait_for_demo_loaded(self, netcon: CS2NetconClient) -> None:
+        """Poll `demo_info` until the map and demo finish loading (tick > 0)."""
+        max_wait = max(self.cs2_config.demo_load_wait_sec, self.cs2_config.demo_ready_timeout_sec)
+        fallback_wait = self.cs2_config.demo_load_wait_sec
+        if max_wait <= 0:
+            return
+
+        start = time.monotonic()
+        hard_deadline = start + max_wait
+        fallback_deadline = start + fallback_wait
+        saw_any_tick_reply = False
+
+        while time.monotonic() < hard_deadline:
+            tick = netcon.get_current_tick(wait_sec=0.2)
+            if tick is not None:
+                saw_any_tick_reply = True
+                if tick > 0:
+                    # Give map entities and HUD a brief moment to settle after initial load
+                    settle = min(1.5, fallback_wait)
+                    if settle > 0:
+                        time.sleep(settle)
+                    return
+            elif not saw_any_tick_reply and time.monotonic() >= fallback_deadline:
+                return
+
+            time.sleep(min(0.4, max(0.05, self.cs2_config.tick_poll_interval_sec)))
 
     def record_plan(
         self,
@@ -175,7 +255,7 @@ class CS2OBSRecorder(RecorderBackend):
 
             setup_cmds = self.build_setup_commands(demo_play_arg)
             netcon.send(setup_cmds[0])  # playdemo
-            time.sleep(self.cs2_config.demo_load_wait_sec)
+            self._wait_for_demo_loaded(netcon)
             for cmd in setup_cmds[1:]:
                 netcon.send(cmd)
                 time.sleep(0.05)
@@ -183,23 +263,32 @@ class CS2OBSRecorder(RecorderBackend):
             total = len(selected)
             for idx, clip in enumerate(selected, start=1):
                 self._notify(idx, total, clip, "seeking")
-                seek_tick, clip_cmds = self.build_clip_commands(clip, plan.tickrate)
+                seek_tick, _ = self.build_clip_commands(clip, plan.tickrate)
+                pov_cmds = self.build_pov_commands(clip)
 
-                netcon.send(clip_cmds[0])  # demo_pause
+                netcon.send("demo_pause")
                 time.sleep(0.1)
-                netcon.send(clip_cmds[1])  # demo_gototick
-                time.sleep(self.cs2_config.seek_wait_sec)
+                netcon.send(f"demo_gototick {seek_tick}")
+                if self.cs2_config.seek_wait_sec > 0:
+                    time.sleep(self.cs2_config.seek_wait_sec)
 
-                for cmd in clip_cmds[2:]:  # spec_mode & spec_player
+                # Resume briefly so Source 2 ticks a few frames before locking POV
+                netcon.send("demo_resume")
+                if self.cs2_config.seek_wait_sec > 0:
+                    time.sleep(0.25)
+
+                for cmd in pov_cmds:
                     netcon.send(cmd)
-                    time.sleep(0.1)
+                    time.sleep(0.08)
+
+                if self.cs2_config.seek_wait_sec > 0:
+                    time.sleep(0.2)
 
                 observed_start = netcon.get_current_tick()
                 actual_start_tick = observed_start if observed_start is not None else seek_tick
 
                 self._notify(idx, total, clip, "recording")
                 obs.start_record()
-                netcon.send("demo_resume")
 
                 expected_sec = max(
                     0.5,
@@ -239,9 +328,11 @@ class CS2OBSRecorder(RecorderBackend):
         out_dir: Path,
     ) -> TimelinePlan:
         """Simulate recording without CS2/OBS, writing a human-readable script."""
+        launch_preview = " ".join(self.build_launch_command())
         lines: list[str] = [
             "# Cutcut Dry-Run Recording Script",
             f"# Demo: {plan.demo_path} (map={plan.map_name}, tickrate={plan.tickrate})",
+            f"# Launch: {launch_preview}",
             "",
             "## Setup Commands",
         ]
@@ -259,7 +350,6 @@ class CS2OBSRecorder(RecorderBackend):
             for cmd in clip_cmds:
                 lines.append(f"CS2> {cmd}")
             lines.append("OBS> StartRecord")
-            lines.append("CS2> demo_resume")
             est_sec = clip.duration_sec + trim_sec
             lines.append(f"WAIT> until tick >= {clip.end_tick} (~{est_sec:.2f}s)")
             lines.append("CS2> demo_pause")

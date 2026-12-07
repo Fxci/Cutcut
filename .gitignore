@@ -12,9 +12,10 @@ build/
 # Local configs & outputs
 cutcut.toml
 output/
-demo/
+/demo/
 clips/
 *.dem
+*.dem.bz2
 *.mp4
 *.mkv
 *.mov

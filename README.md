@@ -55,7 +55,7 @@ uv run cutcut doctor
 2. **OBS Studio（28+）**：
    - 添加「游戏采集」源并锁定 CS2 窗口，确保桌面音频正常；
    - 菜单栏 **工具 → WebSocket 服务器设置** → 勾选「开启 WebSocket 服务器」（默认端口 `4455`），若设置了密码请填入 `cutcut.toml` 的 `[obs].password`。
-3. **CS2**：将 `cs2.exe` 与 `game\csgo` 路径填入 `cutcut.toml` 的 `[cs2]` 段。
+3. **CS2**：将 `cs2.exe` 与 `game\csgo` 路径填入 `cutcut.toml` 的 `[cs2]` 段，并按需设置 `region = "perfectworld"`（国服）或 `"worldwide"`（国际服）以跳过启动选服弹窗。
 
 ---
 
