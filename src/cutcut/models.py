@@ -109,6 +109,7 @@ class HighlightClip(BaseModel):
     total_segments_in_round: int = 1
     player_steamid: str
     player_name: str
+    player_slot: int | None = None
     start_tick: int
     end_tick: int
     duration_sec: float

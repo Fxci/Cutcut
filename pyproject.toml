@@ -7,7 +7,7 @@ name = "cutcut"
 version = "0.1.0"
 description = "Local CS2 .dem highlight detector and automated native clip compiler (CS2 Netcon + OBS + FFmpeg NVENC)"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.15"
 dependencies = [
     "demoparser2>=0.30.0",
     "obsws-python>=1.7.0",
