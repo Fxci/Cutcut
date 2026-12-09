@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -121,6 +122,7 @@ class HighlightClip(BaseModel):
     tags: list[str] = Field(default_factory=list)
     title: str = ""
     kill_markers: list[KillMarker] = Field(default_factory=list)
+    source: Literal["auto", "manual"] = "auto"
     selected: bool = True
 
     # Populated during Stage 2 (recording) & Stage 3 (rendering)

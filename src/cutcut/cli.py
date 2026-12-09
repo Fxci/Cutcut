@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import socket
+import threading
+import webbrowser
 from pathlib import Path
 from typing import Annotated
 
@@ -488,6 +490,59 @@ def run_cmd(
         dry_run=dry_run,
         config=config,
     )
+
+
+@app.command("ui")
+def ui_cmd(
+    demo_path: Annotated[
+        Path | None,
+        typer.Argument(help="可选：启动时自动加载的 .dem 或 .dem.bz2 文件路径"),
+    ] = None,
+    player: Annotated[
+        str | None,
+        typer.Option("--player", "-p", help="可选：默认选中的目标玩家昵称或 SteamID"),
+    ] = None,
+    host: Annotated[
+        str,
+        typer.Option("--host", help="监听地址"),
+    ] = "127.0.0.1",
+    port: Annotated[
+        int,
+        typer.Option("--port", help="监听端口"),
+    ] = 8765,
+    no_browser: Annotated[
+        bool,
+        typer.Option("--no-browser", help="启动后不自动打开系统浏览器"),
+    ] = False,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="cutcut.toml 路径"),
+    ] = None,
+) -> None:
+    """启动本地可视化高光时间轴 Web 界面（含击杀/死亡打点与手动选段）。"""
+    import uvicorn
+
+    from cutcut.web.app import create_app
+
+    cfg = _load_config(config)
+    initial_demo = str(demo_path.resolve()) if demo_path is not None else None
+    web_app = create_app(cfg, initial_demo=initial_demo, initial_player=player)
+    url = f"http://{host}:{port}"
+
+    console.print(
+        Panel(
+            f"Cutcut 可视化时间轴已启动：[bold cyan]{url}[/bold cyan]\n"
+            "• 默认展示系统推荐高光，同时标出目标玩家整局所有击杀与死亡时间点\n"
+            "• 按 [bold]Ctrl+C[/bold] 停止服务",
+            title="Cutcut Timeline Studio",
+            border_style="cyan",
+        )
+    )
+
+    if not no_browser:
+        threading.Timer(0.8, webbrowser.open, args=[url]).start()
+
+    uvicorn.run(web_app, host=host, port=port, log_level="warning")
 
 
 if __name__ == "__main__":
