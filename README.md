@@ -62,6 +62,10 @@ uv run cutcut doctor
 ## 常用命令
 
 ```powershell
+# 启动本地可视化时间轴界面（自动打开浏览器，支持全量击杀/死亡打点、拖拽入出点、一键出片）
+uv run cutcut ui
+uv run cutcut ui D:\demos\mirage.dem --player "你的游戏名或SteamID"
+
 # 一键全流程（解析 -> 录制 -> 渲染导出）
 uv run cutcut run D:\demos\mirage.dem --player "你的游戏名或SteamID"
 
