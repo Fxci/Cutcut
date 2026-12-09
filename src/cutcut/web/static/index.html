@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cutcut · CS2 可视化高光时间轴</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <h1>Cutcut</h1>
+        <span class="badge">CS2 Timeline Studio</span>
+        <span id="matchMeta" class="match-meta">未加载 Demo</span>
+      </div>
+
+      <div class="demo-controls">
+        <select id="demoSelect" class="input select-demo" title="选择本地发现的 Demo">
+          <option value="">— 选择本地 Demo —</option>
+        </select>
+        <input
+          id="demoPathInput"
+          type="text"
+          class="input path-input"
+          placeholder="输入本地 .dem 或 .dem.bz2 路径..."
+        />
+        <button id="loadDemoBtn" class="btn btn-primary">加载解析</button>
+        <button id="refreshDemosBtn" class="btn btn-ghost" title="重新扫描本地 Demo">↻</button>
+      </div>
+    </header>
+
+    <!-- Player & Rule Controls -->
+    <section class="control-strip">
+      <div class="control-group">
+        <label class="ctrl-label" for="playerSelect">目标玩家</label>
+        <select id="playerSelect" class="input select-player" disabled>
+          <option value="">请先加载 Demo</option>
+        </select>
+      </div>
+
+      <div class="control-divider"></div>
+
+      <div class="control-group rules-group">
+        <label class="ctrl-inline">
+          <span>最少击杀</span>
+          <input id="ruleMinKills" type="number" min="1" max="5" value="3" class="input num-sm" />
+        </label>
+        <label class="ctrl-inline checkbox-label">
+          <input id="ruleClutches" type="checkbox" checked />
+          <span>含1vN残局</span>
+        </label>
+        <label class="ctrl-inline checkbox-label">
+          <input id="ruleFast2k" type="checkbox" />
+          <span>极速2K</span>
+        </label>
+        <label class="ctrl-inline">
+          <span>前摇(s)</span>
+          <input id="rulePreRoll" type="number" min="0" max="15" step="0.5" value="3.5" class="input num-sm" />
+        </label>
+        <label class="ctrl-inline">
+          <span>后摇(s)</span>
+          <input id="rulePostRoll" type="number" min="0" max="15" step="0.5" value="2.5" class="input num-sm" />
+        </label>
+        <button id="reapplyRulesBtn" class="btn btn-secondary" disabled>按规则重置推荐</button>
+      </div>
+    </section>
+
+    <!-- Main Workspace -->
+    <main class="workspace">
+      <!-- Left: Minimap + Interactive Timeline -->
+      <section class="editor-column">
+        <!-- Round Minimap -->
+        <div class="panel minimap-panel">
+          <div class="panel-header">
+            <span class="panel-title">全场回合总览（点击跳转）</span>
+            <div class="legend">
+              <span class="legend-item"><i class="dot dot-kill"></i>击杀</span>
+              <span class="legend-item"><i class="dot dot-death"></i>死亡</span>
+              <span class="legend-item"><i class="dot dot-auto"></i>自动推荐片段</span>
+              <span class="legend-item"><i class="dot dot-manual"></i>手动片段</span>
+            </div>
+          </div>
+          <div id="roundMinimap" class="round-minimap">
+            <div class="empty-hint">加载 .dem 后将按回合展示整局击杀、死亡与高光分布</div>
+          </div>
+        </div>
+
+        <!-- Detailed Timeline -->
+        <div class="panel timeline-panel">
+          <div class="panel-header timeline-toolbar">
+            <div class="toolbar-left">
+              <span class="panel-title">交互时间轴</span>
+              <span class="hint-text">点击击杀标记快速加段 · 拖拽片段左右手柄微调入/出点 · 红色虚线为阵亡时刻</span>
+            </div>
+            <div class="toolbar-right">
+              <button id="zoomOutBtn" class="btn btn-sm btn-ghost" title="缩小">－</button>
+              <span id="zoomLabel" class="zoom-label">12 px/s</span>
+              <button id="zoomInBtn" class="btn btn-sm btn-ghost" title="放大">＋</button>
+              <button id="fitTimelineBtn" class="btn btn-sm btn-ghost">适应全局</button>
+            </div>
+          </div>
+
+          <div id="timelineViewport" class="timeline-viewport">
+            <div id="timelineCanvas" class="timeline-canvas">
+              <div class="empty-hint">等待加载对局数据...</div>
+            </div>
+          </div>
+
+          <!-- Selected Clip Inspector Bar -->
+          <div id="clipInspector" class="clip-inspector hidden">
+            <div class="inspector-info">
+              <strong id="inspTitle">-</strong>
+              <span id="inspMeta" class="insp-meta">-</span>
+            </div>
+            <div class="inspector-actions">
+              <button id="btnNudgeInMinus" class="btn btn-sm btn-ghost">入点 -1s</button>
+              <button id="btnNudgeInPlus" class="btn btn-sm btn-ghost">入点 +1s</button>
+              <button id="btnNudgeOutMinus" class="btn btn-sm btn-ghost">出点 -1s</button>
+              <button id="btnNudgeOutPlus" class="btn btn-sm btn-ghost">出点 +1s</button>
+              <span class="action-sep"></span>
+              <button id="btnSplitClip" class="btn btn-sm btn-secondary" title="在当前片段中间拆分">拆分</button>
+              <button id="btnMergeNext" class="btn btn-sm btn-secondary" title="与下一段合并">与下段合并</button>
+              <button id="btnToggleClip" class="btn btn-sm btn-ghost">启用/停用</button>
+              <button id="btnDeleteClip" class="btn btn-sm btn-danger">删除</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Job Progress / Log Panel -->
+        <div id="jobPanel" class="panel job-panel hidden">
+          <div class="panel-header">
+            <span id="jobStage" class="panel-title">任务进度</span>
+            <span id="jobPercent" class="job-percent">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="jobProgressBar" class="progress-fill" style="width: 0%"></div>
+          </div>
+          <pre id="jobLogs" class="job-logs"></pre>
+        </div>
+      </section>
+
+      <!-- Right: Clip Queue & Export -->
+      <aside class="sidebar-column">
+        <div class="panel queue-panel">
+          <div class="panel-header">
+            <span class="panel-title">剪辑片段队列</span>
+            <div class="queue-header-actions">
+              <button id="selectAllBtn" class="btn btn-xs btn-ghost">全选</button>
+              <button id="clearAllBtn" class="btn btn-xs btn-ghost">清空</button>
+            </div>
+          </div>
+
+          <div class="queue-stats">
+            <div class="stat-box">
+              <span class="stat-num" id="statSelected">0</span>
+              <span class="stat-label">已选片段</span>
+            </div>
+            <div class="stat-box">
+              <span class="stat-num" id="statDuration">0.0s</span>
+              <span class="stat-label">预计时长</span>
+            </div>
+            <div class="stat-box">
+              <span class="stat-num" id="statKills">0</span>
+              <span class="stat-label">覆盖击杀</span>
+            </div>
+          </div>
+
+          <div id="clipList" class="clip-list">
+            <div class="empty-hint">暂无片段，可加载 Demo 自动推荐或点击时间轴击杀标记手动添加</div>
+          </div>
+
+          <div class="export-footer">
+            <label class="checkbox-label dry-run-toggle">
+              <input id="dryRunCheck" type="checkbox" />
+              <span>演练模式（Dry Run，不唤起 CS2 / OBS）</span>
+            </label>
+            <div class="export-buttons">
+              <button id="saveTimelineBtn" class="btn btn-secondary" disabled>保存 timeline.json</button>
+              <button id="runExportBtn" class="btn btn-accent" disabled>一键录制并导出</button>
+            </div>
+            <div id="statusToast" class="status-toast"></div>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Floating Tooltip -->
+  <div id="tooltip" class="tooltip hidden"></div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
