@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import subprocess
 import tempfile
+import wave
 from collections.abc import Callable
 from pathlib import Path
 
@@ -28,13 +29,94 @@ def _run_text(cmd: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, capture_output=True, text=True, check=False)
 
 
+def _track_beats_dp(onset: np.ndarray, period: float, frame_rate: float) -> list[int]:
+    """Ellis-style dynamic programming beat tracker for drift-free pulse locking."""
+    n = int(onset.size)
+    if period < 4.0 or n <= int(period):
+        return []
+
+    tau_min = max(2, round(period * 0.5))
+    tau_max = min(n - 1, round(period * 1.5))
+    if tau_max <= tau_min:
+        return []
+
+    taus = np.arange(tau_min, tau_max + 1, dtype=np.int32)
+    # Tight quadratic tempo penalty resists vocal off-beats while allowing micro-drift
+    penalty = 18.0 * (np.log(taus.astype(np.float64) / period) ** 2)
+
+    score = onset.astype(np.float64).copy()
+    back = np.full(n, -1, dtype=np.int32)
+
+    for t in range(tau_min, n):
+        hi_len = min(t, tau_max) - tau_min + 1
+        prev_idx = t - taus[:hi_len]
+        cand = score[prev_idx] - penalty[:hi_len]
+        best_rel = int(np.argmax(cand))
+        best_val = float(cand[best_rel])
+        if best_val > 0.0:
+            score[t] += best_val
+            back[t] = int(prev_idx[best_rel])
+
+    tail_start = max(0, n - round(period * 1.5))
+    best_end = tail_start + int(np.argmax(score[tail_start:]))
+
+    frames: list[int] = []
+    cur = best_end
+    while cur >= 0:
+        frames.append(cur)
+        cur = int(back[cur])
+    frames.reverse()
+
+    # Refine each DP frame onto its immediate local peak (±2 frames ≈ ±23ms)
+    refined: list[int] = []
+    min_gap = max(1, round(period * 0.5))
+    for f in frames:
+        lo = max(0, f - 2)
+        hi = min(n, f + 3)
+        peak = lo + int(np.argmax(onset[lo:hi]))
+        if not refined or peak - refined[-1] >= min_gap:
+            refined.append(peak)
+    return refined
+
+
+def _select_strong_beats(
+    beat_frames: list[int],
+    onset: np.ndarray,
+    bass_onset: np.ndarray,
+    frame_rate: float,
+) -> list[float]:
+    """Identify 4/4 downbeats and punchy kick accents for priority kill/cut alignment."""
+    if not beat_frames:
+        return []
+
+    n = int(onset.size)
+    strengths = np.empty(len(beat_frames), dtype=np.float64)
+    for i, f in enumerate(beat_frames):
+        lo = max(0, f - 2)
+        hi = min(n, f + 3)
+        strengths[i] = 0.65 * float(bass_onset[lo:hi].max()) + 0.35 * float(onset[lo:hi].max())
+
+    if len(beat_frames) < 4:
+        return [round(f / frame_rate, 3) for f in beat_frames]
+
+    phase_scores = [float(strengths[p::4].mean()) for p in range(4)]
+    downbeat_phase = int(np.argmax(phase_scores))
+    accent_thresh = float(np.percentile(strengths, 78))
+
+    strong: list[float] = []
+    for idx, f in enumerate(beat_frames):
+        if idx % 4 == downbeat_phase or strengths[idx] >= accent_thresh:
+            strong.append(round(f / frame_rate, 3))
+    return strong
+
+
 def analyze_waveform(
     samples: np.ndarray,
     sample_rate: int = 22050,
     *,
     audio_path: str = "",
 ) -> AudioAnalysis:
-    """Compute BPM, beat grid, energy drop, and high-energy sections using pure NumPy STFT."""
+    """Compute BPM, DP beat grid, strong beats, and Drop using bass-weighted NumPy STFT."""
     if samples.size == 0 or sample_rate <= 0:
         return AudioAnalysis(audio_path=audio_path, duration_sec=0.0, bpm=120.0)
 
@@ -42,7 +124,7 @@ def analyze_waveform(
     duration_sec = round(float(x.size) / float(sample_rate), 3)
 
     win_size = 1024
-    hop_size = 512
+    hop_size = 256
     if x.size < win_size * 2:
         return AudioAnalysis(audio_path=audio_path, duration_sec=duration_sec, bpm=120.0)
 
@@ -58,67 +140,87 @@ def analyze_waveform(
     )
     window = np.hanning(win_size).astype(np.float32)
     spec = np.abs(np.fft.rfft(frames * window, axis=1))
+    freqs = np.fft.rfftfreq(win_size, d=1.0 / sample_rate)
 
-    # Positive spectral flux onset envelope
-    diff = np.diff(spec, axis=0, prepend=spec[:1])
-    flux = np.maximum(0.0, diff).sum(axis=1)
+    # Log-compressed spectral flux weighted toward kick (40-180Hz) & snare (180-2500Hz)
+    # so vocals and hi-hats do not pull beats off the real drum groove.
+    log_spec = np.log1p(10.0 * spec)
+    diff = np.maximum(0.0, np.diff(log_spec, axis=0, prepend=log_spec[:1]))
 
-    # Subtract local mean to isolate transient attacks (kicks/snares)
+    band_weights = np.zeros_like(freqs, dtype=np.float32)
+    bass_mask = (freqs >= 40.0) & (freqs < 180.0)
+    mid_mask = (freqs >= 180.0) & (freqs < 2500.0)
+    high_mask = (freqs >= 2500.0) & (freqs <= 8000.0)
+    band_weights[bass_mask] = 3.0
+    band_weights[mid_mask] = 1.2
+    band_weights[high_mask] = 0.4
+
+    flux = diff @ band_weights
+    bass_flux = diff[:, bass_mask].sum(axis=1) if bool(bass_mask.any()) else flux
+
     smooth_len = max(3, round(frame_rate * 0.4))
     kernel = np.ones(smooth_len, dtype=np.float32) / smooth_len
-    local_mean = np.convolve(flux, kernel, mode="same")
-    onset = np.maximum(0.0, flux - local_mean)
+
+    onset = np.maximum(0.0, flux - np.convolve(flux, kernel, mode="same"))
     max_onset = float(onset.max())
     if max_onset > 1e-8:
         onset = onset / max_onset
 
-    # Tempo estimation via weighted autocorrelation in [70, 185] BPM
+    bass_onset = np.maximum(0.0, bass_flux - np.convolve(bass_flux, kernel, mode="same"))
+    max_bass = float(bass_onset.max())
+    if max_bass > 1e-8:
+        bass_onset = bass_onset / max_bass
+
+    # Tempo estimation via harmonic-reinforced autocorrelation + parabolic peak refinement
     bpm = 120.0
-    min_lag = max(1, round(frame_rate * 60.0 / 185.0))
+    min_lag = max(2, round(frame_rate * 60.0 / 185.0))
     max_lag = min(num_frames // 2, round(frame_rate * 60.0 / 70.0))
 
     if max_lag > min_lag and max_onset > 1e-8:
         centered = onset - float(onset.mean())
         n_fft = 1 << (2 * num_frames - 1).bit_length()
-        ac = np.fft.irfft(np.abs(np.fft.rfft(centered, n=n_fft)) ** 2, n=n_fft)[: max_lag + 1]
+        ac = np.fft.irfft(np.abs(np.fft.rfft(centered, n=n_fft)) ** 2, n=n_fft)
         lags = np.arange(min_lag, max_lag + 1, dtype=np.float64)
+        base_ac = np.maximum(0.0, ac[min_lag : max_lag + 1])
+        # Reinforce lag with its 2x bar-multiple to suppress off-beat sub-peaks
+        harm_ac = np.zeros_like(base_ac)
+        for i, lag in enumerate(range(min_lag, max_lag + 1)):
+            if lag * 2 < num_frames:
+                harm_ac[i] = max(0.0, float(ac[lag * 2]))
         cand_bpms = (frame_rate * 60.0) / lags
-        # Gentle Gaussian prior around 125 BPM to resist half/double-time octave ambiguity
-        prior = np.exp(-0.5 * ((np.log2(cand_bpms / 125.0)) / 0.55) ** 2)
-        scores = np.maximum(0.0, ac[min_lag : max_lag + 1]) * prior
+        prior = np.exp(-0.5 * ((np.log2(cand_bpms / 120.0)) / 0.60) ** 2)
+        scores = (base_ac + 0.35 * harm_ac) * prior
         if float(scores.max()) > 0.0:
-            best_idx = int(np.argmax(scores))
-            bpm = round(float(cand_bpms[best_idx]), 1)
+            best_rel = int(np.argmax(scores))
+            refined_lag = float(min_lag + best_rel)
+            if 0 < best_rel < len(scores) - 1:
+                y_l = float(scores[best_rel - 1])
+                y_c = float(scores[best_rel])
+                y_r = float(scores[best_rel + 1])
+                denom = y_l - 2.0 * y_c + y_r
+                if abs(denom) > 1e-12:
+                    delta = max(-0.5, min(0.5, 0.5 * (y_l - y_r) / denom))
+                    refined_lag += delta
+            bpm = round(float((frame_rate * 60.0) / refined_lag), 1)
 
-    # Beat grid alignment snapped to local onset peaks
     period = (frame_rate * 60.0) / max(bpm, 40.0)
-    beats_sec: list[float] = []
-    if period >= 2.0 and num_frames > int(period):
-        step_int = max(1, round(period))
-        best_phase = 0
-        best_phase_score = -1.0
-        for phase in range(step_int):
-            phase_score = float(onset[phase::step_int].sum())
-            if phase_score > best_phase_score:
-                best_phase_score = phase_score
-                best_phase = phase
+    beat_frames = _track_beats_dp(onset, period, frame_rate)
+    beats_sec = [round(f / frame_rate, 3) for f in beat_frames]
+    strong_beats_sec = _select_strong_beats(beat_frames, onset, bass_onset, frame_rate)
 
-        search_rad = max(1, round(period * 0.16))
-        pos = float(best_phase)
-        while pos < num_frames:
-            center = round(pos)
-            lo = max(0, center - search_rad)
-            hi = min(num_frames, center + search_rad + 1)
-            local_peak = lo + int(np.argmax(onset[lo:hi]))
-            beat_t = round(local_peak / frame_rate, 3)
-            if not beats_sec or beat_t - beats_sec[-1] >= (60.0 / bpm) * 0.5:
-                beats_sec.append(beat_t)
-            pos = local_peak + period
-
-    # RMS energy curve for Drop & high-energy window detection
+    # Combined full-band + low-end RMS energy curve for Drop & high-energy windows
     rms = np.sqrt(np.mean(frames**2, axis=1) + 1e-12)
+    bass_rms = (
+        np.sqrt(np.mean(spec[:, bass_mask] ** 2, axis=1) + 1e-12)
+        if bool(bass_mask.any())
+        else rms
+    )
+    rms_norm = rms / max(float(rms.max()), 1e-8)
+    bass_norm = bass_rms / max(float(bass_rms.max()), 1e-8)
+    energy = 0.55 * rms_norm + 0.45 * bass_norm
+
     win_2s = max(3, round(frame_rate * 2.0))
-    rms_smooth = np.convolve(rms, np.ones(win_2s, dtype=np.float32) / win_2s, mode="same")
+    rms_smooth = np.convolve(energy, np.ones(win_2s, dtype=np.float32) / win_2s, mode="same")
 
     drop_sec: float | None = None
     if num_frames > win_2s * 2:
@@ -131,7 +233,12 @@ def analyze_waveform(
             drop_score = np.maximum(0.0, delta) * after
             if float(drop_score.max()) > 1e-8:
                 drop_frame = start_idx + win_2s + int(np.argmax(drop_score))
-                drop_sec = round(drop_frame / frame_rate, 2)
+                raw_drop = round(drop_frame / frame_rate, 2)
+                if beats_sec:
+                    nearest = min(beats_sec, key=lambda b: abs(b - raw_drop))
+                    drop_sec = round(nearest, 3) if abs(nearest - raw_drop) <= 0.35 else raw_drop
+                else:
+                    drop_sec = raw_drop
 
     high_energy_windows: list[tuple[float, float]] = []
     threshold = float(np.percentile(rms_smooth, 70))
@@ -158,9 +265,55 @@ def analyze_waveform(
         duration_sec=duration_sec,
         bpm=bpm,
         beats_sec=beats_sec,
+        strong_beats_sec=strong_beats_sec,
         drop_sec=drop_sec,
         high_energy_windows=high_energy_windows,
     )
+
+
+def synthesize_click_track_wav(
+    output_wav: str | Path,
+    *,
+    duration_sec: float,
+    beats_sec: list[float],
+    strong_beats_sec: list[float] | None = None,
+    offset_sec: float = 0.0,
+    sample_rate: int = 48000,
+) -> Path:
+    """Synthesize a crisp stereo click track WAV for audible beat-sync verification."""
+    total_samples = max(1, round(duration_sec * sample_rate))
+    mono = np.zeros(total_samples, dtype=np.float32)
+
+    click_len = round(0.025 * sample_rate)
+    t_click = np.arange(click_len, dtype=np.float32) / sample_rate
+    env = np.exp(-t_click / 0.0055).astype(np.float32)
+    reg_click = (0.45 * np.sin(2.0 * np.pi * 1000.0 * t_click) * env).astype(np.float32)
+    strong_click = (0.75 * np.sin(2.0 * np.pi * 1650.0 * t_click) * env).astype(np.float32)
+
+    strong_set = {round(b, 3) for b in (strong_beats_sec or ())}
+    for beat in beats_sec:
+        rel = beat - offset_sec
+        if rel < 0.0 or rel >= duration_sec:
+            continue
+        start = round(rel * sample_rate)
+        end = min(total_samples, start + click_len)
+        if end <= start:
+            continue
+        pulse = strong_click if round(beat, 3) in strong_set else reg_click
+        mono[start:end] += pulse[: end - start]
+
+    pcm = np.clip(mono, -1.0, 1.0)
+    int16 = (pcm * 32767.0).astype("<i2")
+    stereo = np.repeat(int16[:, None], 2, axis=1)
+
+    out = Path(output_wav)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(out), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(stereo.tobytes())
+    return out
 
 
 def analyze_audio(

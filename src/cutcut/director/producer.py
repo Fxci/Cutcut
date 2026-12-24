@@ -4,11 +4,186 @@ from __future__ import annotations
 
 import json
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 
 from cutcut.composer.ffmpeg import FFmpegComposer, RunnerFn, _default_runner
 from cutcut.config import RenderConfig
 from cutcut.director.models import DirectorPlan, TransitionType
+
+
+@dataclass(frozen=True)
+class ClipBeatAlignment:
+    """Frame-accurate rendered timing and BGM beat alignment diagnostics for one clip."""
+
+    clip_id: str
+    order_index: int
+    start_sec: float
+    output_duration_sec: float
+    kill_video_sec: float | None
+    kill_bgm_sec: float | None
+    target_beat_sec: float | None
+    nearest_beat_sec: float | None
+    error_ms: float | None
+    applied_shift_sec: float = 0.0
+
+
+def _plan_segment_specs(
+    plan: DirectorPlan,
+    *,
+    fps: int = 60,
+) -> list[tuple[str, float, TransitionType, float]]:
+    """Mirror `DirectorProducer.produce` segment durations and transitions."""
+    segs: list[tuple[str, float, TransitionType, float]] = []
+    if plan.intro.enabled and plan.intro.duration_sec > 0:
+        segs.append(("__intro__", plan.intro.duration_sec, "flash_black", 0.25))
+    for clip in plan.active_clips:
+        out_dur = max(1, round(clip.duration_sec / clip.speed * fps)) / fps
+        segs.append((clip.clip_id, out_dur, clip.transition_after, clip.transition_duration_sec))
+    if plan.outro.enabled and plan.outro.duration_sec > 0:
+        segs.append(("__outro__", plan.outro.duration_sec, "hard_cut", 0.0))
+    return segs
+
+
+def compute_clip_beat_alignments(
+    plan: DirectorPlan,
+    *,
+    fps: int = 60,
+    beats_sec: list[float] | None = None,
+    shifts_by_clip: dict[str, float] | None = None,
+) -> list[ClipBeatAlignment]:
+    """Compute exact 60fps rendered clip start times and kill-to-beat error (ms)."""
+    segs = _plan_segment_specs(plan, fps=fps)
+    if not segs:
+        return []
+
+    clips_by_id = {c.clip_id: c for c in plan.active_clips}
+    all_hard = all(trans == "hard_cut" for _, _, trans, _ in segs[:-1])
+    shifts = shifts_by_clip or {}
+
+    results: list[ClipBeatAlignment] = []
+    running_dur = segs[0][1]
+    end_frame = round(running_dur * fps)
+
+    for idx, (seg_id, seg_dur, _, _) in enumerate(segs):
+        if idx == 0:
+            start_frame = 0
+        elif all_hard:
+            start_frame = end_frame
+            running_dur += seg_dur
+            end_frame = start_frame + round(seg_dur * fps)
+        else:
+            prev_trans = segs[idx - 1][2]
+            prev_trans_dur = segs[idx - 1][3]
+            raw_dur = 0.04 if prev_trans == "hard_cut" else max(0.08, prev_trans_dur)
+            eff_dur = min(raw_dur, max(0.04, running_dur * 0.35), max(0.04, seg_dur * 0.35))
+            running_dur -= eff_dur
+            start_frame = max(0, min(end_frame - 1, round(running_dur * fps)))
+            running_dur += seg_dur
+            end_frame = start_frame + round(seg_dur * fps)
+
+        clip = clips_by_id.get(seg_id)
+        if clip is None:
+            continue
+
+        start_sec = round(start_frame / fps, 4)
+        kill_video: float | None = None
+        kill_bgm: float | None = None
+        nearest_beat: float | None = None
+        err_ms: float | None = None
+
+        if clip.kill_offsets_sec:
+            kill_video = round(start_sec + clip.kill_offsets_sec[0] / clip.speed, 4)
+            kill_bgm = round(plan.bgm_start_offset_sec + kill_video, 4)
+            if beats_sec:
+                nearest_beat = round(min(beats_sec, key=lambda b: abs(b - kill_bgm)), 3)
+            ref = clip.target_beat_sec if clip.target_beat_sec is not None else nearest_beat
+            if ref is not None:
+                err_ms = round((kill_bgm - ref) * 1000.0, 1)
+
+        results.append(
+            ClipBeatAlignment(
+                clip_id=clip.clip_id,
+                order_index=clip.order_index,
+                start_sec=start_sec,
+                output_duration_sec=round(seg_dur, 4),
+                kill_video_sec=kill_video,
+                kill_bgm_sec=kill_bgm,
+                target_beat_sec=clip.target_beat_sec,
+                nearest_beat_sec=nearest_beat,
+                error_ms=err_ms,
+                applied_shift_sec=shifts.get(clip.clip_id, 0.0),
+            )
+        )
+
+    return results
+
+
+def align_plan_to_beats(
+    plan: DirectorPlan,
+    beats_sec: list[float],
+    *,
+    fps: int = 60,
+    max_shift_sec: float = 0.25,
+    lead_bias_sec: float = 0.0,
+) -> list[ClipBeatAlignment]:
+    """Deterministically nudge each clip's `trim_start_sec` so primary kills lock to BGM beats.
+
+    Keeping `duration_sec` and `speed` unchanged guarantees zero cascade drift across later clips.
+    """
+    if not beats_sec or not plan.bgm_path or plan.bgm_volume <= 0.0:
+        return compute_clip_beat_alignments(plan, fps=fps, beats_sec=beats_sec)
+
+    before = compute_clip_beat_alignments(plan, fps=fps, beats_sec=beats_sec)
+    clips_by_id = {c.clip_id: c for c in plan.active_clips}
+    applied_shifts: dict[str, float] = {}
+
+    for row in before:
+        clip = clips_by_id.get(row.clip_id)
+        if clip is None or not clip.kill_offsets_sec or row.kill_bgm_sec is None:
+            continue
+
+        target_beat: float | None = None
+        if clip.target_beat_sec is not None:
+            near_tgt = min(beats_sec, key=lambda b: abs(b - clip.target_beat_sec))
+            if abs(near_tgt - row.kill_bgm_sec) <= max_shift_sec:
+                target_beat = near_tgt
+        if target_beat is None:
+            near_kill = min(beats_sec, key=lambda b: abs(b - row.kill_bgm_sec))
+            if abs(near_kill - row.kill_bgm_sec) <= max_shift_sec:
+                target_beat = near_kill
+        if target_beat is None:
+            continue
+
+        desired_out_delta = row.kill_bgm_sec - (target_beat - lead_bias_sec)
+        if abs(desired_out_delta) > max_shift_sec:
+            continue
+
+        desired_src_shift = desired_out_delta * clip.speed
+        min_shift = max(
+            -clip.trim_start_sec,
+            clip.kill_offsets_sec[-1] - (clip.duration_sec - 0.15),
+        )
+        max_shift = clip.kill_offsets_sec[0] - 0.20
+        if min_shift > max_shift:
+            continue
+
+        clamped = max(min_shift, min(max_shift, desired_src_shift))
+        actual_shift = round(clamped, 3)
+        if abs(actual_shift) >= 0.002:
+            clip.trim_start_sec = round(max(0.0, clip.trim_start_sec + actual_shift), 3)
+            clip.kill_offsets_sec = [
+                round(max(0.0, off - actual_shift), 3) for off in clip.kill_offsets_sec
+            ]
+            applied_shifts[clip.clip_id] = actual_shift
+        clip.target_beat_sec = round(target_beat, 3)
+
+    return compute_clip_beat_alignments(
+        plan,
+        fps=fps,
+        beats_sec=beats_sec,
+        shifts_by_clip=applied_shifts,
+    )
 
 # Maps Cutcut editorial transitions to FFmpeg `xfade` transition primitives
 _XFADE_MAP: dict[TransitionType, str] = {
@@ -343,8 +518,9 @@ class DirectorProducer:
         bgm_volume: float,
         game_volume: float,
         duck_on_kills: bool,
+        click_track_path: Path | None = None,
     ) -> list[str]:
-        """Mix BGM with native game audio, applying optional gunshot sidechain ducking."""
+        """Mix BGM with native game audio, optional gunshot ducking, and optional beat clicks."""
         fade_out_dur = min(2.0, max(0.5, total_duration_sec * 0.15))
         fade_out_start = max(0.0, total_duration_sec - fade_out_dur)
 
@@ -355,21 +531,27 @@ class DirectorProducer:
             f"afade=t=in:st=0:d=0.6,"
             f"afade=t=out:st={fade_out_start:.3f}:d={fade_out_dur:.3f}[bgm]"
         )
+        click_chain = ";[2:a]volume=0.55[click]" if click_track_path is not None else ""
+        mix_inputs = 3 if click_track_path is not None else 2
+        click_ref = "[click]" if click_track_path is not None else ""
+
         if duck_on_kills:
             filter_complex = (
-                f"{bgm_chain};"
+                f"{bgm_chain}{click_chain};"
                 f"[0:a]volume={game_volume:.3f},asplit=2[g_sc][g_mix];"
                 f"[bgm][g_sc]sidechaincompress=threshold=0.06:ratio=4:attack=15:release=260[bgm_duck];"
-                f"[g_mix][bgm_duck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
+                f"[g_mix][bgm_duck]{click_ref}amix=inputs={mix_inputs}:"
+                f"duration=first:dropout_transition=2:normalize=0[aout]"
             )
         else:
             filter_complex = (
-                f"{bgm_chain};"
+                f"{bgm_chain}{click_chain};"
                 f"[0:a]volume={game_volume:.3f}[g_mix];"
-                f"[g_mix][bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
+                f"[g_mix][bgm]{click_ref}amix=inputs={mix_inputs}:"
+                f"duration=first:dropout_transition=2:normalize=0[aout]"
             )
 
-        return [
+        cmd = [
             self.config.ffmpeg_path,
             "-y",
             "-hide_banner",
@@ -381,20 +563,27 @@ class DirectorProducer:
             "-1",
             "-i",
             str(bgm_path),
-            "-filter_complex",
-            filter_complex,
-            "-map",
-            "0:v",
-            "-map",
-            "[aout]",
-            "-c:v",
-            "copy",
-            *self._audio_args(),
-            "-shortest",
-            "-movflags",
-            "+faststart",
-            str(output_mp4),
         ]
+        if click_track_path is not None:
+            cmd.extend(["-i", str(click_track_path)])
+        cmd.extend(
+            [
+                "-filter_complex",
+                filter_complex,
+                "-map",
+                "0:v",
+                "-map",
+                "[aout]",
+                "-c:v",
+                "copy",
+                *self._audio_args(),
+                "-shortest",
+                "-movflags",
+                "+faststart",
+                str(output_mp4),
+            ]
+        )
+        return cmd
 
     def _run_checked(self, cmd: list[str]) -> None:
         proc = self._runner(cmd)
@@ -444,6 +633,7 @@ class DirectorProducer:
         *,
         work_dir: str | Path | None = None,
         dry_run: bool = False,
+        click_track_path: Path | None = None,
     ) -> tuple[Path, list[list[str]]]:
         """Render the complete fragmovie (intro + clips + transitions + outro + BGM mix)."""
         active = plan.active_clips
@@ -582,6 +772,7 @@ class DirectorProducer:
                 bgm_volume=plan.bgm_volume,
                 game_volume=plan.game_volume,
                 duck_on_kills=plan.duck_on_kills,
+                click_track_path=click_track_path,
             )
             commands.append(bgm_cmd)
             if not dry_run:

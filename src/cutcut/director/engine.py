@@ -21,6 +21,7 @@ from cutcut.director.models import (
     StyleBlueprint,
     TransitionType,
 )
+from cutcut.director.producer import align_plan_to_beats
 from cutcut.director.styles import (
     NATIVE_STYLE_NAME,
     build_imported_style,
@@ -407,6 +408,9 @@ def _build_director_brief(
             "drop_sec": bgm_analysis.drop_sec,
             "high_energy_windows": bgm_analysis.high_energy_windows,
             "beats_sec": _select_brief_beats(bgm_analysis.beats_sec, bgm_analysis.drop_sec),
+            "strong_beats_sec": _select_brief_beats(
+                bgm_analysis.strong_beats_sec, bgm_analysis.drop_sec
+            ),
         }
     return {
         "map_name": timeline_plan.map_name,
@@ -459,7 +463,8 @@ def _build_director_prompt(
         "`flash_white` / `zoom_blur` / `whip_left` / `crossfade`），同回合连杀优先 `hard_cut`；\n"
         "4. **片头片尾文案**：设计有冲击力的 `intro` 和 `outro` 标题与副标题；\n"
         "5. **卡点微调**：在 `trim_start_sec` 允许范围内微调入点或填 `target_beat_sec`，"
-        "让关键击杀精准踩在 BGM 鼓点上。\n\n"
+        "优先让关键击杀精准踩在 `bgm.strong_beats_sec`（4/4 重拍与底鼓重音）或 `bgm.beats_sec` 上；"
+        "`kill_offsets_sec` 请按裁切后的源片时间填写。\n\n"
         "渲染时序参考：\n"
         "- 若启用片头，片头与首段之间会自动叠加 "
         "`min(0.25, intro.duration_sec * 0.35)` 秒 `flash_black` 过渡；\n"
@@ -637,6 +642,15 @@ def generate_director_plan(
         timeline_path=str(timeline_path),
         bgm_analysis=bgm_analysis,
     )
+    fps = config.render.fps or 60
+    should_snap_beats = (
+        style.effects_enabled
+        and style.beat_sync_enabled
+        and bgm_analysis is not None
+        and bool(bgm_analysis.beats_sec)
+    )
+    if should_snap_beats and bgm_analysis is not None:
+        align_plan_to_beats(baseline, bgm_analysis.beats_sec, fps=fps)
     brief = _build_director_brief(timeline_plan, style, bgm_analysis)
 
     if active_provider == "rule":
@@ -691,5 +705,7 @@ def generate_director_plan(
         **kwargs,
     )
     plan = _reconcile_ai_plan(raw_plan, timeline_plan, baseline, style, provider=active_provider)
+    if should_snap_beats and bgm_analysis is not None:
+        align_plan_to_beats(plan, bgm_analysis.beats_sec, fps=fps)
     _append_dataset_record(config, provider=active_provider, brief=brief, plan=plan)
     return plan, None

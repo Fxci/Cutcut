@@ -6,6 +6,7 @@ import json
 import shutil
 import subprocess
 import sys
+import wave
 from pathlib import Path
 
 import numpy as np
@@ -16,7 +17,12 @@ from typer.testing import CliRunner
 import cutcut.cli as cli_module
 from cutcut.config import CutcutConfig, DirectorConfig, RenderConfig
 from cutcut.demo.detector import detect_highlights
-from cutcut.director.audio import analyze_waveform, build_contact_sheets, detect_scene_cuts
+from cutcut.director.audio import (
+    analyze_waveform,
+    build_contact_sheets,
+    detect_scene_cuts,
+    synthesize_click_track_wav,
+)
 from cutcut.director.bridge import (
     CLIRuntime,
     _default_runner,
@@ -36,10 +42,17 @@ from cutcut.director.models import (
     AudioAnalysis,
     DirectedClipSpec,
     DirectorPlan,
+    IntroCardSpec,
+    OutroCardSpec,
     ShotCutSummary,
     StyleBlueprint,
 )
-from cutcut.director.producer import DirectorProducer, render_title_card_png
+from cutcut.director.producer import (
+    DirectorProducer,
+    align_plan_to_beats,
+    compute_clip_beat_alignments,
+    render_title_card_png,
+)
 from cutcut.director.styles import (
     IMPORTED_STYLE_NAME,
     NATIVE_STYLE_NAME,
@@ -1139,3 +1152,149 @@ def test_producer_retime_frame_alignment_and_ffprobe_checks(tmp_path: Path) -> N
     )
     with pytest.raises(RuntimeError, match="合成音画时长异常"):
         prod_bad._video_duration(out, check_audio=True)
+
+
+def test_bass_weighted_dp_beats_precision_and_strong_beats() -> None:
+    sr = 22050
+    dur = 28.0
+    n = int(sr * dur)
+    samples = np.zeros(n, dtype=np.float32)
+
+    # Synthesize a 105.0 BPM 4/4 funk/hip-hop groove (old hop=512 quantized this to 103.4 BPM)
+    # with strong 4/4 kick accents and distracting high-frequency off-beat hits.
+    beat_sec = 60.0 / 105.0
+    beat_idx = 0
+    t = 0.2
+    while t < dur - 0.2:
+        idx = int(t * sr)
+        is_downbeat = beat_idx % 4 == 0
+        amp = 1.0 if is_downbeat else 0.55
+        if t >= 14.0:
+            amp *= 1.4  # chorus energy lift at 14s
+        k_len = min(1200, n - idx)
+        env = np.exp(-np.linspace(0, 7, k_len, dtype=np.float32))
+        kick = np.sin(2 * np.pi * 75.0 * np.arange(k_len) / sr).astype(np.float32)
+        samples[idx : idx + k_len] += amp * env * kick
+
+        # Distracting high-frequency off-beat hi-hat/vocal attack between beats
+        off_idx = int((t + beat_sec * 0.5) * sr)
+        if off_idx + 400 < n:
+            h_env = np.exp(-np.linspace(0, 9, 400, dtype=np.float32))
+            hat = np.sin(2 * np.pi * 4200.0 * np.arange(400) / sr).astype(np.float32)
+            samples[off_idx : off_idx + 400] += 0.45 * h_env * hat
+
+        t += beat_sec
+        beat_idx += 1
+
+    analysis = analyze_waveform(samples, sample_rate=sr, audio_path="105bpm.mp3")
+    assert 104.5 <= analysis.bpm <= 105.5
+    assert len(analysis.beats_sec) >= 40
+    assert len(analysis.strong_beats_sec) >= 10
+    intervals = np.diff(analysis.beats_sec)
+    assert abs(float(np.median(intervals)) - beat_sec) < 0.015
+    assert float(np.percentile(np.abs(intervals - beat_sec), 90)) < 0.03
+
+
+def test_align_plan_to_beats_click_track_and_produce_debug_cli(tmp_path: Path) -> None:
+    beat_period = 60.0 / 105.0
+    beats = [round(i * beat_period, 3) for i in range(1, 200)]
+    strong_beats = beats[::4]
+
+    # Build a plan with intentional ~70-90ms kill drift (including retimed speed != 1.0)
+    plan = DirectorPlan(
+        demo_path="test_4matches",
+        bgm_path=str(tmp_path / "bgm.mp3"),
+        bgm_start_offset_sec=20.0,
+        bgm_volume=0.85,
+        game_volume=0.35,
+        duck_on_kills=False,
+        intro=IntroCardSpec(enabled=True, duration_sec=0.5, fade_sec=0.1),
+        outro=OutroCardSpec(enabled=True, duration_sec=2.0, fade_sec=0.2),
+        clips=[
+            DirectedClipSpec(
+                clip_id="c1",
+                source_path=str(tmp_path / "c1.mp4"),
+                order_index=0,
+                trim_start_sec=3.0,
+                duration_sec=4.0,
+                speed=1.02,
+                kill_offsets_sec=[1.25],
+                transition_after="hard_cut",
+                transition_duration_sec=0.04,
+            ),
+            DirectedClipSpec(
+                clip_id="c2",
+                source_path=str(tmp_path / "c2.mp4"),
+                order_index=1,
+                trim_start_sec=4.0,
+                duration_sec=3.0,
+                speed=1.0,
+                kill_offsets_sec=[1.10],
+                transition_after="flash_white",
+                transition_duration_sec=0.10,
+            ),
+        ],
+    )
+
+    before = compute_clip_beat_alignments(plan, fps=60, beats_sec=beats)
+    assert any(abs(r.error_ms or 0.0) > 20.0 for r in before)
+
+    after = align_plan_to_beats(plan, beats, fps=60)
+    assert len(after) == 2
+    # Both clips lock cleanly onto real beats without altering output durations
+    assert all(r.error_ms is not None and abs(r.error_ms) <= 2.0 for r in after)
+    assert [c.duration_sec for c in plan.active_clips] == [4.0, 3.0]
+    assert [c.speed for c in plan.active_clips] == [1.02, 1.0]
+
+    # Synthesize click-track WAV and verify mix command wires 3 audio inputs
+    click_wav = synthesize_click_track_wav(
+        tmp_path / "clicks.wav",
+        duration_sec=10.0,
+        beats_sec=beats,
+        strong_beats_sec=strong_beats,
+        offset_sec=20.0,
+    )
+    assert click_wav.exists()
+    with wave.open(str(click_wav), "rb") as wf:
+        assert wf.getnchannels() == 2
+        assert wf.getframerate() == 48000
+        assert wf.getnframes() == 480000
+
+    prod = DirectorProducer(RenderConfig(encoder="h264_nvenc", fps=60))
+    mix_cmd = prod.build_bgm_mix_command(
+        tmp_path / "merged.mp4",
+        tmp_path / "bgm.mp3",
+        tmp_path / "out.mp4",
+        total_duration_sec=10.0,
+        bgm_offset_sec=20.0,
+        bgm_volume=0.85,
+        game_volume=0.35,
+        duck_on_kills=False,
+        click_track_path=click_wav,
+    )
+    assert str(click_wav) in mix_cmd
+    assert "amix=inputs=3:" in mix_cmd[mix_cmd.index("-filter_complex") + 1]
+
+    # CLI `--beat-debug --bgm-shift` prints diagnostics, targets *_beat_debug.mp4,
+    # and does NOT overwrite the original director_plan.json offset on disk.
+    plan_file = plan.save_json(tmp_path / "director_plan.json")
+    cfg_file = tmp_path / "cutcut.toml"
+    cfg_file.write_text('[render]\nencoder = "h264_nvenc"\n', encoding="utf-8")
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_module.app,
+        [
+            "produce",
+            str(plan_file),
+            "--beat-debug",
+            "--bgm-shift",
+            "-0.08",
+            "--dry-run",
+            "--config",
+            str(cfg_file),
+        ],
+    )
+    assert res.exit_code == 0, res.stdout
+    assert "逐段卡点对齐诊断" in res.stdout
+    assert "test_4matches_beat_debug.mp4" in res.stdout
+    assert DirectorPlan.load_json(plan_file).bgm_start_offset_sec == 20.0

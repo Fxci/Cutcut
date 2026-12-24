@@ -18,10 +18,15 @@ from cutcut.composer.ffmpeg import FFmpegComposer, inspect_ffmpeg
 from cutcut.config import EXAMPLE_TOML, CutcutConfig
 from cutcut.demo.detector import detect_highlights
 from cutcut.demo.parser import parse_demo
+from cutcut.director.audio import analyze_audio, synthesize_click_track_wav
 from cutcut.director.bridge import probe_director_runtimes
 from cutcut.director.engine import extract_style_blueprint, generate_director_plan
 from cutcut.director.models import DirectorPlan, StyleBlueprint
-from cutcut.director.producer import DirectorProducer
+from cutcut.director.producer import (
+    DirectorProducer,
+    align_plan_to_beats,
+    compute_clip_beat_alignments,
+)
 from cutcut.director.styles import (
     IMPORTED_STYLE_NAME,
     create_style_blueprint,
@@ -1133,6 +1138,27 @@ def produce_cmd(
             help="覆盖编码器: auto / h264_nvenc / hevc_nvenc / libx264",
         ),
     ] = None,
+    snap_beats: Annotated[
+        bool,
+        typer.Option(
+            "--snap-beats",
+            help="渲染前重新分析 BGM 鼓点并按 60fps 帧边界自动校准各段入点踩拍",
+        ),
+    ] = False,
+    bgm_shift: Annotated[
+        float,
+        typer.Option(
+            "--bgm-shift",
+            help="全局微调 BGM 起播偏移（秒，如 -0.08 或 +0.10）用于快速校准体感卡点",
+        ),
+    ] = 0.0,
+    beat_debug: Annotated[
+        bool,
+        typer.Option(
+            "--beat-debug",
+            help="打印逐段踩拍误差表，并在预览成片中混入节拍器滴答声以核验鼓点与击杀对齐",
+        ),
+    ] = False,
     dry_run: Annotated[
         bool,
         typer.Option("--dry-run", help="仅生成片头片尾卡片并预览 FFmpeg 命令，不实际压制"),
@@ -1153,10 +1179,88 @@ def produce_cmd(
         raise typer.Exit(code=1)
 
     plan = DirectorPlan.load_json(director_plan_path)
+    if bgm_shift != 0.0:
+        plan.bgm_start_offset_sec = round(max(0.0, plan.bgm_start_offset_sec + bgm_shift), 3)
+
+    fps = render_cfg.fps or 60
+    work_dir = director_plan_path.parent / "director_stage"
+    bgm_analysis = None
+    if (snap_beats or beat_debug) and plan.bgm_path and plan.bgm_volume > 0.0:
+        bgm_file = Path(plan.bgm_path)
+        if bgm_file.exists():
+            try:
+                bgm_analysis = analyze_audio(bgm_file, ffmpeg_path=render_cfg.ffmpeg_path)
+            except Exception as exc:
+                if snap_beats:
+                    console.print(f"[red]BGM 节拍分析失败:[/red] {exc}")
+                    raise typer.Exit(code=1) from exc
+                console.print(f"[yellow]提示: 无法解码 BGM 生成节拍器音轨 ({exc})[/yellow]")
+
+    alignments = (
+        align_plan_to_beats(plan, bgm_analysis.beats_sec, fps=fps)
+        if snap_beats and bgm_analysis is not None and bgm_analysis.beats_sec
+        else compute_clip_beat_alignments(
+            plan,
+            fps=fps,
+            beats_sec=bgm_analysis.beats_sec if bgm_analysis is not None else None,
+        )
+    )
+
+    if snap_beats or beat_debug:
+        if bgm_analysis is not None:
+            console.print(
+                f"[cyan]BGM 节拍分析:[/cyan] BPM={bgm_analysis.bpm} · "
+                f"节拍数={len(bgm_analysis.beats_sec)} · "
+                f"重拍数={len(bgm_analysis.strong_beats_sec)} · "
+                f"Drop={bgm_analysis.drop_sec}s · "
+                f"起播偏移={plan.bgm_start_offset_sec:.3f}s"
+            )
+        beat_table = Table(title=f"逐段卡点对齐诊断（{fps}fps 帧边界）")
+        beat_table.add_column("片段", style="bold")
+        beat_table.add_column("成片起点", justify="right")
+        beat_table.add_column("首杀BGM(s)", justify="right", style="cyan")
+        beat_table.add_column("目标/近拍(s)", justify="right", style="yellow")
+        beat_table.add_column("微调(s)", justify="right")
+        beat_table.add_column("误差(ms)", justify="right")
+        for row in alignments:
+            ref_beat = (
+                row.target_beat_sec if row.target_beat_sec is not None else row.nearest_beat_sec
+            )
+            err_txt = "-" if row.error_ms is None else f"{row.error_ms:+.1f}"
+            if row.error_ms is not None and abs(row.error_ms) <= 25.0:
+                err_txt = f"[green]{err_txt}[/green]"
+            elif row.error_ms is not None:
+                err_txt = f"[yellow]{err_txt}[/yellow]"
+            beat_table.add_row(
+                row.clip_id,
+                f"{row.start_sec:.3f}s",
+                "-" if row.kill_bgm_sec is None else f"{row.kill_bgm_sec:.3f}",
+                "-" if ref_beat is None else f"{ref_beat:.3f}",
+                f"{row.applied_shift_sec:+.3f}" if row.applied_shift_sec else "-",
+                err_txt,
+            )
+        console.print(beat_table)
+
+    click_wav: Path | None = None
+    if beat_debug and bgm_analysis is not None and bgm_analysis.beats_sec:
+        est_total = (
+            (alignments[-1].start_sec + alignments[-1].output_duration_sec if alignments else 0.0)
+            + (plan.outro.duration_sec if plan.outro.enabled else 0.0)
+            + 2.0
+        )
+        click_wav = synthesize_click_track_wav(
+            work_dir / "beat_debug_clicks.wav",
+            duration_sec=max(1.0, est_total),
+            beats_sec=bgm_analysis.beats_sec,
+            strong_beats_sec=bgm_analysis.strong_beats_sec,
+            offset_sec=plan.bgm_start_offset_sec,
+        )
+
+    suffix = "_beat_debug.mp4" if beat_debug else "_fragmovie.mp4"
     final_mp4 = (
         out
         if out is not None
-        else director_plan_path.parent / f"{Path(plan.demo_path).stem}_fragmovie.mp4"
+        else director_plan_path.parent / f"{Path(plan.demo_path).stem}{suffix}"
     )
 
     producer = DirectorProducer(render_cfg)
@@ -1164,14 +1268,17 @@ def produce_cmd(
         output_file, commands = producer.produce(
             plan,
             final_mp4,
-            work_dir=director_plan_path.parent / "director_stage",
+            work_dir=work_dir,
             dry_run=dry_run,
+            click_track_path=click_wav,
         )
     except Exception as exc:
         console.print(f"[red]大片渲染失败:[/red] {exc}")
         raise typer.Exit(code=1) from exc
 
-    plan.save_json(director_plan_path)
+    # Avoid mutating director_plan.json during --beat-debug / --bgm-shift preview trials
+    if not beat_debug and bgm_shift == 0.0:
+        plan.save_json(director_plan_path)
     if dry_run:
         console.print(f"[cyan]大片渲染演练（共 {len(commands)} 条 FFmpeg 命令）:[/cyan]")
         for i, cmd in enumerate(commands, start=1):

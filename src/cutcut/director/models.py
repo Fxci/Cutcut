@@ -24,6 +24,7 @@ class AudioAnalysis(BaseModel):
     duration_sec: float
     bpm: float = 120.0
     beats_sec: list[float] = Field(default_factory=list)
+    strong_beats_sec: list[float] = Field(default_factory=list)
     drop_sec: float | None = None
     high_energy_windows: list[tuple[float, float]] = Field(default_factory=list)
 
