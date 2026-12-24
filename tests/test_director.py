@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -31,7 +32,13 @@ from cutcut.director.engine import (
     extract_style_blueprint,
     generate_director_plan,
 )
-from cutcut.director.models import AudioAnalysis, DirectorPlan, ShotCutSummary, StyleBlueprint
+from cutcut.director.models import (
+    AudioAnalysis,
+    DirectedClipSpec,
+    DirectorPlan,
+    ShotCutSummary,
+    StyleBlueprint,
+)
 from cutcut.director.producer import DirectorProducer, render_title_card_png
 from cutcut.director.styles import (
     IMPORTED_STYLE_NAME,
@@ -356,6 +363,71 @@ def test_style_extract_manual_and_producer_dry_run_with_pillow_cards(tmp_path: P
     assert "xfade=transition=fadeblack" in joined
     assert "sidechaincompress" in joined
     assert "h264_nvenc" in joined
+
+
+@pytest.mark.skipif(
+    not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="requires FFmpeg"
+)
+def test_retimed_cuts_reach_last_clip(tmp_path: Path) -> None:
+    source = tmp_path / "source.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x90:r=60:d=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=stereo:d=3",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            str(source),
+        ],
+        check=True,
+    )
+    plan = DirectorPlan(
+        demo_path="test.dem",
+        clips=[
+            DirectedClipSpec(
+                clip_id=str(i),
+                source_path=str(source),
+                order_index=i,
+                trim_start_sec=0.75,
+                duration_sec=1.2,
+                speed=speed,
+            )
+            for i, speed in enumerate([0.75, 1.2, 1.0])
+        ],
+    )
+    plan.intro.enabled = plan.outro.enabled = False
+    plan.clips[1].transition_after = "flash_white"
+    plan.clips[1].transition_duration_sec = 0.1
+    producer = DirectorProducer(RenderConfig(encoder="libx264"), width=160, height=90)
+    output, commands = producer.produce(plan, tmp_path / "merged.mp4")
+    assert commands[0].index("-ss") < commands[0].index("-i")
+    assert producer._video_duration(Path(commands[0][-1])) == pytest.approx(1.6)
+    assert producer._video_duration(Path(commands[1][-1])) == pytest.approx(1.0)
+    expected = 1.6 + 1.0 + 1.2 - 0.04 - 0.1
+    assert producer._video_duration(output, check_audio=True) == pytest.approx(expected, abs=1 / 60)
+
+
+def test_producer_rejects_video_ending_before_audio() -> None:
+    def probe(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        streams = [
+            {"codec_type": "video", "duration": "10.133333"},
+            {"codec_type": "audio", "duration": "71.252729"},
+        ]
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"streams": streams}))
+
+    producer = DirectorProducer(RenderConfig(), runner=probe)
+    with pytest.raises(RuntimeError, match="音画时长异常"):
+        producer._video_duration(Path("merged.mp4"), check_audio=True)
 
 
 def test_cli_direct_and_produce_dry_run(tmp_path: Path) -> None:

@@ -407,10 +407,18 @@ class DirectorProducer:
 
     def _video_duration(self, path: Path, *, check_audio: bool = False) -> float:
         """Use the actual video stream, not the longest stream in the container."""
-        probe = self._runner([
-            self.config.ffprobe_path, "-v", "error", "-show_entries",
-            "stream=codec_type,duration", "-of", "json", str(path),
-        ])
+        probe = self._runner(
+            [
+                self.config.ffprobe_path,
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,duration",
+                "-of",
+                "json",
+                str(path),
+            ]
+        )
         if probe.returncode:
             raise RuntimeError(f"ffprobe 无法读取 {path}: {probe.stderr}")
         durations = {
@@ -422,8 +430,10 @@ class DirectorProducer:
         if video <= 0:
             raise RuntimeError(f"缺少有效视频轨: {path}")
         audio = durations.get("audio")
-        if check_audio and audio is not None and abs(video - audio) > max(
-            0.1, 2 / (self.config.fps or 60)
+        if (
+            check_audio
+            and audio is not None
+            and abs(video - audio) > max(0.1, 2 / (self.config.fps or 60))
         ):
             raise RuntimeError(f"合成音画时长异常: 视频 {video:.3f}s，音频 {audio:.3f}s ({path})")
         return video
