@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 
@@ -227,9 +228,9 @@ class DirectorProducer:
         ]
         af_parts: list[str] = []
 
-        if abs(speed - 1.0) > 0.01:
-            vf_parts.append(f"setpts=PTS/{speed:.4f}")
-            af_parts.append(f"atempo={speed:.4f}")
+        if speed != 1.0:
+            vf_parts.extend(["settb=AVTB", f"setpts=(PTS-STARTPTS)/{speed}"])
+            af_parts.append(f"atempo={speed}")
 
         vf_parts.extend([f"fps={fps}", "format=yuv420p"])
 
@@ -239,13 +240,14 @@ class DirectorProducer:
             "-hide_banner",
             "-loglevel",
             "error",
-            "-i",
-            str(source_path),
         ]
+        # The in-point belongs to the source. The output limit is in retimed frames.
         if trim_start_sec > 0:
             cmd.extend(["-ss", f"{trim_start_sec:.3f}"])
+        cmd.extend(["-i", str(source_path)])
         if duration_sec > 0:
-            cmd.extend(["-t", f"{duration_sec:.3f}"])
+            frames = max(1, round(duration_sec / speed * fps))
+            cmd.extend(["-t", f"{frames / fps:.6f}"])
 
         cmd.extend(["-vf", ",".join(vf_parts)])
         if af_parts:
@@ -272,10 +274,19 @@ class DirectorProducer:
         for seg_path, _, _, _ in segments:
             cmd.extend(["-i", str(seg_path)])
 
+        fps = self.config.fps or 60
+        # Trim AAC packet padding before chaining. Each audio boundary must land
+        # on the same frame as xfade, including fractional-frame overlaps.
         filters: list[str] = []
+        for idx, (_, duration, _, _) in enumerate(segments):
+            samples = round(duration * 48000)
+            filters.append(
+                f"[{idx}:a]atrim=end_sample={samples},apad=whole_len={samples}[audio{idx}]"
+            )
         v_prev = "0:v"
-        a_prev = "0:a"
+        a_prev = "audio0"
         running_dur = segments[0][1]
+        end_frame = round(running_dur * fps)
 
         for idx in range(1, len(segments)):
             _, next_dur, _, _ = segments[idx]
@@ -285,21 +296,26 @@ class DirectorProducer:
             # Keep hard_cut ultra-crisp (0.04s) while honoring stylized transitions
             raw_dur = 0.04 if prev_trans == "hard_cut" else max(0.08, prev_trans_dur)
             eff_dur = min(raw_dur, max(0.04, running_dur * 0.35), max(0.04, next_dur * 0.35))
-            offset = max(0.0, running_dur - eff_dur)
+            # Round cumulative positions, not every cut, to avoid drifting off beat.
+            running_dur -= eff_dur
+            start_frame = max(0, min(end_frame - 1, round(running_dur * fps)))
+            offset = start_frame / fps
+            overlap = (end_frame - start_frame) / fps
             xfade_name = _XFADE_MAP.get(prev_trans, "fade")
 
             v_out = f"v{idx}"
             a_out = f"a{idx}"
             filters.append(
                 f"[{v_prev}][{idx}:v]xfade=transition={xfade_name}:"
-                f"duration={eff_dur:.3f}:offset={offset:.3f}[{v_out}]"
+                f"duration={overlap:.6f}:offset={offset:.6f}[{v_out}]"
             )
             filters.append(
-                f"[{a_prev}][{idx}:a]acrossfade=d={eff_dur:.3f}:c1=tri:c2=tri[{a_out}]"
+                f"[{a_prev}][audio{idx}]acrossfade=d={overlap:.6f}:c1=tri:c2=tri[{a_out}]"
             )
             v_prev = v_out
             a_prev = a_out
-            running_dur = offset + next_dur
+            running_dur += next_dur
+            end_frame = start_frame + round(next_dur * fps)
 
         cmd.extend(
             [
@@ -389,6 +405,29 @@ class DirectorProducer:
                 f"STDERR: {(proc.stderr or '').strip()}"
             )
 
+    def _video_duration(self, path: Path, *, check_audio: bool = False) -> float:
+        """Use the actual video stream, not the longest stream in the container."""
+        probe = self._runner([
+            self.config.ffprobe_path, "-v", "error", "-show_entries",
+            "stream=codec_type,duration", "-of", "json", str(path),
+        ])
+        if probe.returncode:
+            raise RuntimeError(f"ffprobe 无法读取 {path}: {probe.stderr}")
+        durations = {
+            stream["codec_type"]: float(stream["duration"])
+            for stream in json.loads(probe.stdout)["streams"]
+            if stream.get("duration") not in (None, "N/A")
+        }
+        video = durations.get("video", 0.0)
+        if video <= 0:
+            raise RuntimeError(f"缺少有效视频轨: {path}")
+        audio = durations.get("audio")
+        if check_audio and audio is not None and abs(video - audio) > max(
+            0.1, 2 / (self.config.fps or 60)
+        ):
+            raise RuntimeError(f"合成音画时长异常: 视频 {video:.3f}s，音频 {audio:.3f}s ({path})")
+        return video
+
     def produce(
         self,
         plan: DirectorPlan,
@@ -453,7 +492,7 @@ class DirectorProducer:
             commands.append(cmd)
             if not dry_run:
                 self._run_checked(cmd)
-            eff_dur = round(clip.duration_sec / max(clip.speed, 0.5), 3)
+            eff_dur = clip.duration_sec / clip.speed
             segments.append(
                 (prep_mp4, eff_dur, clip.transition_after, clip.transition_duration_sec)
             )
@@ -504,17 +543,21 @@ class DirectorProducer:
             if not dry_run:
                 self._run_checked(merge_cmd)
         else:
+            if not dry_run:
+                segments = [
+                    (path, self._video_duration(path), transition, duration)
+                    for path, _, transition, duration in segments
+                ]
             merge_cmd = self.build_transition_merge_command(segments, merged_target, encoder)
             commands.append(merge_cmd)
             if not dry_run:
                 self._run_checked(merge_cmd)
-            total_est_dur = max(
-                1.0,
-                total_est_dur - sum(
+                total_est_dur = self._video_duration(merged_target, check_audio=True)
+            else:
+                total_est_dur -= sum(
                     (0.04 if trans == "hard_cut" else max(0.08, tdur))
                     for _, _, trans, tdur in segments[:-1]
-                ),
-            )
+                )
 
         # 5. Optional BGM Mix + Sidechain Ducking
         if needs_bgm and plan.bgm_path:
@@ -534,6 +577,7 @@ class DirectorProducer:
             commands.append(bgm_cmd)
             if not dry_run:
                 self._run_checked(bgm_cmd)
+                self._video_duration(final_path, check_audio=True)
 
         plan.final_output_path = str(final_path)
         return final_path, commands

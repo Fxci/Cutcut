@@ -5,9 +5,12 @@ from __future__ import annotations
 import re
 import socket
 import time
+from pathlib import PureWindowsPath
 from typing import Self
 
-# Matches common CS2 `demo_info` outputs such as:
+_MARKED_TICK = re.compile(r"Marked tick (\d+) in '([^'\r\n]+)'", re.IGNORECASE)
+
+# Older console formats accepted by parse_tick_from_console:
 #   "Currently playing demo.dem at tick 12345 / 98765"
 #   "tick: 12345"
 #   "Tick 12345"
@@ -21,6 +24,8 @@ _TICK_PATTERNS = (
 
 def parse_tick_from_console(output: str) -> int | None:
     """Extract the latest demo tick number reported by CS2 console output."""
+    if marks := _MARKED_TICK.findall(output):
+        return int(marks[-1][0])
     matches: list[int] = []
     for pattern in _TICK_PATTERNS:
         for found in pattern.findall(output):
@@ -123,10 +128,19 @@ class CS2NetconClient:
         self.send(command)
         return self.read_available(wait_sec=wait_sec)
 
-    def get_current_tick(self, wait_sec: float = 0.2) -> int | None:
-        """Ask CS2 for the active demo tick via `demo_info`."""
-        response = self.query("demo_info", wait_sec=wait_sec)
-        return parse_tick_from_console(response)
+    def get_current_tick(
+        self, wait_sec: float = 0.2, *, demo_name: str | None = None
+    ) -> int | None:
+        """Read a demo-relative tick. demo_info only prints file metadata on CS2."""
+        response = self.query("demo_marktick", wait_sec=wait_sec)
+        # Ignore unrelated game ticks and asynchronous seek diagnostics.
+        marks = _MARKED_TICK.findall(response)
+        if not marks:
+            return None
+        tick, name = marks[-1]
+        if demo_name and PureWindowsPath(name) != PureWindowsPath(demo_name):
+            return None
+        return int(tick)
 
     def wait_for_tick(
         self,
@@ -138,7 +152,7 @@ class CS2NetconClient:
     ) -> int | None:
         """Wait until demo reaches `target_tick`, falling back to wall-clock duration.
 
-        If CS2 replies to `demo_info` with parseable tick numbers, we stop as soon
+        If CS2 replies to `demo_marktick` with parseable tick numbers, we stop as soon
         as `current_tick >= target_tick`. Otherwise we sleep for `fallback_duration_sec`
         so recording stays robust across CS2 console output changes.
         """

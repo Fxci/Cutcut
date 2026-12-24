@@ -90,12 +90,13 @@ class CS2OBSRecorder(RecorderBackend):
 
     def build_setup_commands(self, demo_play_arg: str) -> list[str]:
         """Return console commands executed to load a demo and configure clean playback."""
-        cmds = [f'playdemo "{demo_play_arg}"']
+        # The UI reads its initial mode on playdemo. "demoui false" cycles modes.
+        cmds = ["demo_ui_mode 0"] if self.cs2_config.hide_demoui else []
+        cmds.append(f'playdemo "{demo_play_arg}"')
         if self.cs2_config.hide_demoui:
-            cmds.append("sv_cheats 1")
+            cmds.append("cl_spec_show_bindings 0")
         if self.cs2_config.disable_autodirector:
             cmds.append("spec_autodirector 0")
-            cmds.append("tv_autodirector 0")
         if self.cs2_config.disable_xray:
             cmds.append("spec_show_xray 0")
         if self.cs2_config.hide_hud:
@@ -104,8 +105,8 @@ class CS2OBSRecorder(RecorderBackend):
             cmds.append("cl_draw_only_deathnotices 0")
         if self.cs2_config.mute_chat:
             cmds.append("tv_nochat 1")
-        if self.cs2_config.hide_demoui:
-            cmds.append("demoui false")
+        if self.cs2_config.spec_mode == 1:
+            cmds.append("crosshair 1")
         cmds.extend(self.cs2_config.extra_console_commands)
         return cmds
 
@@ -165,6 +166,7 @@ class CS2OBSRecorder(RecorderBackend):
         return STAGED_DEMO_NAME, staged_path
 
     def _ensure_cs2_running(self) -> None:
+        self._cs2_proc = None
         if not self.cs2_config.auto_launch:
             return
 
@@ -187,32 +189,32 @@ class CS2OBSRecorder(RecorderBackend):
         logger.info("Launching CS2: %s", " ".join(cmd))
         self._cs2_proc = subprocess.Popen(cmd)
 
-    def _wait_for_demo_loaded(self, netcon: CS2NetconClient) -> None:
-        """Poll `demo_info` until the map and demo finish loading (tick > 0)."""
-        max_wait = max(self.cs2_config.demo_load_wait_sec, self.cs2_config.demo_ready_timeout_sec)
-        fallback_wait = self.cs2_config.demo_load_wait_sec
-        if max_wait <= 0:
-            return
-
-        start = time.monotonic()
-        hard_deadline = start + max_wait
-        fallback_deadline = start + fallback_wait
-        saw_any_tick_reply = False
-
-        while time.monotonic() < hard_deadline:
-            tick = netcon.get_current_tick(wait_sec=0.2)
+    def _wait_for_demo_loaded(self, netcon: CS2NetconClient, demo_name: str) -> None:
+        """Require advancing ticks from this demo, even after a slow cold launch."""
+        cfg = self.cs2_config
+        deadline = time.monotonic() + cfg.demo_ready_timeout_sec
+        previous = 0
+        while time.monotonic() < deadline:
+            tick = netcon.get_current_tick(demo_name=demo_name)
             if tick is not None:
-                saw_any_tick_reply = True
-                if tick > 0:
-                    # Give map entities and HUD a brief moment to settle after initial load
-                    settle = min(1.5, fallback_wait)
-                    if settle > 0:
-                        time.sleep(settle)
+                # The loading screen can persist after the first positive tick.
+                if 0 < previous < tick:
+                    time.sleep(min(3.0, cfg.demo_load_wait_sec))
                     return
-            elif not saw_any_tick_reply and time.monotonic() >= fallback_deadline:
-                return
+                previous = tick
+            time.sleep(cfg.tick_poll_interval_sec)
+        raise TimeoutError(f"CS2 demo 未就绪，未检测到连续推进的 tick: {demo_name}")
 
-            time.sleep(min(0.4, max(0.05, self.cs2_config.tick_poll_interval_sec)))
+    def _wait_for_seek(self, netcon: CS2NetconClient, seek_tick: int) -> None:
+        """A paused seek may span several full-packet updates."""
+        deadline = time.monotonic() + self.cs2_config.demo_ready_timeout_sec
+        tick = None
+        while time.monotonic() < deadline:
+            tick = netcon.get_current_tick()
+            if tick == seek_tick:
+                return
+            time.sleep(self.cs2_config.tick_poll_interval_sec)
+        raise TimeoutError(f"CS2 跳转未完成，目标 tick {seek_tick}，实际 {tick}")
 
     def record_plan(
         self,
@@ -236,15 +238,16 @@ class CS2OBSRecorder(RecorderBackend):
             raise FileNotFoundError(f"Demo file not found: {demo_path}")
 
         staged_cleanup: Path | None = None
+        demo_requested = False
         netcon = self._netcon_factory()
         obs = self._obs_factory()
 
         try:
-            demo_play_arg, staged_cleanup = self._stage_demo_if_needed(demo_path)
-            self._ensure_cs2_running()
-
-            netcon.connect(retry_timeout_sec=self.cs2_config.netcon_connect_timeout_sec)
             obs.connect()
+            if obs.is_recording():
+                raise RuntimeError("OBS 正在录制，请先结束当前录制。")
+            if hasattr(obs, "prepare_capture"):
+                obs.prepare_capture()
 
             target_rec_dir = (
                 Path(self.obs_config.recording_dir)
@@ -253,11 +256,14 @@ class CS2OBSRecorder(RecorderBackend):
             )
             obs.set_record_directory(target_rec_dir)
 
-            setup_cmds = self.build_setup_commands(demo_play_arg)
-            netcon.send(setup_cmds[0])  # playdemo
-            self._wait_for_demo_loaded(netcon)
-            for cmd in setup_cmds[1:]:
+            demo_play_arg, staged_cleanup = self._stage_demo_if_needed(demo_path)
+            self._ensure_cs2_running()
+            netcon.connect(retry_timeout_sec=self.cs2_config.netcon_connect_timeout_sec)
+            for cmd in self.build_setup_commands(demo_play_arg):
                 netcon.send(cmd)
+                if cmd.startswith("playdemo "):
+                    demo_requested = True
+                    self._wait_for_demo_loaded(netcon, demo_play_arg)
                 time.sleep(0.05)
 
             total = len(selected)
@@ -271,6 +277,7 @@ class CS2OBSRecorder(RecorderBackend):
                 netcon.send(f"demo_gototick {seek_tick}")
                 if self.cs2_config.seek_wait_sec > 0:
                     time.sleep(self.cs2_config.seek_wait_sec)
+                self._wait_for_seek(netcon, seek_tick)
 
                 # Resume briefly so Source 2 ticks a few frames before locking POV
                 netcon.send("demo_resume")
@@ -284,8 +291,11 @@ class CS2OBSRecorder(RecorderBackend):
                 if self.cs2_config.seek_wait_sec > 0:
                     time.sleep(0.2)
 
-                observed_start = netcon.get_current_tick()
-                actual_start_tick = observed_start if observed_start is not None else seek_tick
+                actual_start_tick = netcon.get_current_tick(demo_name=demo_play_arg)
+                if actual_start_tick is None or not seek_tick < actual_start_tick < clip.end_tick:
+                    raise RuntimeError(
+                        f"CS2 恢复播放失败，取消录制 {clip.clip_id}，tick={actual_start_tick}"
+                    )
 
                 self._notify(idx, total, clip, "recording")
                 obs.start_record()
@@ -294,14 +304,15 @@ class CS2OBSRecorder(RecorderBackend):
                     0.5,
                     (clip.end_tick - actual_start_tick) / max(plan.tickrate, 1.0),
                 )
-                netcon.wait_for_tick(
-                    clip.end_tick,
-                    fallback_duration_sec=expected_sec,
-                    poll_interval_sec=self.cs2_config.tick_poll_interval_sec,
-                )
-
-                netcon.send("demo_pause")
-                raw_path = obs.stop_record()
+                try:
+                    netcon.wait_for_tick(
+                        clip.end_tick,
+                        fallback_duration_sec=expected_sec,
+                        poll_interval_sec=self.cs2_config.tick_poll_interval_sec,
+                    )
+                    netcon.send("demo_pause")
+                finally:
+                    raw_path = obs.stop_record()
 
                 clip.recorded_path = self._relocate_recording(raw_path, out_dir, clip.clip_id)
                 clip.trim_start_sec = round(
@@ -313,6 +324,16 @@ class CS2OBSRecorder(RecorderBackend):
         finally:
             with contextlib.suppress(Exception):
                 obs.close()
+            if demo_requested and self.cs2_config.quit_after_record:
+                try:
+                    # Closing immediately after send can discard quit on a busy netcon.
+                    netcon.query("quit", wait_sec=1.0)
+                    if self._cs2_proc is not None:
+                        self._cs2_proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    logger.warning("已发送退出命令，CS2 在 10 秒后仍在运行")
+                except (OSError, RuntimeError) as exc:
+                    logger.warning("CS2 退出命令发送失败: %s", exc)
             with contextlib.suppress(Exception):
                 netcon.close()
             if staged_cleanup is not None and staged_cleanup.exists():
@@ -360,6 +381,8 @@ class CS2OBSRecorder(RecorderBackend):
             clip.trim_start_sec = trim_sec
             self._notify(idx, len(selected), clip, "dry-run")
 
+        if self.cs2_config.quit_after_record:
+            lines.append("CS2> quit")
         script_path = out_dir / "recording_dry_run.txt"
         script_path.write_text("\n".join(lines), encoding="utf-8")
         return plan
@@ -374,7 +397,12 @@ class CS2OBSRecorder(RecorderBackend):
         if src.resolve() == dest.resolve():
             return str(dest)
         try:
-            shutil.move(str(src), str(dest))
+            # OBS may still hold a hybrid MP4 open. shutil.move would fall back
+            # to copying the unfinished file if an in-place rename fails.
+            if src.resolve().anchor == dest.resolve().anchor:
+                src.rename(dest)
+            else:
+                shutil.move(str(src), str(dest))
             return str(dest)
         except OSError:
             return str(src)

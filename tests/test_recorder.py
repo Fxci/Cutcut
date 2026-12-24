@@ -4,11 +4,16 @@ from __future__ import annotations
 
 from collections import deque
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
 
 from cutcut.config import CS2Config, OBSConfig
 from cutcut.demo.detector import detect_highlights
 from cutcut.recorder.cs2_obs import CS2OBSRecorder
 from cutcut.recorder.netcon import CS2NetconClient, parse_tick_from_console
+from cutcut.recorder.obs import OBSRecorderClient
 from tests.fixtures import build_sample_match
 
 
@@ -45,14 +50,14 @@ class FakeNetconSocket:
                 self.playing = True
             elif cmd == "demo_pause":
                 self.playing = False
-            elif cmd == "demo_info":
+            elif cmd == "demo_marktick":
                 if self._load_polls_remaining > 0:
                     self._load_polls_remaining -= 1
                     reply = "Loading demo...\n"
                 else:
                     if self.playing:
-                        self.current_tick = max(self.current_tick, 64) + 800
-                    reply = f"Currently playing sample.dem at tick {self.current_tick} / 26880\n"
+                        self.current_tick += 64
+                    reply = f"Marked tick {self.current_tick} in '_cutcut_active.dem'\n"
                 self._recv_queue.append(reply.encode("utf-8"))
 
     def recv(self, _: int) -> bytes:
@@ -102,6 +107,9 @@ class MockOBSClient:
     def is_recording(self) -> bool:
         return self.recording
 
+    def prepare_capture(self) -> None:
+        self.events.append("prepare")
+
     def start_record(self) -> None:
         self.recording = True
         self._counter += 1
@@ -119,6 +127,131 @@ def test_parse_tick_from_console_variants() -> None:
     assert parse_tick_from_console("Currently playing demo.dem at tick 12345 / 99999") == 12345
     assert parse_tick_from_console("current tick: 4321") == 4321
     assert parse_tick_from_console("no tick here") is None
+    assert parse_tick_from_console("Marked tick 25882 in 'sample.dem'\r\n") == 25882
+    assert parse_tick_from_console("server_start_tick: 1290\nplayback_ticks: 148051") is None
+
+
+def test_marktick_ignores_stale_demo_and_server_messages() -> None:
+    client = CS2NetconClient()
+    client.query = Mock(
+        side_effect=[
+            "Marked tick 123 in 'old.dem'",
+            "CGameRules - paused on tick 27172",
+            "Marked tick 25882 in 'active.dem'",
+        ]
+    )
+    assert client.get_current_tick(demo_name="active.dem") is None
+    assert client.get_current_tick() is None
+    assert client.get_current_tick(demo_name="active.dem") == 25882
+
+
+def test_setup_can_leave_ui_and_crosshair_untouched() -> None:
+    rec = CS2OBSRecorder(CS2Config(hide_demoui=False, spec_mode=3), OBSConfig())
+    cmds = rec.build_setup_commands("sample.dem")
+    assert cmds[0] == 'playdemo "sample.dem"'
+    assert not any(c.startswith(("demo", "cl_spec_show_bindings", "crosshair")) for c in cmds)
+
+
+@pytest.mark.parametrize("tick", [None, 0, 500])
+def test_missing_or_frozen_demo_never_starts_recording(
+    tick: int | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = detect_highlights(build_sample_match(), players_filter=["Fxci"])
+    demo = tmp_path / "test.dem"
+    demo.touch()
+    plan.demo_path = str(demo)
+    client = Mock(spec=CS2NetconClient)
+    client.get_current_tick.return_value = tick
+    obs = MockOBSClient(tmp_path)
+    recorder = CS2OBSRecorder(
+        CS2Config(
+            csgo_dir=str(tmp_path),
+            auto_launch=False,
+            demo_load_wait_sec=0,
+            demo_ready_timeout_sec=1,
+        ),
+        OBSConfig(),
+        netcon_factory=lambda: client,
+        obs_factory=lambda: obs,
+    )
+    clock = Mock(monotonic=Mock(side_effect=[0, 0.1, 0.5, 1.1]))
+    monkeypatch.setattr("cutcut.recorder.cs2_obs.time", clock)
+    with pytest.raises(TimeoutError, match="未就绪"):
+        recorder.record_plan(plan, tmp_path)
+    client.query.assert_called_once_with("quit", wait_sec=1.0)
+    assert not any(e.startswith("start:") for e in obs.events)
+    assert obs.events[-1] == "close"
+
+
+def test_failed_seek_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    recorder = CS2OBSRecorder(CS2Config(demo_ready_timeout_sec=1), OBSConfig())
+    client = Mock(spec=CS2NetconClient)
+    client.get_current_tick.return_value = 131
+    clock = Mock(monotonic=Mock(side_effect=[0, 0.1, 1.1]))
+    monkeypatch.setattr("cutcut.recorder.cs2_obs.time", clock)
+    with pytest.raises(TimeoutError, match="25882"):
+        recorder._wait_for_seek(client, 25882)
+
+
+def test_obs_cursor_stays_disabled_after_close() -> None:
+    client = Mock()
+    client.get_current_program_scene.return_value.current_program_scene_name = "Scene"
+    client.get_scene_item_list.return_value.scene_items = [
+        dict(inputKind="game_capture", sceneItemEnabled=True, sourceName="CS2"),
+        dict(inputKind="game_capture", sceneItemEnabled=False, sourceName="Disabled"),
+        dict(inputKind="game_capture", sceneItemEnabled=True, sourceName="Other"),
+    ]
+    client.get_input_default_settings.return_value.default_input_settings = {"capture_cursor": True}
+    settings = {
+        "CS2": {"capture_mode": "window", "window": "CS2:SDL_app:cs2.exe"},
+        "Other": {"capture_mode": "window", "window": "Other:SDL_app:other.exe"},
+    }
+    client.get_input_settings.side_effect = lambda name: SimpleNamespace(
+        input_settings=settings[name]
+    )
+    client.set_input_settings.side_effect = lambda name, patch, overlay: settings[name].update(
+        patch
+    )
+    client.get_stream_status.return_value.output_active = False
+    obs = OBSRecorderClient(OBSConfig())
+    obs._client = client
+    try:
+        obs.prepare_capture()
+        obs.prepare_capture()
+        assert settings["CS2"]["capture_cursor"] is False
+        assert "capture_cursor" not in settings["Other"]
+    finally:
+        obs.close()
+    assert settings["CS2"]["capture_cursor"] is False
+    client.set_input_settings.assert_called_once_with("CS2", {"capture_cursor": False}, True)
+
+
+def test_busy_obs_leaves_cs2_alone(tmp_path: Path) -> None:
+    plan = detect_highlights(build_sample_match(), players_filter=["Fxci"])
+    demo = tmp_path / "demo.dem"
+    demo.touch()
+    plan.demo_path = str(demo)
+    netcon = Mock(spec=CS2NetconClient)
+    obs = MockOBSClient(tmp_path)
+    obs.recording = True
+    recorder = CS2OBSRecorder(
+        CS2Config(), OBSConfig(), netcon_factory=lambda: netcon, obs_factory=lambda: obs
+    )
+    with pytest.raises(RuntimeError, match="OBS 正在录制"):
+        recorder.record_plan(plan, tmp_path)
+    netcon.connect.assert_not_called()
+    netcon.send.assert_not_called()
+    netcon.query.assert_not_called()
+    assert obs.recording
+
+
+def test_open_obs_file_keeps_original_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = tmp_path / "timestamp.mp4"
+    source.write_bytes(b"in progress")
+    monkeypatch.setattr(Path, "rename", Mock(side_effect=PermissionError))
+    recorder = CS2OBSRecorder(CS2Config(), OBSConfig())
+    assert recorder._relocate_recording(str(source), tmp_path, "r05") == str(source)
+    assert not (tmp_path / "r05.mp4").exists()
 
 
 def test_launch_command_injects_region_without_duplicates() -> None:
@@ -221,7 +354,11 @@ def test_cs2_obs_recorder_end_to_end_with_mock_netcon(tmp_path: Path) -> None:
     assert any(c.startswith('playdemo "_cutcut_active.dem"') for c in fake_sock.commands)
     assert "spec_autodirector 0" in fake_sock.commands
     assert "spec_show_xray 0" in fake_sock.commands
-    assert "demoui false" in fake_sock.commands
+    assert fake_sock.commands[:2] == ["demo_ui_mode 0", 'playdemo "_cutcut_active.dem"']
+    assert not any(cmd.startswith("demoui") for cmd in fake_sock.commands)
+    assert "cl_spec_show_bindings 0" in fake_sock.commands
+    assert "crosshair 1" in fake_sock.commands
+    assert obs_mock.events.index("prepare") < obs_mock.events.index("start:1")
     assert "spec_mode 1" in fake_sock.commands
     assert "spec_mode 4" not in fake_sock.commands
     assert sum(1 for c in fake_sock.commands if c.startswith("demo_gototick ")) == 2
@@ -234,9 +371,43 @@ def test_cs2_obs_recorder_end_to_end_with_mock_netcon(tmp_path: Path) -> None:
     first_spec_mode = fake_sock.commands.index("spec_mode 1", first_resume)
     first_spec_player = fake_sock.commands.index('spec_player "Fxci"', first_spec_mode)
     assert first_goto < first_resume < first_spec_mode < first_spec_player
+    assert "demo_marktick" in fake_sock.commands[first_goto:first_resume]
 
     assert obs_mock.events.count("start:1") == 1
     assert obs_mock.events.count("stop:2") == 1
+    assert fake_sock.commands.count("quit") == 1
+    assert fake_sock.commands[-1] == "quit"
+
+
+def test_recording_error_stops_obs_before_quit(tmp_path: Path) -> None:
+    plan = detect_highlights(build_sample_match(), players_filter=["Fxci"])
+    demo = tmp_path / "demo.dem"
+    demo.touch()
+    plan.demo_path = str(demo)
+    obs = MockOBSClient(tmp_path)
+    netcon = Mock(spec=CS2NetconClient)
+    seek = plan.selected_clips[0].start_tick
+    netcon.get_current_tick.side_effect = [1, 2, seek, seek + 10]
+    netcon.wait_for_tick.side_effect = RuntimeError("interrupted")
+    netcon.query.side_effect = lambda cmd, wait_sec: obs.events.append(cmd)
+    recorder = CS2OBSRecorder(
+        CS2Config(
+            csgo_dir=str(tmp_path),
+            auto_launch=False,
+            hide_demoui=False,
+            demo_load_wait_sec=0,
+            seek_wait_sec=0,
+            seek_buffer_sec=0,
+        ),
+        OBSConfig(),
+        netcon_factory=lambda: netcon,
+        obs_factory=lambda: obs,
+    )
+    with pytest.raises(RuntimeError, match="interrupted"):
+        recorder.record_plan(plan, tmp_path)
+    assert obs.events.index("prepare") < obs.events.index("start:1")
+    assert obs.events.index("stop:1") < obs.events.index("quit")
+    assert not obs.recording
 
 
 def test_cs2_obs_recorder_dry_run_creates_script(tmp_path: Path) -> None:
@@ -254,4 +425,8 @@ def test_cs2_obs_recorder_dry_run_creates_script(tmp_path: Path) -> None:
     assert "CS2> spec_mode 1" in content
     assert "CS2> demo_gototick" in content
     assert "OBS> StartRecord" in content
+    assert content.rstrip().endswith("CS2> quit")
+    recorder.cs2_config.quit_after_record = False
+    recorder.record_plan(plan, out_dir, dry_run=True)
+    assert "CS2> quit" not in script.read_text(encoding="utf-8")
     assert all(c.recorded_path is not None for c in updated.selected_clips)

@@ -54,6 +54,7 @@ class CS2Config(BaseModel):
         ]
     )
     auto_launch: bool = True
+    quit_after_record: bool = True
     hide_hud: bool = False
     hide_demoui: bool = True
     disable_xray: bool = True
@@ -178,9 +179,11 @@ netcon_host = "127.0.0.1"
 netcon_port = 2121
 launch_args = ["-insecure", "-novid", "-sw", "-w", "1920", "-h", "1080", "+developer", "1"]
 auto_launch = true
+# 当前时间线最后一段停录后退出 CS2，包括已连接的客户端
+quit_after_record = true
 # v1 默认保留原生 HUD，设为 true 可只留击杀提示 (cl_draw_only_deathnotices 1)
 hide_hud = false
-# 自动隐藏底部 demoui 播放进度条与鼠标指针
+# 加载前禁用 Demo 底栏，隐藏观战快捷键
 hide_demoui = true
 # 回放默认关闭透视红框，观感更贴近实战第一视角
 disable_xray = true

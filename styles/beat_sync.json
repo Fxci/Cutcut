@@ -1,0 +1,36 @@
+{
+  "name": "beat_sync",
+  "description": "强节拍驱动的 CS2 集锦风格。前段保留完整交战过程，高潮以枪声、击杀和鼓点同步的连续硬切爆发，辅以短促闪白与动态模糊，最后定格胜利画面收尾。",
+  "builtin": false,
+  "status": "ready",
+  "effects_enabled": true,
+  "source_videos": [
+    "D:\\expansion tools\\Cutcut\\references\\beat_sync\\01.mp4",
+    "D:\\expansion tools\\Cutcut\\references\\beat_sync\\02.mp4",
+    "D:\\expansion tools\\Cutcut\\references\\beat_sync\\03.mp4",
+    "D:\\expansion tools\\Cutcut\\references\\beat_sync\\04.mp4",
+    "D:\\expansion tools\\Cutcut\\references\\beat_sync\\05.mp4",
+    "D:\\expansion tools\\Cutcut\\references\\beat_sync\\06.mp4"
+  ],
+  "avg_shot_sec": 1.08,
+  "hard_cut_ratio": 0.92,
+  "beat_sync_enabled": true,
+  "ordering_strategy": "climax_at_drop",
+  "preferred_transitions": [
+    "hard_cut",
+    "zoom_blur",
+    "flash_white"
+  ],
+  "intro_duration_sec": 0.5,
+  "outro_duration_sec": 4.0,
+  "bgm_volume": 0.85,
+  "game_volume": 0.35,
+  "duck_on_kills": false,
+  "editing_notes": [
+    "开场直接进入第一人称实战，用约0.5秒的动态模糊或亮度渐变引入画面。",
+    "铺垫段保留走位、架枪和连续交战，逐步从每4至8拍一镜加速到每2拍一镜。",
+    "将最精彩的击杀对齐Drop重拍，高潮按60/BPM秒一镜连续硬切，密集鼓点可短暂切至半拍。",
+    "优先让步枪爆头、急停连杀或大狙开火瞬间踩中鼓点；步枪与手枪片段依靠击杀瞬态和拉枪换弹衔接，大狙片段可借开镜退镜衔接，仅在段落或跨局切换时使用短促闪白或缩放模糊。",
+    "保持音乐主导，压低游戏原声，保留清晰的枪击瞬态。末杀后定格切刀或胜利画面约4秒，再快速缩小至黑场。"
+  ]
+}

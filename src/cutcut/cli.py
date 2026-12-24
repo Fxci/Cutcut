@@ -207,8 +207,16 @@ def doctor_cmd(
             rec_dir = obs_client.get_record_directory()
             obs_ok = True
             obs_detail = f"已连接 {cfg.obs.host}:{cfg.obs.port} (录制目录: {rec_dir})"
+            for name, _, targets_cs2 in obs_client.cursor_sources():
+                if targets_cs2:
+                    obs_detail += f"\n{name} 已开启捕获光标，非直播时 record 将关闭并保存。"
+                else:
+                    obs_detail += f"\n请在 OBS 源「{name}」属性中取消勾选「捕获光标」。"
         except Exception as exc:
-            obs_detail = f"端口已开放但鉴权/握手失败: {exc}"
+            if obs_ok:
+                obs_detail += f"\n无法检查采集源的光标设置: {exc}"
+            else:
+                obs_detail = f"端口已开放但鉴权/握手失败: {exc}"
         finally:
             obs_client.close()
     else:

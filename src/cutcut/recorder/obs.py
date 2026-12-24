@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from pathlib import Path
 from typing import Any, Protocol, Self
 
 from cutcut.config import OBSConfig
+
+logger = logging.getLogger(__name__)
 
 
 class OBSClientProtocol(Protocol):
@@ -58,6 +61,42 @@ class OBSRecorderClient:
             raise RuntimeError("OBSRecorderClient is not connected.")
         return self._client
 
+    def cursor_sources(self) -> list[tuple[str, str, bool]]:
+        """List enabled cursor settings as (source, key, explicitly targets CS2)."""
+        client = self._require_client()
+        scene = client.get_current_program_scene().current_program_scene_name
+        sources = []
+        for item in client.get_scene_item_list(scene).scene_items:
+            kind = item["inputKind"]
+            if not item["sceneItemEnabled"] or kind not in (
+                "game_capture",
+                "window_capture",
+                "monitor_capture",
+            ):
+                continue
+            name = item["sourceName"]
+            defaults = client.get_input_default_settings(kind).default_input_settings
+            settings = {**defaults, **client.get_input_settings(name).input_settings}
+            key = "capture_cursor" if "capture_cursor" in settings else "cursor"
+            targets_cs2 = (
+                kind == "window_capture"
+                or (kind == "game_capture" and settings.get("capture_mode") == "window")
+            ) and settings.get("window", "").lower().endswith(":cs2.exe")
+            if settings.get(key):
+                sources.append((name, key, targets_cs2))
+        return sources
+
+    def prepare_capture(self) -> None:
+        """Keep cursor capture disabled on explicitly bound CS2 inputs."""
+        client = self._require_client()
+        for name, key, targets_cs2 in self.cursor_sources():
+            if not targets_cs2 or client.get_stream_status().output_active:
+                logger.warning("OBS 源 %s 仍会捕获光标，请在源属性中取消勾选「捕获光标」", name)
+                continue
+            client.set_input_settings(name, {key: False}, True)
+            if client.get_input_settings(name).input_settings.get(key) is not False:
+                raise RuntimeError(f"无法关闭 OBS 源 {name} 的「捕获光标」")
+
     def set_record_directory(self, directory: str | Path) -> None:
         target = Path(directory).resolve()
         target.mkdir(parents=True, exist_ok=True)
@@ -74,8 +113,7 @@ class OBSRecorderClient:
     def start_record(self) -> None:
         client = self._require_client()
         if self.is_recording():
-            client.stop_record()
-            time.sleep(self.config.post_stop_settle_sec)
+            raise RuntimeError("OBS 正在录制，请先结束当前录制。")
         client.start_record()
 
     def stop_record(self) -> str:

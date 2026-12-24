@@ -31,7 +31,7 @@ Cutcut 是一款面向本地 PC（推荐 RTX 5060 / 5070 等支持 NVENC 的显�
 - **v2 预留锚点**：每个片段在 `timeline.json` 中都保存了每一杀的精确 `offset_sec`，后续接 BGM 卡点和击杀特效无需重新识别视频。
 - **CS2 + OBS 自动化录制**：
   - 外部路径/中文路径 `.dem` 自动暂存到 CS2 `game/csgo/` 目录，避免 `playdemo` 路径报错；
-  - 通过 `-netconport` TCP 发送 `demo_gototick`、`spec_mode 4`、`spec_player`，并主动轮询 `demo_info` 精确同步录制结束 tick；
+  - 通过 `-netconport` 发送 `demo_gototick`、`spec_mode 1` 和 `spec_player`，用 `demo_marktick` 核对 Demo 加载、跳转及录制进度。
   - 通过 OBS 内置 WebSocket v5 自动启停录制并回传原片路径。
 - **FFmpeg + RTX NVENC 极速出片**：自动探测 `h264_nvenc`（支持 `hevc_nvenc` / `av1_nvenc` / `libx264` 降级），精确裁去跳转缓冲帧后无损拼接，完整保留游戏原生音画。
 
@@ -54,6 +54,9 @@ uv run cutcut doctor
 1. **FFmpeg**：运行 `winget install Gyan.FFmpeg`（安装后重开终端即可识别，RTX 5060/5070 自动启用 `h264_nvenc`）。
 2. **OBS Studio（28+）**：
    - 添加「游戏采集」源并锁定 CS2 窗口，确保桌面音频正常；
+   - `cutcut doctor` 只读检查当前节目场景的直接采集源。非直播时，`record` 自动关闭并保存明确绑定 `cs2.exe` 的游戏或窗口采集源的「捕获光标」。直播、显示器采集、自动匹配窗口或嵌套场景请手动取消勾选「捕获光标」。
+   - 默认 `hide_demoui = true` 会隐藏 Demo 底栏和观战快捷键。整条时间线录完后，Cutcut 向本次播放 Demo 的 CS2 客户端发送 `quit`，包括录制前已启动的客户端。需要跨任务复用客户端时可在 `[cs2]` 设置 `quit_after_record = false`。
+   - 默认第一人称会执行 `crosshair 1`，沿用游戏的准星样式。若无法确认 Demo 正在推进或未到达目标 tick，录制将报错停止。录制时会更新 CS2 的 Demo 标记点。
    - 菜单栏 **工具 → WebSocket 服务器设置** → 勾选「开启 WebSocket 服务器」（默认端口 `4455`），若设置了密码请填入 `cutcut.toml` 的 `[obs].password`。
 3. **CS2**：将 `cs2.exe` 与 `game\csgo` 路径填入 `cutcut.toml` 的 `[cs2]` 段，并按需设置 `region = "perfectworld"`（国服）或 `"worldwide"`（国际服）以跳过启动选服弹窗。
 
