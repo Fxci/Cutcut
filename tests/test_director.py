@@ -19,10 +19,12 @@ from cutcut.director.bridge import (
     build_bridge_command,
     extract_json_payload,
     resolve_cli_runtime,
+    run_cli_director_prompt,
+    to_openai_strict_schema,
     win_to_wsl_path,
 )
 from cutcut.director.engine import extract_style_blueprint, generate_director_plan
-from cutcut.director.models import AudioAnalysis, DirectorPlan, ShotCutSummary
+from cutcut.director.models import AudioAnalysis, DirectorPlan, ShotCutSummary, StyleBlueprint
 from cutcut.director.producer import DirectorProducer, render_title_card_png
 from cutcut.director.styles import (
     IMPORTED_STYLE_NAME,
@@ -163,6 +165,62 @@ def test_bridge_command_building_and_json_extraction(tmp_path: Path) -> None:
     assert extract_json_payload('{"a": 1}') == {"a": 1}
     assert extract_json_payload('Here:\n```json\n{"b": 2}\n```') == {"b": 2}
     assert extract_json_payload('{"response": "```json\\n{\\"c\\": 3}\\n```"}') == {"c": 3}
+
+
+def test_openai_strict_schema_conversion_and_stderr_tail_logging(tmp_path: Path) -> None:
+    def _assert_strict(node: object) -> None:
+        if isinstance(node, list):
+            for item in node:
+                _assert_strict(item)
+            return
+        if not isinstance(node, dict):
+            return
+        if "$ref" in node:
+            assert set(node.keys()) == {"$ref"}
+            return
+        for forbidden in ("default", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"):
+            assert forbidden not in node
+        if node.get("type") == "object" or "properties" in node:
+            assert node.get("additionalProperties") is False
+            assert set(node.get("required", [])) == set(node.get("properties", {}).keys())
+        for val in node.values():
+            _assert_strict(val)
+
+    strict_style = to_openai_strict_schema(StyleBlueprint.model_json_schema())
+    strict_plan = to_openai_strict_schema(DirectorPlan.model_json_schema())
+    _assert_strict(strict_style)
+    _assert_strict(strict_plan)
+    hard_cut_desc = strict_style["properties"]["hard_cut_ratio"]["description"]
+    assert "(minimum=0.0, maximum=1.0)" in hard_cut_desc
+
+    # Error reporting must surface the TAIL of stderr and persist full log file
+    huge_header = "HEADER\n" + ("prompt line\n" * 200)
+    real_error = "ERROR: 400 Invalid schema for response_format"
+
+    def failing_runner(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            cmd, 1, stdout="", stderr=f"{huge_header}\n{real_error}\n"
+        )
+
+    cfg = DirectorConfig(execution_env="native")
+    with pytest.raises(RuntimeError) as exc_info:
+        run_cli_director_prompt(
+            "codex",
+            "hello",
+            cfg,
+            work_dir=tmp_path / "fail_work",
+            output_schema=StyleBlueprint.model_json_schema(),
+            which_fn=lambda n: r"D:\CLI\codex\codex.CMD" if n == "codex" else None,
+            runner=failing_runner,
+        )
+    msg = str(exc_info.value)
+    assert real_error in msg
+    assert (tmp_path / "fail_work" / "_codex_stderr.log").exists()
+    # Written schema file on disk must also be OpenAI strict-compliant
+    saved_schema = json.loads(
+        (tmp_path / "fail_work" / "_codex_schema.json").read_text(encoding="utf-8")
+    )
+    _assert_strict(saved_schema)
 
 
 def test_rule_and_ai_director_plans_and_dataset_logging(tmp_path: Path) -> None:

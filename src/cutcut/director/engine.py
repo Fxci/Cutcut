@@ -38,7 +38,19 @@ def _build_style_extract_prompt(
     style_name: str,
     summaries: list[ShotCutSummary],
 ) -> str:
-    metrics_json = json.dumps([s.model_dump() for s in summaries], indent=2, ensure_ascii=False)
+    compact_metrics = [
+        {
+            "video_path": s.video_path,
+            "duration_sec": s.duration_sec,
+            "total_cuts": len(s.cuts_sec),
+            "cuts_sec_sample": s.cuts_sec[:40],
+            "avg_shot_sec": s.avg_shot_sec,
+            "bpm": s.bpm,
+            "drop_sec": s.drop_sec,
+        }
+        for s in summaries
+    ]
+    metrics_json = json.dumps(compact_metrics, indent=2, ensure_ascii=False)
     schema_json = json.dumps(StyleBlueprint.model_json_schema(), indent=2, ensure_ascii=False)
     return (
         "你是一位顶级 CS2 Fragmovie 剪辑导演。请分析提供的参考 CS2 集锦视频与客观切镜/节拍统计，"

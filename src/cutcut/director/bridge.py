@@ -18,6 +18,81 @@ RunnerFn = Callable[..., subprocess.CompletedProcess[str]]
 
 _DRIVE_RE = re.compile(r"^([A-Za-z]):[\\/](.*)$")
 _FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", re.DOTALL | re.IGNORECASE)
+_STRICT_UNSUPPORTED_KEYS = frozenset(
+    {
+        "default",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "format",
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+    }
+)
+
+
+def to_openai_strict_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Convert a Pydantic JSON Schema into OpenAI Strict Structured Outputs schema.
+
+    OpenAI `--output-schema` strict mode requires:
+    - Every object schema sets `"additionalProperties": false`
+    - Every key in `"properties"` appears in `"required"`
+    - No sibling keywords alongside `"$ref"`
+    - Unsupported validation keywords (`default`, `minimum`, `maximum`, etc.) removed
+    """
+
+    def _transform(node: Any) -> Any:
+        if isinstance(node, list):
+            return [_transform(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+
+        # OpenAI strict mode forbids sibling keywords next to `$ref`
+        if "$ref" in node:
+            return {"$ref": node["$ref"]}
+
+        # Preserve numeric bounds in description before stripping unsupported keywords
+        bound_parts: list[str] = []
+        for k in ("minimum", "exclusiveMinimum", "maximum", "exclusiveMaximum"):
+            if k in node:
+                bound_parts.append(f"{k}={node[k]}")
+
+        out: dict[str, Any] = {}
+        for key, val in node.items():
+            if key in _STRICT_UNSUPPORTED_KEYS:
+                continue
+            if key in ("$defs", "definitions") and isinstance(val, dict):
+                out[key] = {dk: _transform(dv) for dk, dv in val.items()}
+            elif key == "properties" and isinstance(val, dict):
+                out[key] = {pk: _transform(pv) for pk, pv in val.items()}
+            elif key in ("items", "additionalProperties") and isinstance(val, dict):
+                out[key] = _transform(val)
+            elif key in ("anyOf", "oneOf", "allOf") and isinstance(val, list):
+                out[key] = [_transform(item) for item in val]
+            else:
+                out[key] = val
+
+        if bound_parts:
+            bounds_note = f"({', '.join(bound_parts)})"
+            existing_desc = str(out.get("description", "")).strip()
+            out["description"] = f"{existing_desc} {bounds_note}".strip()
+
+        if out.get("type") == "object" or "properties" in out:
+            out["type"] = "object"
+            props = out.get("properties")
+            if isinstance(props, dict):
+                out["required"] = list(props.keys())
+            out["additionalProperties"] = False
+
+        return out
+
+    return _transform(schema)
 
 
 @dataclass
@@ -303,8 +378,11 @@ def run_cli_director_prompt(
 
     schema_file: Path | None = None
     if output_schema is not None:
+        schema_payload = (
+            to_openai_strict_schema(output_schema) if provider == "codex" else output_schema
+        )
         schema_file = work_dir / f"_{provider}_schema.json"
-        schema_file.write_text(json.dumps(output_schema, indent=2), encoding="utf-8")
+        schema_file.write_text(json.dumps(schema_payload, indent=2), encoding="utf-8")
 
     result_file = work_dir / f"_{provider}_result.json" if provider == "codex" else None
 
@@ -326,9 +404,21 @@ def run_cli_director_prompt(
         cwd=str(work_dir) if runtime.mode == "native" else None,
     )
     if proc.returncode != 0:
+        stderr_full = (proc.stderr or "").strip()
+        stdout_full = (proc.stdout or "").strip()
+        log_path = work_dir / f"_{provider}_stderr.log"
+        log_text = stderr_full
+        if stdout_full:
+            log_text = f"{stderr_full}\n\n--- STDOUT ---\n{stdout_full}".strip()
+        log_path.write_text(log_text, encoding="utf-8")
+        # Show the TAIL of stderr/stdout because CLIs echo headers & prompts first
+        tail_source = stderr_full or stdout_full
+        tail_preview = tail_source[-1500:] if len(tail_source) > 1500 else tail_source
+        prefix = "...(前文已省略)\n" if len(tail_source) > 1500 else ""
         raise RuntimeError(
             f"`{provider}` CLI failed (exit {proc.returncode}, runtime={runtime.label}):\n"
-            f"STDERR: {(proc.stderr or '').strip()[:600]}"
+            f"完整日志: {log_path}\n"
+            f"错误尾部:\n{prefix}{tail_preview}"
         )
 
     if result_file is not None and result_file.exists():
