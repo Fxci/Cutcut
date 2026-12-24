@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
+from PIL import Image
 from typer.testing import CliRunner
 
 import cutcut.cli as cli_module
 from cutcut.config import CutcutConfig, DirectorConfig, RenderConfig
 from cutcut.demo.detector import detect_highlights
-from cutcut.director.audio import analyze_waveform, detect_scene_cuts
+from cutcut.director.audio import analyze_waveform, build_contact_sheets, detect_scene_cuts
 from cutcut.director.bridge import (
     CLIRuntime,
+    _default_runner,
     build_bridge_command,
     extract_json_payload,
     resolve_cli_runtime,
@@ -23,7 +26,11 @@ from cutcut.director.bridge import (
     to_openai_strict_schema,
     win_to_wsl_path,
 )
-from cutcut.director.engine import extract_style_blueprint, generate_director_plan
+from cutcut.director.engine import (
+    _build_director_brief,
+    extract_style_blueprint,
+    generate_director_plan,
+)
 from cutcut.director.models import AudioAnalysis, DirectorPlan, ShotCutSummary, StyleBlueprint
 from cutcut.director.producer import DirectorProducer, render_title_card_png
 from cutcut.director.styles import (
@@ -772,3 +779,225 @@ def test_multi_match_merge_direct_and_render_compilation(tmp_path: Path) -> None
     )
     assert res_render.exit_code == 0, res_render.stdout
     assert "FFmpeg" in res_render.stdout
+
+
+def test_director_modes_codex_images_beats_pagination_and_timeout(tmp_path: Path) -> None:
+    # 1. Defaults: deep mode + 600s timeout
+    default_cfg = DirectorConfig()
+    assert default_cfg.mode == "deep"
+    assert default_cfg.timeout_sec == 600
+
+    # 2. build_bridge_command handles deep vs fast mode & native `-i` image attachments
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("direct me", encoding="utf-8")
+    img1 = tmp_path / "sheet_p1.jpg"
+    img2 = tmp_path / "sheet_p2.jpg"
+    img1.write_bytes(b"jpg1")
+    img2.write_bytes(b"jpg2")
+    rt_native = CLIRuntime("codex", "native", r"D:\CLI\codex\codex.CMD")
+
+    cmd_deep, stdin_deep = build_bridge_command(
+        rt_native,
+        "codex",
+        DirectorConfig(mode="deep"),
+        cwd=tmp_path,
+        prompt_file=prompt_file,
+        image_files=[img1, img2],
+    )
+    assert stdin_deep == "direct me"
+    assert "--sandbox" not in cmd_deep
+    assert "-c" not in cmd_deep
+    assert cmd_deep.count("-i") == 2
+    assert str(img1.resolve()) in cmd_deep and str(img2.resolve()) in cmd_deep
+
+    cmd_fast, _ = build_bridge_command(
+        rt_native,
+        "codex",
+        DirectorConfig(mode="fast"),
+        cwd=tmp_path,
+        prompt_file=prompt_file,
+        image_files=[img1],
+    )
+    assert "--sandbox" in cmd_fast and "read-only" in cmd_fast
+    assert "-c" in cmd_fast and "model_reasoning_effort=medium" in cmd_fast
+
+    # 3. Full beats_sec preserved beyond 120 beats; >1500 beats windows around drop_sec
+    match = build_sample_match()
+    timeline = detect_highlights(match, players_filter=["Fxci"])
+    style = StyleBlueprint(name="beat_sync", effects_enabled=True)
+    long_beats = [round(i * 0.58, 3) for i in range(370)]  # spans 0..214s
+    brief = _build_director_brief(
+        timeline,
+        style,
+        AudioAnalysis(
+            audio_path="track.mp3",
+            duration_sec=216.0,
+            bpm=103.4,
+            beats_sec=long_beats,
+            drop_sec=124.18,
+        ),
+    )
+    assert len(brief["bgm"]["beats_sec"]) == 370
+    assert any(abs(b - 124.18) < 1.0 for b in brief["bgm"]["beats_sec"])
+
+    huge_beats = [round(i * 0.5, 3) for i in range(2400)]  # 20-minute mix
+    brief_huge = _build_director_brief(
+        timeline,
+        style,
+        AudioAnalysis(
+            audio_path="mix.mp3",
+            duration_sec=1200.0,
+            bpm=120.0,
+            beats_sec=huge_beats,
+            drop_sec=900.0,
+        ),
+    )
+    assert len(brief_huge["bgm"]["beats_sec"]) == 1500
+    assert 900.0 in brief_huge["bgm"]["beats_sec"]
+
+    # 4. Paginated contact sheets cover all clips (> clips_per_sheet -> _p1/_p2/...)
+    clips_10 = []
+    for i in range(10):
+        clip = timeline.clips[0].model_copy(deep=True)
+        clip.clip_id = f"clip_{i:02d}"
+        mp4 = tmp_path / f"clip_{i:02d}.mp4"
+        mp4.write_bytes(b"mp4")
+        clip.recorded_path = str(mp4)
+        clips_10.append(clip)
+
+    def fake_frame_runner(cmd: list[str]) -> subprocess.CompletedProcess[bytes]:
+        out_jpg = Path(cmd[-1])
+        Image.new("RGB", (64, 36), color=(80, 120, 160)).save(out_jpg, format="JPEG")
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    pages = build_contact_sheets(
+        clips_10,
+        tmp_path / "director_contact_sheet.jpg",
+        clips_per_sheet=4,
+        runner=fake_frame_runner,
+    )
+    assert [p.name for p in pages] == [
+        "director_contact_sheet_p1.jpg",
+        "director_contact_sheet_p2.jpg",
+        "director_contact_sheet_p3.jpg",
+    ]
+    assert all(p.exists() for p in pages)
+
+    # 5. Stale _codex_result.json removed + TimeoutExpired writes log & actionable error
+    work_to = tmp_path / "work_timeout"
+    work_to.mkdir()
+    stale = work_to / "_codex_result.json"
+    stale.write_text('{"stale": true}', encoding="utf-8")
+
+    def timing_out_runner(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd, 45, output=b"out line", stderr=b"working on clips")
+
+    with pytest.raises(RuntimeError) as exc_info:
+        run_cli_director_prompt(
+            "codex",
+            "plan",
+            DirectorConfig(execution_env="native", mode="deep", timeout_sec=45),
+            work_dir=work_to,
+            media_files=[img1, tmp_path / "ref.mp4"],
+            output_schema=DirectorPlan.model_json_schema(),
+            which_fn=lambda n: r"D:\CLI\codex\codex.CMD" if n == "codex" else None,
+            runner=timing_out_runner,
+        )
+    assert not stale.exists()
+    msg = str(exc_info.value)
+    assert "45s" in msg and "--mode fast" in msg and "--timeout" in msg
+    log_text = (work_to / "_codex_stderr.log").read_text(encoding="utf-8")
+    assert "working on clips" in log_text
+    prompt_saved = (work_to / "_codex_prompt.txt").read_text(encoding="utf-8")
+    assert "Attached images (via --image): sheet_p1.jpg" in prompt_saved
+    assert "ref.mp4" in prompt_saved
+
+    # 6. generate_director_plan passes mode/timeout and strips duplicate schema for codex
+    cfg = CutcutConfig(workspace_dir=str(tmp_path / "out"))
+    cfg.director.save_dataset = False
+    cfg.director.styles_dir = str(tmp_path / "styles")
+    cfg.director.execution_env = "native"
+    for c in timeline.clips:
+        p = tmp_path / f"{c.clip_id}.mp4"
+        p.write_bytes(b"mp4")
+        c.recorded_path = str(p)
+
+    seen_calls: list[tuple[list[str], int | None]] = []
+    rule_plan, _ = generate_director_plan(
+        timeline, cfg, style_ref="imported", provider="rule", work_dir=tmp_path / "ref_rule"
+    )
+
+    def capturing_codex(
+        cmd: list[str],
+        *,
+        timeout: int | None = None,
+        **_: object,
+    ) -> subprocess.CompletedProcess[str]:
+        seen_calls.append((cmd, timeout))
+        out_idx = cmd.index("-o") + 1
+        Path(cmd[out_idx]).write_text(
+            json.dumps(rule_plan.model_dump(), ensure_ascii=False), encoding="utf-8"
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    generate_director_plan(
+        timeline,
+        cfg,
+        style_ref="imported",
+        provider="codex",
+        mode="fast",
+        timeout_sec=120,
+        work_dir=tmp_path / "work_fast",
+        which_fn=lambda n: r"D:\CLI\codex\codex.CMD" if n == "codex" else None,
+        cli_runner=capturing_codex,
+    )
+    fast_cmd, fast_timeout = seen_calls[-1]
+    assert fast_timeout == 120
+    assert "--sandbox" in fast_cmd and "read-only" in fast_cmd
+    fast_prompt = (tmp_path / "work_fast" / "_codex_prompt.txt").read_text(encoding="utf-8")
+    assert "FAST" in fast_prompt
+    assert "### 输出 JSON Schema" not in fast_prompt
+
+    # 7. Real subprocess timeout cleanup in _default_runner
+    with pytest.raises(subprocess.TimeoutExpired):
+        _default_runner([sys.executable, "-c", "import time; time.sleep(5)"], timeout=1)
+
+    # 8. CLI `--mode` validation
+    tl_file = timeline.save_json(tmp_path / "cli_tl.json")
+    cfg_file = tmp_path / "cli_cutcut.toml"
+    cfg_file.write_text(
+        f'workspace_dir = "{tmp_path.as_posix()}/cli_out"\n'
+        f'[director]\nsave_dataset = false\nstyles_dir = "{tmp_path.as_posix()}/styles"\n',
+        encoding="utf-8",
+    )
+    cli_runner = CliRunner()
+    bad_mode = cli_runner.invoke(
+        cli_module.app,
+        [
+            "direct",
+            str(tl_file),
+            "--provider",
+            "rule",
+            "--mode",
+            "turbo",
+            "--config",
+            str(cfg_file),
+        ],
+    )
+    assert bad_mode.exit_code == 1
+    good_mode = cli_runner.invoke(
+        cli_module.app,
+        [
+            "direct",
+            str(tl_file),
+            "--provider",
+            "rule",
+            "--mode",
+            "fast",
+            "--timeout",
+            "90",
+            "--config",
+            str(cfg_file),
+        ],
+    )
+    assert good_mode.exit_code == 0, good_mode.stdout

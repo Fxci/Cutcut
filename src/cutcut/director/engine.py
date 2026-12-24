@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from cutcut.config import CutcutConfig
-from cutcut.director.audio import analyze_audio, build_contact_sheet, detect_scene_cuts
+from cutcut.director.audio import analyze_audio, build_contact_sheets, detect_scene_cuts
 from cutcut.director.bridge import RunnerFn, _default_runner, run_cli_director_prompt
 from cutcut.director.models import (
     AudioAnalysis,
@@ -32,11 +32,15 @@ from cutcut.director.styles import (
 from cutcut.models import HighlightClip, TimelinePlan
 
 ProviderName = Literal["agy", "codex", "manual", "rule"]
+DirectorMode = Literal["deep", "fast"]
+_MAX_BRIEF_BEATS = 1500
 
 
 def _build_style_extract_prompt(
     style_name: str,
     summaries: list[ShotCutSummary],
+    *,
+    include_schema: bool = True,
 ) -> str:
     compact_metrics = [
         {
@@ -51,14 +55,24 @@ def _build_style_extract_prompt(
         for s in summaries
     ]
     metrics_json = json.dumps(compact_metrics, indent=2, ensure_ascii=False)
-    schema_json = json.dumps(StyleBlueprint.model_json_schema(), indent=2, ensure_ascii=False)
+    schema_block = ""
+    if include_schema:
+        schema_json = json.dumps(StyleBlueprint.model_json_schema(), indent=2, ensure_ascii=False)
+        schema_block = (
+            "请严格返回一个符合以下 JSON Schema 的纯 JSON 对象（不要输出额外解释文字）：\n"
+            f"{schema_json}\n\n"
+        )
+    else:
+        schema_block = (
+            "请严格返回符合 `--output-schema` 约束的纯 JSON 对象"
+            "（不要输出额外解释文字）。\n\n"
+        )
     return (
         "你是一位顶级 CS2 Fragmovie 剪辑导演。请分析提供的参考 CS2 集锦视频与客观切镜/节拍统计，"
         "反向提炼出一份可复用的剪辑风格配方 JSON（StyleBlueprint）。\n\n"
         f"目标风格名称: {style_name}\n\n"
         f"客观分析指标（切镜时间戳、平均镜头时长、BGM BPM 与高潮 Drop）:\n{metrics_json}\n\n"
-        "请严格返回一个符合以下 JSON Schema 的纯 JSON 对象（不要输出额外解释文字）：\n"
-        f"{schema_json}\n\n"
+        f"{schema_block}"
         "要求：\n"
         "1. 重点归纳该风格的剪辑克制度（hard_cut_ratio）、常用转场（preferred_transitions）、"
         "叙事排序策略（ordering_strategy）与片头片尾时长；\n"
@@ -114,7 +128,11 @@ def extract_style_blueprint(
         else "manual"
     )
 
-    prompt = _build_style_extract_prompt(clean_name, summaries)
+    prompt = _build_style_extract_prompt(
+        clean_name,
+        summaries,
+        include_schema=active_provider != "codex",
+    )
 
     if active_provider == "manual":
         kit_dir = styles_root / f"{clean_name}_manual_kit"
@@ -345,6 +363,17 @@ def _build_rule_director_plan(
     )
 
 
+def _select_brief_beats(beats: list[float], drop_sec: float | None) -> list[float]:
+    # shortcut: caps beat list at 1500 (~12min@120BPM), window around drop_sec if longer
+    if len(beats) <= _MAX_BRIEF_BEATS:
+        return list(beats)
+    if drop_sec is not None:
+        drop_idx = min(range(len(beats)), key=lambda i: abs(beats[i] - drop_sec))
+        start = max(0, min(drop_idx - _MAX_BRIEF_BEATS // 2, len(beats) - _MAX_BRIEF_BEATS))
+        return list(beats[start : start + _MAX_BRIEF_BEATS])
+    return list(beats[:_MAX_BRIEF_BEATS])
+
+
 def _build_director_brief(
     timeline_plan: TimelinePlan,
     style: StyleBlueprint,
@@ -377,7 +406,7 @@ def _build_director_brief(
             "bpm": bgm_analysis.bpm,
             "drop_sec": bgm_analysis.drop_sec,
             "high_energy_windows": bgm_analysis.high_energy_windows,
-            "beats_sec_sample": bgm_analysis.beats_sec[:120],
+            "beats_sec": _select_brief_beats(bgm_analysis.beats_sec, bgm_analysis.drop_sec),
         }
     return {
         "map_name": timeline_plan.map_name,
@@ -390,26 +419,58 @@ def _build_director_brief(
     }
 
 
-def _build_director_prompt(brief: dict[str, Any]) -> str:
+def _build_director_prompt(
+    brief: dict[str, Any],
+    *,
+    mode: DirectorMode = "deep",
+    include_schema: bool = True,
+) -> str:
     brief_str = json.dumps(brief, indent=2, ensure_ascii=False)
-    schema_str = json.dumps(DirectorPlan.model_json_schema(), indent=2, ensure_ascii=False)
+    if mode == "fast":
+        mode_block = (
+            "### 执行模式：FAST（快速纯编排）\n"
+            "- 下方 `bgm.beats_sec` 已包含全曲完整节拍网格，附带联系表图像已覆盖全部候选片段；\n"
+            "- 请**仅根据**下方 Brief 与附带图像直接完成选片、排序、转场与卡点规划并输出 JSON；\n"
+            "- **严禁**调用 shell / FFmpeg / Python 扫描本地视频或音频，"
+            "也**不要**读取项目源码。\n\n"
+        )
+    else:
+        mode_block = (
+            "### 执行模式：DEEP（深度精剪）\n"
+            "- 下方 `bgm.beats_sec` 已包含全曲完整节拍网格，附带联系表图像已覆盖全部候选片段，"
+            "无需重新解码分析 BGM 节拍或读取渲染器源码；\n"
+            "- 你可以按需抽帧核对原片关键帧/击杀栏、主动淘汰黑屏或画面错位的坏片，"
+            "并精细微调 `trim_start_sec` 与 `duration_sec` 实现精准踩拍。\n\n"
+        )
+
+    schema_section = ""
+    if include_schema:
+        schema_str = json.dumps(DirectorPlan.model_json_schema(), indent=2, ensure_ascii=False)
+        schema_section = f"\n\n### 输出 JSON Schema\n{schema_str}\n"
+
     return (
         "你是一位专业 CS2 高光集锦剪辑导演（AI Director）。\n"
         "请根据下方候选高光片段的对局数据、参考风格配方（StyleBlueprint）、BGM 节拍与高潮点"
-        "（以及附带的关键帧九宫格图像，如有），输出完整的剪辑决策方案（DirectorPlan JSON）。\n\n"
+        "（以及附带的关键帧联系表图像，如有），输出完整的剪辑决策方案（DirectorPlan JSON）。\n\n"
         "你可以：\n"
-        "1. **选片**：淘汰较水或重复感强的片段（将 `keep` 设为 `false`），保留最燃镜头；\n"
+        "1. **选片**：淘汰较水、黑屏或重复感强的片段（将 `keep` 设为 `false`），保留最燃镜头；\n"
         "2. **重排顺序**：通过 `order_index` 打造起承转合（如高光钩子、高潮压轴在 BGM Drop）；\n"
         "3. **转场设计**：克制地为每段设置 `transition_after`（可选 `hard_cut` / `flash_black` / "
         "`flash_white` / `zoom_blur` / `whip_left` / `crossfade`），同回合连杀优先 `hard_cut`；\n"
         "4. **片头片尾文案**：设计有冲击力的 `intro` 和 `outro` 标题与副标题；\n"
         "5. **卡点微调**：在 `trim_start_sec` 允许范围内微调入点或填 `target_beat_sec`，"
         "让关键击杀精准踩在 BGM 鼓点上。\n\n"
+        "渲染时序参考：\n"
+        "- 若启用片头，片头与首段之间会自动叠加 "
+        "`min(0.25, intro.duration_sec * 0.35)` 秒 `flash_black` 过渡；\n"
+        "- 存在片头或任意非硬切转场时，渲染器通过 `xfade` 拼接片段（`hard_cut` 重叠 `0.04s`，"
+        "其他转场重叠 `transition_duration_sec`）。\n\n"
+        f"{mode_block}"
         "重要约束：\n"
         "- 每个片段的 `clip_id` 必须严格来自下方 `candidate_clips`；\n"
-        "- 只输出合法的纯 JSON 对象，严格匹配下方 JSON Schema。\n\n"
-        f"### 输入素材 Brief\n{brief_str}\n\n"
-        f"### 输出 JSON Schema\n{schema_str}\n"
+        "- 只输出合法的纯 JSON 对象，严格匹配输出 JSON Schema。\n\n"
+        f"### 输入素材 Brief\n{brief_str}"
+        f"{schema_section}"
     )
 
 
@@ -526,6 +587,8 @@ def generate_director_plan(
     bgm_path: str | Path | None = None,
     style_ref: str | Path | None = None,
     provider: ProviderName | None = None,
+    mode: DirectorMode | None = None,
+    timeout_sec: int | None = None,
     work_dir: str | Path | None = None,
     which_fn: Callable[[str], str | None] | None = None,
     cli_runner: RunnerFn = _default_runner,
@@ -537,6 +600,14 @@ def generate_director_plan(
         (director_plan, optional_manual_kit_dir)
     """
     active_provider: ProviderName = provider or config.director.provider
+    cfg_updates: dict[str, Any] = {}
+    if mode is not None:
+        cfg_updates["mode"] = mode
+    if timeout_sec is not None:
+        cfg_updates["timeout_sec"] = timeout_sec
+    director_cfg = (
+        config.director.model_copy(update=cfg_updates) if cfg_updates else config.director
+    )
     style = load_style_blueprint(
         style_ref or config.director.default_style,
         styles_dir=config.director.styles_dir,
@@ -572,18 +643,22 @@ def generate_director_plan(
         _append_dataset_record(config, provider="rule", brief=brief, plan=baseline)
         return baseline, None
 
-    # Best-effort contact sheet extraction so AI Director can visually inspect recorded clips
-    contact_sheet: Path | None = None
+    # Best-effort paginated contact sheets covering all recorded selected clips
+    contact_sheets: list[Path] = []
     try:
-        contact_sheet = build_contact_sheet(
+        contact_sheets = build_contact_sheets(
             timeline_plan.selected_clips,
             out_work / "director_contact_sheet.jpg",
             ffmpeg_path=config.render.ffmpeg_path,
         )
     except Exception:
-        contact_sheet = None
+        contact_sheets = []
 
-    prompt = _build_director_prompt(brief)
+    prompt = _build_director_prompt(
+        brief,
+        mode=director_cfg.mode,
+        include_schema=active_provider != "codex",
+    )
 
     if active_provider == "manual":
         kit_dir = out_work / "director_manual_kit"
@@ -600,10 +675,9 @@ def generate_director_plan(
         baseline.provider = "manual"
         return baseline, kit_dir
 
-    media_files = [contact_sheet] if contact_sheet is not None else []
     kwargs: dict[str, Any] = {
         "work_dir": out_work,
-        "media_files": media_files,
+        "media_files": contact_sheets,
         "output_schema": DirectorPlan.model_json_schema(),
         "runner": cli_runner,
     }
@@ -613,7 +687,7 @@ def generate_director_plan(
     raw_plan = run_cli_director_prompt(
         active_provider,
         prompt,
-        config.director,
+        director_cfg,
         **kwargs,
     )
     plan = _reconcile_ai_plan(raw_plan, timeline_plan, baseline, style, provider=active_provider)

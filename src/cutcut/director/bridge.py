@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import shlex
 import shutil
 import subprocess
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +20,7 @@ RunnerFn = Callable[..., subprocess.CompletedProcess[str]]
 
 _DRIVE_RE = re.compile(r"^([A-Za-z]):[\\/](.*)$")
 _FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", re.DOTALL | re.IGNORECASE)
+_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 _STRICT_UNSUPPORTED_KEYS = frozenset(
     {
         "default",
@@ -112,6 +115,31 @@ class CLIRuntime:
         return f"Windows Native: {self.executable}"
 
 
+def _coerce_text(data: str | bytes | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
+def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Kill the spawned CLI and any Windows `.CMD` grandchild processes."""
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                check=False,
+                timeout=10,
+            )
+            return
+        except Exception:
+            pass
+    with contextlib.suppress(OSError):
+        proc.kill()
+
+
 def _default_runner(
     cmd: list[str],
     *,
@@ -119,17 +147,33 @@ def _default_runner(
     timeout: int | None = None,
     cwd: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    proc = subprocess.Popen(
         cmd,
-        input=input_text,
-        capture_output=True,
+        stdin=subprocess.PIPE if input_text is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=timeout,
         cwd=cwd,
-        check=False,
     )
+    try:
+        stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        _terminate_process_tree(proc)
+        try:
+            out_tail, err_tail = proc.communicate(timeout=5)
+        except Exception:
+            out_tail, err_tail = "", ""
+        merged_out = _coerce_text(exc.stdout) + _coerce_text(out_tail)
+        merged_err = _coerce_text(exc.stderr) + _coerce_text(err_tail)
+        raise subprocess.TimeoutExpired(
+            cmd,
+            timeout if timeout is not None else exc.timeout,
+            output=merged_out,
+            stderr=merged_err,
+        ) from exc
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout=stdout, stderr=stderr)
 
 
 def win_to_wsl_path(path: str | Path) -> str:
@@ -269,6 +313,26 @@ def extract_json_payload(raw_text: str) -> dict[str, Any]:
     )
 
 
+def _write_cli_log(
+    work_dir: Path,
+    provider: str,
+    stderr_text: str,
+    stdout_text: str,
+) -> tuple[Path, str]:
+    stderr_full = stderr_text.strip()
+    stdout_full = stdout_text.strip()
+    log_path = work_dir / f"_{provider}_stderr.log"
+    log_text = stderr_full
+    if stdout_full:
+        log_text = f"{stderr_full}\n\n--- STDOUT ---\n{stdout_full}".strip()
+    log_path.write_text(log_text, encoding="utf-8")
+    # Show the TAIL of stderr/stdout because CLIs echo headers & prompts first
+    tail_source = stderr_full or stdout_full
+    tail_preview = tail_source[-1500:] if len(tail_source) > 1500 else tail_source
+    prefix = "...(前文已省略)\n" if len(tail_source) > 1500 else ""
+    return log_path, f"{prefix}{tail_preview}" if tail_preview else ""
+
+
 def build_bridge_command(
     runtime: CLIRuntime,
     provider: Literal["agy", "codex"],
@@ -276,11 +340,15 @@ def build_bridge_command(
     *,
     cwd: Path,
     prompt_file: Path,
+    image_files: list[Path] | None = None,
     output_schema_file: Path | None = None,
     output_result_file: Path | None = None,
     which_fn: Callable[[str], str | None] = shutil.which,
 ) -> tuple[list[str], str | None]:
     """Build exact subprocess command (and optional stdin payload) for native or WSL2 CLI."""
+    codex_effort = config.codex_reasoning_effort or (
+        "medium" if config.mode == "fast" else ""
+    )
     if runtime.mode == "native":
         if provider == "agy":
             prompt_text = prompt_file.read_text(encoding="utf-8")
@@ -295,6 +363,12 @@ def build_bridge_command(
         cmd = [runtime.executable, "exec"]
         if config.codex_model:
             cmd.extend(["-m", config.codex_model])
+        if codex_effort:
+            cmd.extend(["-c", f"model_reasoning_effort={codex_effort}"])
+        if config.mode == "fast":
+            cmd.extend(["--sandbox", "read-only"])
+        for img in image_files or ():
+            cmd.extend(["-i", str(img.resolve())])
         if output_schema_file is not None:
             cmd.extend(["--output-schema", str(output_schema_file.resolve())])
         if output_result_file is not None:
@@ -324,6 +398,12 @@ def build_bridge_command(
         parts = [shlex.quote(runtime.executable), "exec"]
         if config.codex_model:
             parts.extend(["-m", shlex.quote(config.codex_model)])
+        if codex_effort:
+            parts.extend(["-c", shlex.quote(f"model_reasoning_effort={codex_effort}")])
+        if config.mode == "fast":
+            parts.extend(["--sandbox", "read-only"])
+        for img in image_files or ():
+            parts.extend(["-i", shlex.quote(win_to_wsl_path(img))])
         if output_schema_file is not None:
             parts.extend(["--output-schema", shlex.quote(win_to_wsl_path(output_schema_file))])
         if output_result_file is not None:
@@ -361,17 +441,25 @@ def run_cli_director_prompt(
 
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    # Translate attached media paths into the target runtime's filesystem format
+    # Translate attached media paths; pass images natively via `-i` for Codex
     final_prompt = prompt_text
+    codex_images: list[Path] = []
     if media_files:
         formatted_refs: list[str] = []
         for mf in media_files:
+            if provider == "codex" and mf.suffix.lower() in _IMAGE_SUFFIXES:
+                codex_images.append(mf)
+                continue
             ref_path = win_to_wsl_path(mf) if runtime.mode == "wsl" else str(mf.resolve())
             if provider == "agy":
                 formatted_refs.append(f"@{ref_path}")
             else:
                 formatted_refs.append(ref_path)
-        final_prompt = f"{prompt_text}\n\nAttached media files:\n" + "\n".join(formatted_refs)
+        if codex_images:
+            names = ", ".join(img.name for img in codex_images)
+            final_prompt = f"{final_prompt}\n\nAttached images (via --image): {names}"
+        if formatted_refs:
+            final_prompt = f"{final_prompt}\n\nAttached media files:\n" + "\n".join(formatted_refs)
 
     prompt_file = work_dir / f"_{provider}_prompt.txt"
     prompt_file.write_text(final_prompt, encoding="utf-8")
@@ -385,6 +473,8 @@ def run_cli_director_prompt(
         schema_file.write_text(json.dumps(schema_payload, indent=2), encoding="utf-8")
 
     result_file = work_dir / f"_{provider}_result.json" if provider == "codex" else None
+    if result_file is not None and result_file.exists():
+        result_file.unlink()
 
     cmd, stdin_payload = build_bridge_command(
         runtime,
@@ -392,33 +482,47 @@ def run_cli_director_prompt(
         config,
         cwd=work_dir,
         prompt_file=prompt_file,
+        image_files=codex_images or None,
         output_schema_file=schema_file,
         output_result_file=result_file,
         which_fn=which_fn,
     )
 
-    proc = runner(
-        cmd,
-        input_text=stdin_payload,
-        timeout=config.timeout_sec,
-        cwd=str(work_dir) if runtime.mode == "native" else None,
-    )
+    try:
+        proc = runner(
+            cmd,
+            input_text=stdin_payload,
+            timeout=config.timeout_sec,
+            cwd=str(work_dir) if runtime.mode == "native" else None,
+        )
+    except subprocess.TimeoutExpired as exc:
+        log_path, tail = _write_cli_log(
+            work_dir,
+            provider,
+            _coerce_text(exc.stderr),
+            _coerce_text(exc.stdout),
+        )
+        detail = f"\n超时前输出尾部:\n{tail}" if tail else ""
+        raise RuntimeError(
+            f"`{provider}` CLI 执行超时（{config.timeout_sec}s, mode={config.mode}, "
+            f"runtime={runtime.label}）。\n"
+            f"完整日志: {log_path}\n"
+            "提示: 可改用 `--mode fast` 加速，或通过 `--timeout <秒>` / "
+            "`cutcut.toml [director].timeout_sec` 提高超时上限。"
+            f"{detail}"
+        ) from exc
+
     if proc.returncode != 0:
-        stderr_full = (proc.stderr or "").strip()
-        stdout_full = (proc.stdout or "").strip()
-        log_path = work_dir / f"_{provider}_stderr.log"
-        log_text = stderr_full
-        if stdout_full:
-            log_text = f"{stderr_full}\n\n--- STDOUT ---\n{stdout_full}".strip()
-        log_path.write_text(log_text, encoding="utf-8")
-        # Show the TAIL of stderr/stdout because CLIs echo headers & prompts first
-        tail_source = stderr_full or stdout_full
-        tail_preview = tail_source[-1500:] if len(tail_source) > 1500 else tail_source
-        prefix = "...(前文已省略)\n" if len(tail_source) > 1500 else ""
+        log_path, tail = _write_cli_log(
+            work_dir,
+            provider,
+            proc.stderr or "",
+            proc.stdout or "",
+        )
         raise RuntimeError(
             f"`{provider}` CLI failed (exit {proc.returncode}, runtime={runtime.label}):\n"
             f"完整日志: {log_path}\n"
-            f"错误尾部:\n{prefix}{tail_preview}"
+            f"错误尾部:\n{tail}"
         )
 
     if result_file is not None and result_file.exists():

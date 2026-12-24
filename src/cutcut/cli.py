@@ -986,6 +986,17 @@ def direct_cmd(
         str | None,
         typer.Option("--provider", "-P", help="导演后端: agy / codex / manual / rule"),
     ] = None,
+    mode: Annotated[
+        str | None,
+        typer.Option(
+            "--mode",
+            help="AI 导演工作模式: deep（默认，深度精剪） / fast（快速纯编排）",
+        ),
+    ] = None,
+    timeout: Annotated[
+        int | None,
+        typer.Option("--timeout", min=15, help="AI CLI 超时秒数（覆盖配置，默认 600s）"),
+    ] = None,
     out: Annotated[
         Path | None,
         typer.Option("--out", "-o", help="输出 director_plan.json 路径"),
@@ -999,6 +1010,9 @@ def direct_cmd(
     cfg = _load_config(config)
     if provider is not None and provider not in ("agy", "codex", "manual", "rule"):
         console.print("[red]--provider 仅支持 agy / codex / manual / rule[/red]")
+        raise typer.Exit(code=1)
+    if mode is not None and mode not in ("deep", "fast"):
+        console.print("[red]--mode 仅支持 deep / fast[/red]")
         raise typer.Exit(code=1)
 
     try:
@@ -1045,7 +1059,8 @@ def direct_cmd(
             "将自动忽略外置 BGM 与转场。[/dim]"
         )
 
-    with console.status("AI Director 正在规划镜头顺序、转场与节拍卡点..."):
+    active_mode = mode or cfg.director.mode
+    with console.status(f"AI Director ({active_mode}) 正在规划镜头顺序、转场与节拍卡点..."):
         try:
             plan, kit_dir = generate_director_plan(
                 timeline,
@@ -1054,6 +1069,8 @@ def direct_cmd(
                 bgm_path=bgm,
                 style_ref=style,
                 provider=provider,  # type: ignore[arg-type]
+                mode=mode,  # type: ignore[arg-type]
+                timeout_sec=timeout,
                 work_dir=work_dir,
             )
         except Exception as exc:

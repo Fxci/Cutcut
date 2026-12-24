@@ -105,12 +105,14 @@ class DirectorConfig(BaseModel):
     """Settings for the pluggable AI Director (Windows native or WSL2 agy/codex CLI)."""
 
     provider: Literal["agy", "codex", "manual", "rule"] = "agy"
+    mode: Literal["deep", "fast"] = "deep"
     execution_env: Literal["auto", "native", "wsl"] = "auto"
     wsl_distro: str = "Ubuntu-22.04"
     agy_model: str = "gemini-4-neon"
     agy_effort: str = "medium"
     codex_model: str = ""
-    timeout_sec: int = Field(default=180, ge=15)
+    codex_reasoning_effort: Literal["", "minimal", "low", "medium", "high", "xhigh"] = ""
+    timeout_sec: int = Field(default=600, ge=15)
     styles_dir: str = "styles"
     default_style: str = "native"
     save_dataset: bool = True
@@ -226,6 +228,8 @@ keep_raw_clips = true
 [director]
 # AI 导演后端："agy"（Antigravity CLI）| "codex"（Codex CLI）| "manual"（导出 Prompt 手动贴 App）| "rule"（纯本地规则卡点）
 provider = "agy"
+# AI 导演工作模式："deep"（默认，深度精剪：允许核对原片关键帧与毫秒级微调入点）| "fast"（快速纯编排：仅基于 Brief 与联系表秒出方案）
+mode = "deep"
 # 执行环境："auto"（优先本机 Windows 原生 CLI，找不到则自动桥接 WSL2）| "native" | "wsl"
 execution_env = "auto"
 # 当桥接 WSL2 时优先使用的发行版名称（留空则使用默认 WSL 发行版）
@@ -233,7 +237,9 @@ wsl_distro = "Ubuntu-22.04"
 agy_model = "gemini-4-neon"
 agy_effort = "medium"
 codex_model = ""
-timeout_sec = 180
+# 可选：覆盖 Codex 思考深度（"" / "minimal" / "low" / "medium" / "high" / "xhigh"）；fast 模式留空时默认 "medium"
+codex_reasoning_effort = ""
+timeout_sec = 600
 styles_dir = "styles"
 # 默认剪辑风格库："native"（原生顺序、无特效）| "imported"（导入参考视频提取的风格）| 或任意新建风格名
 default_style = "native"

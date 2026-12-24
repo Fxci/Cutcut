@@ -85,6 +85,8 @@ uv run cutcut style use imported
 # 2. 生成导演方案（支持单局或多局合辑：直接传多个 timeline.json、对局目录或通配符）
 uv run cutcut direct output\mirage\timeline.json --style native --provider rule
 uv run cutcut direct output\m1 output\m2 --bgm bgm\track.mp3 --style beat_sync --provider codex
+# 默认 --mode deep（深度精剪，超时 600s）；如需快速纯编排可加 --mode fast（并可用 --timeout 覆盖超时）：
+uv run cutcut direct output\m1 output\m2 --bgm bgm\track.mp3 --style beat_sync --provider codex --mode fast --timeout 180
 # 也可以先合并为一份总时间轴以便 inspect 筛选，再送入 direct 或 render：
 uv run cutcut merge output\m1 output\m2 -o output\weekend\timeline.json
 

@@ -359,3 +359,52 @@ def build_contact_sheet(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     sheet.save(out_path, format="JPEG", quality=85)
     return out_path
+
+
+def build_contact_sheets(
+    clips: list[HighlightClip],
+    output_image: str | Path,
+    *,
+    ffmpeg_path: str = "ffmpeg",
+    thumb_width: int = 320,
+    thumb_height: int = 180,
+    clips_per_sheet: int = 8,
+    runner: BytesRunner = _run_bytes,
+) -> list[Path]:
+    """Generate one or more paginated contact sheets covering all recorded selected clips."""
+    candidates = [
+        c for c in clips if c.selected and c.recorded_path and Path(c.recorded_path).exists()
+    ]
+    if not candidates:
+        return []
+
+    per_sheet = max(1, clips_per_sheet)
+    base = Path(output_image)
+    if len(candidates) <= per_sheet:
+        single = build_contact_sheet(
+            candidates,
+            base,
+            ffmpeg_path=ffmpeg_path,
+            thumb_width=thumb_width,
+            thumb_height=thumb_height,
+            max_clips=per_sheet,
+            runner=runner,
+        )
+        return [single] if single is not None else []
+
+    sheets: list[Path] = []
+    for page_idx, start in enumerate(range(0, len(candidates), per_sheet), start=1):
+        chunk = candidates[start : start + per_sheet]
+        page_path = base.with_name(f"{base.stem}_p{page_idx}{base.suffix}")
+        built = build_contact_sheet(
+            chunk,
+            page_path,
+            ffmpeg_path=ffmpeg_path,
+            thumb_width=thumb_width,
+            thumb_height=thumb_height,
+            max_clips=per_sheet,
+            runner=runner,
+        )
+        if built is not None:
+            sheets.append(built)
+    return sheets
