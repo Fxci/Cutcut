@@ -31,7 +31,7 @@ from cutcut.director.styles import (
     load_style_blueprint,
     set_default_style_in_config,
 )
-from cutcut.models import HighlightClip, TimelinePlan
+from cutcut.models import HighlightClip, TimelinePlan, merge_timeline_plans
 from cutcut.recorder.cs2_obs import CS2OBSRecorder
 from cutcut.recorder.obs import OBSRecorderClient
 
@@ -408,9 +408,50 @@ def record_cmd(
         console.print(f"[green]全部 {len(updated_plan.selected_clips)} 段原片录制完成！[/green]")
 
 
+@app.command("merge")
+def merge_cmd(
+    timeline_paths: Annotated[
+        list[Path],
+        typer.Argument(
+            help="2 个及以上 timeline.json、对局目录或通配符（如 output\\*\\timeline.json）"
+        ),
+    ],
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", "-o", help="保存合并后的合辑 timeline.json 路径"),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="cutcut.toml 路径"),
+    ] = None,
+) -> None:
+    """将多局已录制对局的 timeline.json 合并为跨局合辑时间轴（可再进 inspect/direct/render）。"""
+    cfg = _load_config(config)
+    try:
+        merged, resolved = merge_timeline_plans(timeline_paths)
+    except Exception as exc:
+        console.print(f"[red]合并时间轴失败:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    target = (
+        out
+        if out is not None
+        else Path(cfg.workspace_dir) / f"compilation_{len(resolved)}matches" / "timeline.json"
+    )
+    saved = merged.save_json(target)
+    _render_timeline_table(merged)
+    console.print(
+        f"[green]已合并 {len(resolved)} 局对局"
+        f"（共 {len(merged.selected_clips)} 段已选高光）->[/green] {saved.resolve()}"
+    )
+
+
 @app.command("render")
 def render_cmd(
-    timeline_path: Annotated[Path, typer.Argument(help="timeline.json 文件路径")],
+    timeline_paths: Annotated[
+        list[Path],
+        typer.Argument(help="1 个或多个 timeline.json、对局目录或通配符（传多个自动跨局合并出片）"),
+    ],
     out: Annotated[
         Path | None,
         typer.Option("--out", "-o", help="最终集锦 MP4 输出路径"),
@@ -436,7 +477,7 @@ def render_cmd(
         typer.Option("--config", "-c", help="cutcut.toml 路径"),
     ] = None,
 ) -> None:
-    """阶段 3：使用 FFmpeg (NVENC) 精确裁剪并拼接最终原生高光集锦。"""
+    """阶段 3：使用 FFmpeg (NVENC) 精确裁剪并拼接最终原生高光集锦（支持多局合并）。"""
     cfg = _load_config(config)
     render_cfg = cfg.render.model_copy()
 
@@ -445,30 +486,39 @@ def render_cmd(
     if crossfade is not None:
         render_cfg.crossfade_sec = crossfade
 
-    if not timeline_path.exists():
-        console.print(f"[red]未找到时间轴文件:[/red] {timeline_path}")
-        raise typer.Exit(code=1)
+    try:
+        plan, resolved = merge_timeline_plans(timeline_paths)
+    except Exception as exc:
+        console.print(f"[red]加载/合并时间轴失败:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
 
-    plan = TimelinePlan.load_json(timeline_path)
+    is_multi = len(resolved) > 1
+    default_dir = (
+        Path(cfg.workspace_dir) / f"compilation_{len(resolved)}matches"
+        if is_multi
+        else resolved[0].parent
+    )
     final_mp4 = (
         out
         if out is not None
-        else timeline_path.parent / f"{Path(plan.demo_path).stem}_highlights.mp4"
+        else default_dir / f"{Path(plan.demo_path).stem}_highlights.mp4"
     )
+    trim_dir = (out.parent if out is not None else default_dir) / "trimmed"
 
     composer = FFmpegComposer(render_cfg)
     try:
         output_file, commands = composer.compose(
             plan,
             final_mp4,
-            work_dir=timeline_path.parent / "trimmed",
+            work_dir=trim_dir,
             dry_run=dry_run,
         )
     except Exception as exc:
         console.print(f"[red]合成导出失败:[/red] {exc}")
         raise typer.Exit(code=1) from exc
 
-    plan.save_json(timeline_path)
+    if not is_multi:
+        plan.save_json(resolved[0])
 
     if dry_run:
         console.print(f"[cyan]FFmpeg 演练模式（共 {len(commands)} 条命令）:[/cyan]")
@@ -535,7 +585,7 @@ def run_cmd(
 
     console.rule("[bold cyan]阶段 3/3 · FFmpeg NVENC 裁剪与原生合成[/bold cyan]")
     render_cmd(
-        timeline_path=timeline_path,
+        timeline_paths=[timeline_path],
         out=out or (work_dir / f"{demo_path.stem}_highlights.mp4"),
         encoder=None,
         crossfade=None,
@@ -916,7 +966,10 @@ def style_extract_cmd(
 
 @app.command("direct")
 def direct_cmd(
-    timeline_path: Annotated[Path, typer.Argument(help="timeline.json 文件路径")],
+    timeline_paths: Annotated[
+        list[Path],
+        typer.Argument(help="1 个或多个 timeline.json、对局目录或通配符（传多个自动跨局合辑）"),
+    ],
     bgm: Annotated[
         Path | None,
         typer.Option("--bgm", "-m", help="可选：背景音乐 .mp3 / .wav 路径（用于节拍卡点与混音）"),
@@ -942,16 +995,35 @@ def direct_cmd(
         typer.Option("--config", "-c", help="cutcut.toml 路径"),
     ] = None,
 ) -> None:
-    """v2A：由 AI Director 规划选片、排序、片头片尾、转场与 BGM 卡点，生成 director_plan.json。"""
+    """v2A：由 AI Director 规划单局或多局合辑的选片、排序、转场与 BGM 卡点。"""
     cfg = _load_config(config)
-    if not timeline_path.exists():
-        console.print(f"[red]未找到时间轴文件:[/red] {timeline_path}")
-        raise typer.Exit(code=1)
     if provider is not None and provider not in ("agy", "codex", "manual", "rule"):
         console.print("[red]--provider 仅支持 agy / codex / manual / rule[/red]")
         raise typer.Exit(code=1)
 
-    timeline = TimelinePlan.load_json(timeline_path)
+    try:
+        timeline, resolved = merge_timeline_plans(timeline_paths)
+    except Exception as exc:
+        console.print(f"[red]加载/合并时间轴失败:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    is_multi = len(resolved) > 1
+    work_dir = (
+        out.parent
+        if out is not None
+        else (
+            Path(cfg.workspace_dir) / f"compilation_{len(resolved)}matches"
+            if is_multi
+            else resolved[0].parent
+        )
+    )
+    if is_multi:
+        timeline.save_json(work_dir / "timeline.json")
+        console.print(
+            f"[cyan]多局合辑模式:[/cyan] 已合并 {len(resolved)} 局对局"
+            f"（共 {len(timeline.selected_clips)} 段已选高光）"
+        )
+
     try:
         selected_style = load_style_blueprint(
             style or cfg.director.default_style,
@@ -978,17 +1050,17 @@ def direct_cmd(
             plan, kit_dir = generate_director_plan(
                 timeline,
                 cfg,
-                timeline_path=timeline_path,
+                timeline_path=resolved[0] if not is_multi else work_dir / "timeline.json",
                 bgm_path=bgm,
                 style_ref=style,
                 provider=provider,  # type: ignore[arg-type]
-                work_dir=timeline_path.parent,
+                work_dir=work_dir,
             )
         except Exception as exc:
             console.print(f"[red]导演编排失败:[/red] {exc}")
             raise typer.Exit(code=1) from exc
 
-    target_json = out if out is not None else timeline_path.parent / "director_plan.json"
+    target_json = out if out is not None else work_dir / "director_plan.json"
     saved = plan.save_json(target_json)
 
     table = Table(title=f"AI Director 分镜方案 ({plan.provider} · 风格: {plan.style_name})")

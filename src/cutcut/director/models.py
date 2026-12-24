@@ -109,6 +109,8 @@ class DirectedClipSpec(BaseModel):
 
     clip_id: str
     source_path: str
+    source_match_index: int = 1
+    source_map_name: str = ""
     round_num: int = 0
     title: str = ""
     keep: bool = True

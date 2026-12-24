@@ -82,12 +82,14 @@ uv run cutcut style import references\my_style --name imported --provider agy
 uv run cutcut style import references\phonk\*.mp4 --name phonk_fast --provider agy
 uv run cutcut style use imported
 
-# 2. 生成导演方案（--style 指定风格库，支持 agy / codex / manual / rule 四种后端，并自动记录到 dataset/）
+# 2. 生成导演方案（支持单局或多局合辑：直接传多个 timeline.json、对局目录或通配符）
 uv run cutcut direct output\mirage\timeline.json --style native --provider rule
-uv run cutcut direct output\mirage\timeline.json --bgm music.mp3 --style imported --provider agy
+uv run cutcut direct output\m1 output\m2 --bgm bgm\track.mp3 --style beat_sync --provider codex
+# 也可以先合并为一份总时间轴以便 inspect 筛选，再送入 direct 或 render：
+uv run cutcut merge output\m1 output\m2 -o output\weekend\timeline.json
 
-# 3. FFmpeg NVENC 渲染最终成片（native 走无损拼接纯原生画面；imported 自动渲染片头片尾/转场/BGM闪避）
-uv run cutcut produce output\mirage\director_plan.json
+# 3. FFmpeg NVENC 渲染最终成片（native 走无损拼接纯原生画面；特效风格自动渲染片头片尾/转场/BGM）
+uv run cutcut produce output\compilation_2matches\director_plan.json
 
 # 分步执行（推荐：先看高光清单，人工在 timeline.json 里删减后再录）
 uv run cutcut analyze D:\demos\mirage.dem -p "你的游戏名" --markers

@@ -638,3 +638,137 @@ def test_collect_reference_videos_and_style_import_cli(tmp_path: Path) -> None:
         cli_module.app, ["style", "delete", "cinematic", "--config", str(cfg_path)]
     )
     assert res_del_custom.exit_code == 0, res_del_custom.stdout
+
+
+def test_multi_match_merge_direct_and_render_compilation(tmp_path: Path) -> None:
+    from cutcut.models import collect_timeline_paths, merge_timeline_plans
+
+    # Build two separate match folders that share identical round numbers & clip_ids
+    match1 = build_sample_match()
+    match1.map_name = "de_mirage"
+    tl1 = detect_highlights(match1, players_filter=["Fxci"])
+    tl1.clips = tl1.clips[:2]
+    m1_dir = tmp_path / "out" / "match1"
+    (m1_dir / "raw_clips").mkdir(parents=True)
+    for c in tl1.clips:
+        clip_file = m1_dir / "raw_clips" / f"{c.clip_id}.mp4"
+        clip_file.write_bytes(b"m1")
+        # Relative path to test automatic resolution during merge
+        c.recorded_path = f"raw_clips/{c.clip_id}.mp4"
+    tl1_path = tl1.save_json(m1_dir / "timeline.json")
+
+    match2 = build_sample_match()
+    match2.map_name = "de_ancient"
+    tl2 = detect_highlights(match2, players_filter=["Fxci"])
+    tl2.clips = tl2.clips[:2]
+    m2_dir = tmp_path / "out" / "match2"
+    (m2_dir / "raw_clips").mkdir(parents=True)
+    for c in tl2.clips:
+        clip_file = m2_dir / "raw_clips" / f"{c.clip_id}.mp4"
+        clip_file.write_bytes(b"m2")
+        c.recorded_path = str(clip_file)
+    tl2_path = tl2.save_json(m2_dir / "timeline.json")
+
+    # Parent directory auto-discovery skips compilation_* folders
+    comp_old = tmp_path / "out" / "compilation_2matches"
+    comp_old.mkdir(parents=True)
+    (comp_old / "timeline.json").write_text("{}", encoding="utf-8")
+    discovered = collect_timeline_paths([tmp_path / "out"])
+    assert discovered == [tl1_path.resolve(), tl2_path.resolve()]
+
+    # Merge deduplicates clip_ids, resolves relative paths, and preserves match order
+    merged, resolved = merge_timeline_plans([m1_dir, m2_dir])
+    assert len(resolved) == 2
+    assert merged.map_name == "de_mirage / de_ancient"
+    assert len(merged.clips) == 4
+    assert len({c.clip_id for c in merged.clips}) == 4
+    assert all(c.recorded_path and Path(c.recorded_path).is_absolute() for c in merged.clips)
+    assert [c.source_match_index for c in merged.clips] == [1, 1, 2, 2]
+    assert merged.clips[0].title.startswith("[de_mirage]")
+    assert merged.clips[2].title.startswith("[de_ancient]")
+
+    # Cross-match boundary triggers transition even when round_num is identical across matches
+    tl1_same_r = tl1.model_copy(deep=True)
+    tl1_same_r.clips = [tl1.clips[0]]
+    tl2_same_r = tl2.model_copy(deep=True)
+    tl2_same_r.clips = [tl2.clips[0]]
+    p1 = tl1_same_r.save_json(tmp_path / "same_r1" / "timeline.json")
+    p2 = tl2_same_r.save_json(tmp_path / "same_r2" / "timeline.json")
+    merged_same_r, _ = merge_timeline_plans([p1, p2])
+    cfg = CutcutConfig(workspace_dir=str(tmp_path / "work"))
+    cfg.director.save_dataset = False
+    cfg.director.styles_dir = str(tmp_path / "styles")
+
+    plan_fx, _ = generate_director_plan(
+        merged_same_r,
+        cfg,
+        style_ref="imported",
+        provider="rule",
+        work_dir=tmp_path / "work_fx",
+    )
+    assert plan_fx.active_clips[0].transition_after != "hard_cut"
+
+    # Native multi-match keeps strict (match_index, round_num) order with zero transitions
+    plan_native, _ = generate_director_plan(
+        merged,
+        cfg,
+        style_ref="native",
+        provider="rule",
+        work_dir=tmp_path / "work_nat",
+    )
+    assert [c.source_match_index for c in plan_native.active_clips] == [1, 1, 2, 2]
+    assert all(c.transition_after == "hard_cut" for c in plan_native.active_clips)
+
+    # CLI: merge, multi-input direct + produce --dry-run, and multi-input render --dry-run
+    runner = CliRunner()
+    cfg_path = tmp_path / "cutcut.toml"
+    cfg_path.write_text(
+        f'workspace_dir = "{tmp_path.as_posix()}/ws"\n'
+        '[render]\nencoder = "h264_nvenc"\n'
+        f'[director]\nsave_dataset = false\nstyles_dir = "{tmp_path.as_posix()}/styles"\n',
+        encoding="utf-8",
+    )
+
+    merged_out = tmp_path / "ws" / "weekend" / "timeline.json"
+    res_merge = runner.invoke(
+        cli_module.app,
+        ["merge", str(m1_dir), str(m2_dir), "-o", str(merged_out), "--config", str(cfg_path)],
+    )
+    assert res_merge.exit_code == 0, res_merge.stdout
+    assert merged_out.exists()
+
+    plan_out = tmp_path / "ws" / "comp" / "director_plan.json"
+    res_direct = runner.invoke(
+        cli_module.app,
+        [
+            "direct",
+            str(m1_dir),
+            str(m2_dir),
+            "--style",
+            "imported",
+            "--provider",
+            "rule",
+            "-o",
+            str(plan_out),
+            "--config",
+            str(cfg_path),
+        ],
+    )
+    assert res_direct.exit_code == 0, res_direct.stdout
+    assert plan_out.exists()
+    assert (plan_out.parent / "timeline.json").exists()
+    comp_plan = DirectorPlan.load_json(plan_out)
+    assert len(comp_plan.active_clips) == 4
+
+    res_prod = runner.invoke(
+        cli_module.app,
+        ["produce", str(plan_out), "--dry-run", "--config", str(cfg_path)],
+    )
+    assert res_prod.exit_code == 0, res_prod.stdout
+
+    res_render = runner.invoke(
+        cli_module.app,
+        ["render", str(m1_dir), str(m2_dir), "--dry-run", "--config", str(cfg_path)],
+    )
+    assert res_render.exit_code == 0, res_render.stdout
+    assert "FFmpeg" in res_render.stdout

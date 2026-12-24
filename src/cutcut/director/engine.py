@@ -185,12 +185,14 @@ def _build_rule_director_plan(
 
     # 1. Order clips according to StyleBlueprint narrative arc
     if style.ordering_strategy == "chronological":
-        ordered = sorted(selected, key=lambda c: (c.round_num, c.start_tick))
+        ordered = sorted(
+            selected, key=lambda c: (c.source_match_index, c.round_num, c.start_tick)
+        )
     elif style.ordering_strategy == "hook_then_build":
         top = max(selected, key=lambda c: c.score)
         rest = sorted(
             [c for c in selected if c.clip_id != top.clip_id],
-            key=lambda c: (c.round_num, c.start_tick),
+            key=lambda c: (c.source_match_index, c.round_num, c.start_tick),
         )
         ordered = [top, *rest]
     else:
@@ -200,7 +202,10 @@ def _build_rule_director_plan(
             ordered = by_score
         else:
             climax = by_score[-1]
-            middle = sorted(by_score[:-1], key=lambda c: (c.round_num, c.start_tick))
+            middle = sorted(
+                by_score[:-1],
+                key=lambda c: (c.source_match_index, c.round_num, c.start_tick),
+            )
             insert_pos = max(1, round(len(middle) * 0.65))
             ordered = [*middle[:insert_pos], climax, *middle[insert_pos:]]
 
@@ -269,12 +274,15 @@ def _build_rule_director_plan(
                     kill_offsets = [round(max(0.0, off - actual_shift), 3) for off in kill_offsets]
                     target_beat = round(beat, 3)
 
-        # Restrained transitions: hard_cut inside same round; light transition across rounds
+        # Restrained transitions: hard_cut inside same round; light transition across rounds/matches
         transition: TransitionType = "hard_cut"
         trans_dur = 0.0
         if effects_on and idx < len(ordered) - 1:
             next_clip = ordered[idx + 1]
-            is_round_switch = next_clip.round_num != clip.round_num
+            is_round_switch = (
+                next_clip.source_match_index != clip.source_match_index
+                or next_clip.round_num != clip.round_num
+            )
             if is_round_switch and style.hard_cut_ratio < 0.95:
                 transition = non_hard_transitions[idx % len(non_hard_transitions)]
                 trans_dur = 0.25
@@ -283,6 +291,8 @@ def _build_rule_director_plan(
             DirectedClipSpec(
                 clip_id=clip.clip_id,
                 source_path=raw_source,
+                source_match_index=clip.source_match_index,
+                source_map_name=clip.source_map_name or timeline_plan.map_name,
                 round_num=clip.round_num,
                 title=clip.title,
                 keep=True,
@@ -343,6 +353,8 @@ def _build_director_brief(
     candidates = [
         {
             "clip_id": c.clip_id,
+            "match_index": c.source_match_index,
+            "map_name": c.source_map_name or timeline_plan.map_name,
             "round_num": c.round_num,
             "title": c.title,
             "player_name": c.player_name,
@@ -369,6 +381,8 @@ def _build_director_brief(
         }
     return {
         "map_name": timeline_plan.map_name,
+        "match_count": max(1, len(timeline_plan.source_demos)),
+        "source_maps": timeline_plan.source_maps or [timeline_plan.map_name],
         "target_players": timeline_plan.target_players,
         "style_blueprint": style.model_dump(),
         "bgm": bgm_info,
@@ -424,6 +438,8 @@ def _reconcile_ai_plan(
         merged["source_path"] = orig.recorded_path or (
             base_spec.source_path if base_spec else f"{cid}.mp4"
         )
+        merged["source_match_index"] = orig.source_match_index
+        merged["source_map_name"] = orig.source_map_name or timeline_plan.map_name
         merged.setdefault("round_num", orig.round_num)
         merged.setdefault("title", orig.title)
         merged.setdefault("order_index", idx)
@@ -449,6 +465,7 @@ def _reconcile_ai_plan(
     if not style.effects_enabled and style.ordering_strategy == "chronological":
         sanitized_clips.sort(
             key=lambda item: (
+                clips_by_id[str(item["clip_id"])].source_match_index,
                 clips_by_id[str(item["clip_id"])].round_num,
                 clips_by_id[str(item["clip_id"])].start_tick,
             )
