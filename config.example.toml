@@ -75,3 +75,20 @@ crossfade_sec = 0.0
 trim_head_sec = 0.0
 normalize_audio = false
 keep_raw_clips = true
+
+[director]
+# AI 导演后端："agy"（Antigravity CLI）| "codex"（Codex CLI）| "manual"（导出 Prompt 手动贴 App）| "rule"（纯本地规则卡点）
+provider = "agy"
+# 执行环境："auto"（优先本机 Windows 原生 CLI，找不到则自动桥接 WSL2）| "native" | "wsl"
+execution_env = "auto"
+# 当桥接 WSL2 时优先使用的发行版名称（留空则使用默认 WSL 发行版）
+wsl_distro = "Ubuntu-22.04"
+agy_model = "gemini-4-neon"
+agy_effort = "medium"
+codex_model = ""
+timeout_sec = 180
+styles_dir = "styles"
+default_style = "default_fragmovie"
+# 自动记录 (输入特征, AI 导演方案) 到 dataset/，为后续训练本地剪辑小模型攒语料
+save_dataset = true
+dataset_dir = "dataset"

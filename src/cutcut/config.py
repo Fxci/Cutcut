@@ -101,6 +101,22 @@ class RenderConfig(BaseModel):
     keep_raw_clips: bool = True
 
 
+class DirectorConfig(BaseModel):
+    """Settings for the pluggable AI Director (Windows native or WSL2 agy/codex CLI)."""
+
+    provider: Literal["agy", "codex", "manual", "rule"] = "agy"
+    execution_env: Literal["auto", "native", "wsl"] = "auto"
+    wsl_distro: str = "Ubuntu-22.04"
+    agy_model: str = "gemini-4-neon"
+    agy_effort: str = "medium"
+    codex_model: str = ""
+    timeout_sec: int = Field(default=180, ge=15)
+    styles_dir: str = "styles"
+    default_style: str = "default_fragmovie"
+    save_dataset: bool = True
+    dataset_dir: str = "dataset"
+
+
 class CutcutConfig(BaseModel):
     """Root application configuration."""
 
@@ -109,6 +125,7 @@ class CutcutConfig(BaseModel):
     cs2: CS2Config = Field(default_factory=CS2Config)
     obs: OBSConfig = Field(default_factory=OBSConfig)
     render: RenderConfig = Field(default_factory=RenderConfig)
+    director: DirectorConfig = Field(default_factory=DirectorConfig)
 
     @classmethod
     def load(cls, path: str | Path | None = None) -> CutcutConfig:
@@ -205,4 +222,21 @@ crossfade_sec = 0.0
 trim_head_sec = 0.0
 normalize_audio = false
 keep_raw_clips = true
+
+[director]
+# AI 导演后端："agy"（Antigravity CLI）| "codex"（Codex CLI）| "manual"（导出 Prompt 手动贴 App）| "rule"（纯本地规则卡点）
+provider = "agy"
+# 执行环境："auto"（优先本机 Windows 原生 CLI，找不到则自动桥接 WSL2）| "native" | "wsl"
+execution_env = "auto"
+# 当桥接 WSL2 时优先使用的发行版名称（留空则使用默认 WSL 发行版）
+wsl_distro = "Ubuntu-22.04"
+agy_model = "gemini-4-neon"
+agy_effort = "medium"
+codex_model = ""
+timeout_sec = 180
+styles_dir = "styles"
+default_style = "default_fragmovie"
+# 自动记录 (输入特征, AI 导演方案) 到 dataset/，为后续训练本地剪辑小模型攒语料
+save_dataset = true
+dataset_dir = "dataset"
 """

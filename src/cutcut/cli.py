@@ -18,6 +18,10 @@ from cutcut.composer.ffmpeg import FFmpegComposer, inspect_ffmpeg
 from cutcut.config import EXAMPLE_TOML, CutcutConfig
 from cutcut.demo.detector import detect_highlights
 from cutcut.demo.parser import parse_demo
+from cutcut.director.bridge import probe_director_runtimes
+from cutcut.director.engine import extract_style_blueprint, generate_director_plan
+from cutcut.director.models import DirectorPlan
+from cutcut.director.producer import DirectorProducer
 from cutcut.models import HighlightClip, TimelinePlan
 from cutcut.recorder.cs2_obs import CS2OBSRecorder
 from cutcut.recorder.obs import OBSRecorderClient
@@ -198,6 +202,20 @@ def doctor_cmd(
         "[green]ONLINE[/green]" if obs_ok else "[yellow]OFFLINE[/yellow]",
         obs_detail,
     )
+
+    # 6. AI Director CLIs (Windows Native or WSL2 bridge)
+    runtimes = probe_director_runtimes(cfg.director)
+    for cli_name in ("agy", "codex"):
+        rt = runtimes.get(cli_name)
+        if rt is not None:
+            table.add_row(f"Director ({cli_name})", "[green]OK[/green]", rt.label)
+        else:
+            table.add_row(
+                f"Director ({cli_name})",
+                "[dim]NOT FOUND[/dim]",
+                f"未在 {cfg.director.execution_env} / WSL2({cfg.director.wsl_distro}) "
+                f"中检测到 `{cli_name}`",
+            )
 
     console.print(table)
 
@@ -543,6 +561,211 @@ def ui_cmd(
         threading.Timer(0.8, webbrowser.open, args=[url]).start()
 
     uvicorn.run(web_app, host=host, port=port, log_level="warning")
+
+
+@app.command("style-extract")
+def style_extract_cmd(
+    videos: Annotated[
+        list[Path],
+        typer.Argument(help="1 个或多个优秀参考 CS2 集锦 .mp4 文件路径"),
+    ],
+    name: Annotated[
+        str,
+        typer.Option("--name", "-n", help="输出风格配方名称（如 virre / phonk_fast）"),
+    ] = "custom_style",
+    provider: Annotated[
+        str | None,
+        typer.Option("--provider", "-P", help="AI 后端: agy / codex / manual"),
+    ] = None,
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", "-o", help="保存 StyleBlueprint JSON 路径"),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="cutcut.toml 路径"),
+    ] = None,
+) -> None:
+    """v2A：分析参考 CS2 集锦视频并提炼可复用的风格配方 StyleBlueprint。"""
+    cfg = _load_config(config)
+    if provider is not None and provider not in ("agy", "codex", "manual"):
+        console.print("[red]--provider 仅支持 agy / codex / manual[/red]")
+        raise typer.Exit(code=1)
+
+    with console.status(f"正在分析 {len(videos)} 个参考视频并提炼风格 `{name}` ..."):
+        try:
+            blueprint, saved_path, kit_dir = extract_style_blueprint(
+                videos,
+                name,
+                cfg,
+                provider=provider,  # type: ignore[arg-type]
+                output_path=out,
+            )
+        except Exception as exc:
+            console.print(f"[red]风格提炼失败:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+
+    console.print(
+        Panel(
+            f"风格名称: [bold cyan]{blueprint.name}[/bold cyan]\n"
+            f"平均镜头: {blueprint.avg_shot_sec:.2f}s | 硬切比例: {blueprint.hard_cut_ratio:.0%} | "
+            f"叙事策略: {blueprint.ordering_strategy}\n"
+            f"常用转场: {', '.join(blueprint.preferred_transitions)}\n"
+            f"保存路径: {saved_path.resolve()}",
+            title="StyleBlueprint 已生成",
+            border_style="green",
+        )
+    )
+    if kit_dir is not None:
+        console.print(
+            f"[cyan]Manual 提示词套件已生成:[/cyan] {kit_dir.resolve()}\n"
+            "把 `style_extract_prompt.md` 与参考视频发给 Antigravity / Codex App，"
+            "将返回的 JSON 覆盖保存即可。"
+        )
+
+
+@app.command("direct")
+def direct_cmd(
+    timeline_path: Annotated[Path, typer.Argument(help="timeline.json 文件路径")],
+    bgm: Annotated[
+        Path | None,
+        typer.Option("--bgm", "-m", help="可选：背景音乐 .mp3 / .wav 路径（用于节拍卡点与混音）"),
+    ] = None,
+    style: Annotated[
+        str | None,
+        typer.Option("--style", "-s", help="风格配方名称或 JSON 路径（默认 default_fragmovie）"),
+    ] = None,
+    provider: Annotated[
+        str | None,
+        typer.Option("--provider", "-P", help="导演后端: agy / codex / manual / rule"),
+    ] = None,
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", "-o", help="输出 director_plan.json 路径"),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="cutcut.toml 路径"),
+    ] = None,
+) -> None:
+    """v2A：由 AI Director 规划选片、排序、片头片尾、转场与 BGM 卡点，生成 director_plan.json。"""
+    cfg = _load_config(config)
+    if not timeline_path.exists():
+        console.print(f"[red]未找到时间轴文件:[/red] {timeline_path}")
+        raise typer.Exit(code=1)
+    if provider is not None and provider not in ("agy", "codex", "manual", "rule"):
+        console.print("[red]--provider 仅支持 agy / codex / manual / rule[/red]")
+        raise typer.Exit(code=1)
+
+    timeline = TimelinePlan.load_json(timeline_path)
+    with console.status("AI Director 正在规划镜头顺序、转场与节拍卡点..."):
+        try:
+            plan, kit_dir = generate_director_plan(
+                timeline,
+                cfg,
+                timeline_path=timeline_path,
+                bgm_path=bgm,
+                style_ref=style,
+                provider=provider,  # type: ignore[arg-type]
+                work_dir=timeline_path.parent,
+            )
+        except Exception as exc:
+            console.print(f"[red]导演编排失败:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+
+    target_json = out if out is not None else timeline_path.parent / "director_plan.json"
+    saved = plan.save_json(target_json)
+
+    table = Table(title=f"AI Director 分镜方案 ({plan.provider} · 风格: {plan.style_name})")
+    table.add_column("顺序", justify="right", style="cyan")
+    table.add_column("保留", justify="center")
+    table.add_column("片段", style="bold")
+    table.add_column("时长", justify="right", style="green")
+    table.add_column("踩拍(s)", justify="right", style="yellow")
+    table.add_column("后接转场", style="magenta")
+    for c in sorted(plan.clips, key=lambda x: x.order_index):
+        beat_txt = f"{c.target_beat_sec:.2f}" if c.target_beat_sec is not None else "-"
+        table.add_row(
+            str(c.order_index + 1),
+            "[green]✓[/green]" if c.keep else "[dim]✗[/dim]",
+            c.title or c.clip_id,
+            f"{c.duration_sec:.1f}s",
+            beat_txt,
+            f"{c.transition_after} ({c.transition_duration_sec:.2f}s)"
+            if c.transition_after != "hard_cut"
+            else "hard_cut",
+        )
+    console.print(table)
+    if plan.reasoning_summary:
+        console.print(f"[dim]导演说明: {plan.reasoning_summary}[/dim]")
+    console.print(f"[green]已保存导演方案:[/green] {saved.resolve()}")
+    if kit_dir is not None:
+        console.print(
+            f"[cyan]Manual 提示词套件已写入:[/cyan] {kit_dir.resolve()}\n"
+            "可将 `director_prompt.md`（与同目录九宫格图）发给 Antigravity/Codex App 获取定制方案。"
+        )
+
+
+@app.command("produce")
+def produce_cmd(
+    director_plan_path: Annotated[Path, typer.Argument(help="director_plan.json 文件路径")],
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", "-o", help="最终成片 MP4 输出路径"),
+    ] = None,
+    encoder: Annotated[
+        str | None,
+        typer.Option(
+            "--encoder",
+            "-e",
+            help="覆盖编码器: auto / h264_nvenc / hevc_nvenc / libx264",
+        ),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="仅生成片头片尾卡片并预览 FFmpeg 命令，不实际压制"),
+    ] = False,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="cutcut.toml 路径"),
+    ] = None,
+) -> None:
+    """v2A：按 director_plan.json 渲染带片头片尾、转场与 BGM 混音的最终集锦大片。"""
+    cfg = _load_config(config)
+    render_cfg = cfg.render.model_copy()
+    if encoder is not None:
+        render_cfg.encoder = encoder  # type: ignore[assignment]
+
+    if not director_plan_path.exists():
+        console.print(f"[red]未找到导演方案文件:[/red] {director_plan_path}")
+        raise typer.Exit(code=1)
+
+    plan = DirectorPlan.load_json(director_plan_path)
+    final_mp4 = (
+        out
+        if out is not None
+        else director_plan_path.parent / f"{Path(plan.demo_path).stem}_fragmovie.mp4"
+    )
+
+    producer = DirectorProducer(render_cfg)
+    try:
+        output_file, commands = producer.produce(
+            plan,
+            final_mp4,
+            work_dir=director_plan_path.parent / "director_stage",
+            dry_run=dry_run,
+        )
+    except Exception as exc:
+        console.print(f"[red]大片渲染失败:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    plan.save_json(director_plan_path)
+    if dry_run:
+        console.print(f"[cyan]大片渲染演练（共 {len(commands)} 条 FFmpeg 命令）:[/cyan]")
+        for i, cmd in enumerate(commands, start=1):
+            console.print(f"  [dim]{i}.[/dim] {' '.join(cmd)}")
+    else:
+        console.print(f"[green]大片渲染完成:[/green] {output_file.resolve()}")
 
 
 if __name__ == "__main__":

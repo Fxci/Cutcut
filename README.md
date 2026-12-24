@@ -66,8 +66,16 @@ uv run cutcut doctor
 uv run cutcut ui
 uv run cutcut ui D:\demos\mirage.dem --player "你的游戏名或SteamID"
 
-# 一键全流程（解析 -> 录制 -> 渲染导出）
+# 一键全流程（解析 -> 录制 -> 渲染导出原生集锦）
 uv run cutcut run D:\demos\mirage.dem --player "你的游戏名或SteamID"
+
+# v2A · 外挂式 AI Director（参考视频提炼风格 -> AI 导演编排 -> 片头片尾/转场/BGM卡点出片）
+# 1. 从优秀 CS2 集锦提取风格配方（自动探测 Windows 原生或 WSL2 Ubuntu-22.04 的 agy / codex CLI）
+uv run cutcut style-extract references\frag1.mp4 references\frag2.mp4 --name virre --provider agy
+# 2. 生成导演方案（支持 agy / codex / manual / rule 四种后端，并自动记录数据到 dataset/）
+uv run cutcut direct output\mirage\timeline.json --bgm music.mp3 --style virre --provider agy
+# 3. FFmpeg NVENC 渲染带片头片尾、转场与 BGM 闪避混音的最终大片
+uv run cutcut produce output\mirage\director_plan.json
 
 # 分步执行（推荐：先看高光清单，人工在 timeline.json 里删减后再录）
 uv run cutcut analyze D:\demos\mirage.dem -p "你的游戏名" --markers
@@ -93,6 +101,11 @@ uv run pytest -v
 ---
 
 ## 迭代路线图
-- **v1（当前）**：CS2 `.dem` 解析 → CS2 Netcon + OBS 录制 → FFmpeg NVENC 原生集锦 CLI。
-- **v2（规划）**：基于 `kill_markers.offset_sec` 实现 **BGM 鼓点自动卡点**、击杀连杀字幕/慢动作特效、16:9 转 9:16 竖屏适配。
-- **v3（规划）**：HLAE 高帧率录制后端、本地可视化 Web 界面、LoL（Live API / 离线视频 CV）扩展。
+- **v1（已完成）**：CS2 `.dem` 解析 → CS2 Netcon + OBS 录制 → FFmpeg NVENC 原生集锦 CLI + 本地可视化时间轴（含全量击杀与死亡时间点）。
+- **v2A（当前已完成）**：外挂式 AI Director（支持 Windows 原生与 WSL2 `Ubuntu-22.04` 自动桥接 `agy` / `codex` CLI，及 `manual` / `rule` 后端）、参考视频风格配方提炼（`style-extract`）、纯 NumPy BGM 节拍/Drop 检测、Pillow 片头片尾卡片、6 种转场与枪声 BGM 闪避混音，并自动落盘 `dataset/` 语料。
+- **v2B（下一步计划）**：**去除 OBS 依赖**——内置 Windows 原生 WGC 窗口画面采集 + WASAPI 进程级仅录 `cs2.exe` 音频 + 内嵌 FFmpeg NVENC，迈向双击即用的独立桌面 App。
+- **未来规划**：
+  - 横屏（16:9）/ 竖屏（9:16）一次选片双格式导出；
+  - 两段式「粗录 → 精剪」视频联动时间轴（类剪映实时预览体验）；
+  - 借助 `dataset/` 积累的导演数据，微调本地可运行于 RTX 5060 / 5070 的剪辑决策小模型；
+  - LoL（Live Client Data API / 离线视频 CV）多游戏扩展。

@@ -13,6 +13,10 @@ build/
 cutcut.toml
 output/
 /demo/
+/references/
+/dataset/
+styles/*_manual_kit/
+styles/_*_work/
 clips/
 *.dem
 *.dem.bz2

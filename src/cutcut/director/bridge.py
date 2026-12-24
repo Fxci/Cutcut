@@ -1,0 +1,339 @@
+"""Windows native / WSL2 (`Ubuntu-22.04`) bridge for invoking `agy` and `codex` CLIs."""
+
+from __future__ import annotations
+
+import json
+import re
+import shlex
+import shutil
+import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from cutcut.config import DirectorConfig
+
+RunnerFn = Callable[..., subprocess.CompletedProcess[str]]
+
+_DRIVE_RE = re.compile(r"^([A-Za-z]):[\\/](.*)$")
+_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", re.DOTALL | re.IGNORECASE)
+
+
+@dataclass
+class CLIRuntime:
+    """Resolved execution runtime for an external AI CLI (`agy` or `codex`)."""
+
+    cli_name: str
+    mode: Literal["native", "wsl"]
+    executable: str
+    wsl_distro: str | None = None
+
+    @property
+    def label(self) -> str:
+        if self.mode == "wsl":
+            distro = self.wsl_distro or "default"
+            return f"WSL2 ({distro}): {self.executable}"
+        return f"Windows Native: {self.executable}"
+
+
+def _default_runner(
+    cmd: list[str],
+    *,
+    input_text: str | None = None,
+    timeout: int | None = None,
+    cwd: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        input=input_text,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        cwd=cwd,
+        check=False,
+    )
+
+
+def win_to_wsl_path(path: str | Path) -> str:
+    """Convert a Windows path (`D:\\Play\\Cutcut`) into its WSL2 `/mnt/d/...` equivalent."""
+    raw = str(path).strip()
+    if raw.startswith("/"):
+        return raw
+    resolved = str(Path(raw).resolve()) if not _DRIVE_RE.match(raw) else raw
+    match = _DRIVE_RE.match(resolved)
+    if not match:
+        return resolved.replace("\\", "/")
+    drive = match.group(1).lower()
+    rest = match.group(2).replace("\\", "/")
+    return f"/mnt/{drive}/{rest}"
+
+
+def _probe_wsl_cli(
+    cli_name: str,
+    distro: str,
+    *,
+    which_fn: Callable[[str], str | None] = shutil.which,
+    runner: RunnerFn = _default_runner,
+) -> CLIRuntime | None:
+    wsl_exe = which_fn("wsl") or which_fn("wsl.exe")
+    if not wsl_exe:
+        return None
+
+    cmd = [wsl_exe]
+    if distro.strip():
+        cmd.extend(["-d", distro.strip()])
+    cmd.extend(["-e", "bash", "-lc", f"command -v {shlex.quote(cli_name)}"])
+
+    try:
+        proc = runner(cmd, timeout=10)
+    except Exception:
+        return None
+
+    if proc.returncode != 0:
+        return None
+
+    lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+    if not lines:
+        return None
+    return CLIRuntime(
+        cli_name=cli_name,
+        mode="wsl",
+        executable=lines[-1],
+        wsl_distro=distro.strip() or None,
+    )
+
+
+def resolve_cli_runtime(
+    cli_name: str,
+    config: DirectorConfig,
+    *,
+    which_fn: Callable[[str], str | None] = shutil.which,
+    runner: RunnerFn = _default_runner,
+) -> CLIRuntime | None:
+    """Resolve `agy` or `codex` across Windows native PATH and configured WSL2 distro."""
+    env = config.execution_env
+
+    if env in ("auto", "native"):
+        native_exe = which_fn(cli_name)
+        if native_exe:
+            return CLIRuntime(cli_name=cli_name, mode="native", executable=native_exe)
+        if env == "native":
+            return None
+
+    if env in ("auto", "wsl"):
+        return _probe_wsl_cli(
+            cli_name,
+            config.wsl_distro,
+            which_fn=which_fn,
+            runner=runner,
+        )
+
+    return None
+
+
+def probe_director_runtimes(
+    config: DirectorConfig,
+    *,
+    which_fn: Callable[[str], str | None] = shutil.which,
+    runner: RunnerFn = _default_runner,
+) -> dict[str, CLIRuntime | None]:
+    """Probe availability of both `agy` and `codex` for `cutcut doctor`."""
+    return {
+        "agy": resolve_cli_runtime("agy", config, which_fn=which_fn, runner=runner),
+        "codex": resolve_cli_runtime("codex", config, which_fn=which_fn, runner=runner),
+    }
+
+
+def _try_parse_json(text: str) -> Any | None:
+    stripped = text.strip()
+    if not stripped:
+        return None
+    try:
+        return json.loads(stripped)
+    except json.JSONDecodeError:
+        pass
+
+    fence = _FENCE_RE.search(stripped)
+    if fence:
+        try:
+            return json.loads(fence.group(1))
+        except json.JSONDecodeError:
+            pass
+
+    start = stripped.find("{")
+    end = stripped.rfind("}")
+    if start != -1 and end > start:
+        try:
+            return json.loads(stripped[start : end + 1])
+        except json.JSONDecodeError:
+            pass
+    return None
+
+
+def extract_json_payload(raw_text: str) -> dict[str, Any]:
+    """Extract a JSON object from direct JSON, fenced markdown, or `agy --output-format json`."""
+    parsed = _try_parse_json(raw_text)
+    if isinstance(parsed, dict):
+        # Unwrap common headless CLI JSON envelopes (e.g. agy --output-format json)
+        for wrapper_key in ("response", "result", "output_text", "text", "content"):
+            inner = parsed.get(wrapper_key)
+            if isinstance(inner, dict):
+                return inner
+            if isinstance(inner, str):
+                inner_parsed = _try_parse_json(inner)
+                if isinstance(inner_parsed, dict):
+                    return inner_parsed
+        return parsed
+
+    raise ValueError(
+        "AI Director CLI did not return a valid JSON object. "
+        f"Raw output preview: {raw_text[:300]!r}"
+    )
+
+
+def build_bridge_command(
+    runtime: CLIRuntime,
+    provider: Literal["agy", "codex"],
+    config: DirectorConfig,
+    *,
+    cwd: Path,
+    prompt_file: Path,
+    output_schema_file: Path | None = None,
+    output_result_file: Path | None = None,
+    which_fn: Callable[[str], str | None] = shutil.which,
+) -> tuple[list[str], str | None]:
+    """Build exact subprocess command (and optional stdin payload) for native or WSL2 CLI."""
+    if runtime.mode == "native":
+        if provider == "agy":
+            prompt_text = prompt_file.read_text(encoding="utf-8")
+            cmd = [runtime.executable, "-p", prompt_text, "--output-format", "json"]
+            if config.agy_model:
+                cmd.extend(["--model", config.agy_model])
+            if config.agy_effort:
+                cmd.extend(["--effort", config.agy_effort])
+            return cmd, None
+
+        # codex exec reads prompt cleanly from stdin `-`
+        cmd = [runtime.executable, "exec"]
+        if config.codex_model:
+            cmd.extend(["-m", config.codex_model])
+        if output_schema_file is not None:
+            cmd.extend(["--output-schema", str(output_schema_file.resolve())])
+        if output_result_file is not None:
+            cmd.extend(["-o", str(output_result_file.resolve())])
+        cmd.append("-")
+        return cmd, prompt_file.read_text(encoding="utf-8")
+
+    # WSL2 mode: run via bash login shell and map all Windows paths to /mnt/...
+    wsl_exe = which_fn("wsl") or which_fn("wsl.exe") or "wsl.exe"
+    wsl_cwd = shlex.quote(win_to_wsl_path(cwd))
+    wsl_prompt = shlex.quote(win_to_wsl_path(prompt_file))
+
+    if provider == "agy":
+        parts = [
+            shlex.quote(runtime.executable),
+            "-p",
+            f'"$(cat {wsl_prompt})"',
+            "--output-format",
+            "json",
+        ]
+        if config.agy_model:
+            parts.extend(["--model", shlex.quote(config.agy_model)])
+        if config.agy_effort:
+            parts.extend(["--effort", shlex.quote(config.agy_effort)])
+        inner_cmd = f"cd {wsl_cwd} && {' '.join(parts)}"
+    else:
+        parts = [shlex.quote(runtime.executable), "exec"]
+        if config.codex_model:
+            parts.extend(["-m", shlex.quote(config.codex_model)])
+        if output_schema_file is not None:
+            parts.extend(["--output-schema", shlex.quote(win_to_wsl_path(output_schema_file))])
+        if output_result_file is not None:
+            parts.extend(["-o", shlex.quote(win_to_wsl_path(output_result_file))])
+        parts.append("-")
+        inner_cmd = f"cd {wsl_cwd} && {' '.join(parts)} < {wsl_prompt}"
+
+    wsl_cmd = [wsl_exe]
+    if runtime.wsl_distro:
+        wsl_cmd.extend(["-d", runtime.wsl_distro])
+    wsl_cmd.extend(["-e", "bash", "-lc", inner_cmd])
+    return wsl_cmd, None
+
+
+def run_cli_director_prompt(
+    provider: Literal["agy", "codex"],
+    prompt_text: str,
+    config: DirectorConfig,
+    *,
+    work_dir: Path,
+    media_files: list[Path] | None = None,
+    output_schema: dict[str, Any] | None = None,
+    which_fn: Callable[[str], str | None] = shutil.which,
+    runner: RunnerFn = _default_runner,
+) -> dict[str, Any]:
+    """Execute a structured JSON prompt via `agy` or `codex` (Windows native or WSL2)."""
+    runtime = resolve_cli_runtime(provider, config, which_fn=which_fn, runner=runner)
+    if runtime is None:
+        raise RuntimeError(
+            f"未检测到 `{provider}` CLI（execution_env={config.execution_env}, "
+            f"wsl_distro={config.wsl_distro!r}）。"
+            f"请在 Windows 或 WSL2 ({config.wsl_distro}) 中确认已安装 `{provider}`，"
+            "或改用 `--provider manual` / `--provider rule`。"
+        )
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    # Translate attached media paths into the target runtime's filesystem format
+    final_prompt = prompt_text
+    if media_files:
+        formatted_refs: list[str] = []
+        for mf in media_files:
+            ref_path = win_to_wsl_path(mf) if runtime.mode == "wsl" else str(mf.resolve())
+            if provider == "agy":
+                formatted_refs.append(f"@{ref_path}")
+            else:
+                formatted_refs.append(ref_path)
+        final_prompt = f"{prompt_text}\n\nAttached media files:\n" + "\n".join(formatted_refs)
+
+    prompt_file = work_dir / f"_{provider}_prompt.txt"
+    prompt_file.write_text(final_prompt, encoding="utf-8")
+
+    schema_file: Path | None = None
+    if output_schema is not None:
+        schema_file = work_dir / f"_{provider}_schema.json"
+        schema_file.write_text(json.dumps(output_schema, indent=2), encoding="utf-8")
+
+    result_file = work_dir / f"_{provider}_result.json" if provider == "codex" else None
+
+    cmd, stdin_payload = build_bridge_command(
+        runtime,
+        provider,
+        config,
+        cwd=work_dir,
+        prompt_file=prompt_file,
+        output_schema_file=schema_file,
+        output_result_file=result_file,
+        which_fn=which_fn,
+    )
+
+    proc = runner(
+        cmd,
+        input_text=stdin_payload,
+        timeout=config.timeout_sec,
+        cwd=str(work_dir) if runtime.mode == "native" else None,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"`{provider}` CLI failed (exit {proc.returncode}, runtime={runtime.label}):\n"
+            f"STDERR: {(proc.stderr or '').strip()[:600]}"
+        )
+
+    if result_file is not None and result_file.exists():
+        raw_output = result_file.read_text(encoding="utf-8")
+    else:
+        raw_output = proc.stdout or ""
+
+    return extract_json_payload(raw_output)
