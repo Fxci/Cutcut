@@ -112,7 +112,7 @@ class DirectorConfig(BaseModel):
     codex_model: str = ""
     timeout_sec: int = Field(default=180, ge=15)
     styles_dir: str = "styles"
-    default_style: str = "default_fragmovie"
+    default_style: str = "native"
     save_dataset: bool = True
     dataset_dir: str = "dataset"
 
@@ -235,7 +235,8 @@ agy_effort = "medium"
 codex_model = ""
 timeout_sec = 180
 styles_dir = "styles"
-default_style = "default_fragmovie"
+# 默认剪辑风格库："native"（原生顺序、无特效）| "imported"（导入参考视频提取的风格）| 或任意新建风格名
+default_style = "native"
 # 自动记录 (输入特征, AI 导演方案) 到 dataset/，为后续训练本地剪辑小模型攒语料
 save_dataset = true
 dataset_dir = "dataset"

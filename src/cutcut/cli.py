@@ -20,8 +20,17 @@ from cutcut.demo.detector import detect_highlights
 from cutcut.demo.parser import parse_demo
 from cutcut.director.bridge import probe_director_runtimes
 from cutcut.director.engine import extract_style_blueprint, generate_director_plan
-from cutcut.director.models import DirectorPlan
+from cutcut.director.models import DirectorPlan, StyleBlueprint
 from cutcut.director.producer import DirectorProducer
+from cutcut.director.styles import (
+    IMPORTED_STYLE_NAME,
+    create_style_blueprint,
+    delete_style_blueprint,
+    ensure_style_library,
+    list_styles,
+    load_style_blueprint,
+    set_default_style_in_config,
+)
 from cutcut.models import HighlightClip, TimelinePlan
 from cutcut.recorder.cs2_obs import CS2OBSRecorder
 from cutcut.recorder.obs import OBSRecorderClient
@@ -31,6 +40,12 @@ app = typer.Typer(
     help="CS2 .dem 智能高光解析与原生集锦自动剪辑工具 (CS2 Netcon + OBS + FFmpeg NVENC)",
     no_args_is_help=True,
 )
+style_app = typer.Typer(
+    name="style",
+    help="管理多套剪辑风格库（查看、导入参考视频、新建、切换默认风格、删除）。",
+    no_args_is_help=True,
+)
+app.add_typer(style_app, name="style")
 console = Console()
 
 
@@ -61,7 +76,7 @@ def _render_timeline_table(plan: TimelinePlan, *, show_markers: bool = False) ->
         table.add_column("击杀偏移 (s)")
 
     for idx, clip in enumerate(plan.clips, start=1):
-        status = "[green]✓[/green]" if clip.selected else "[dim]✗[/dim]"
+        status = "[green]√[/green]" if clip.selected else "[dim]×[/dim]"
         row = [
             str(idx),
             status,
@@ -113,7 +128,12 @@ def init_cmd(
 
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(EXAMPLE_TOML, encoding="utf-8")
+    styles_dir = ensure_style_library(output.parent / "styles", seed_imported=True)
     console.print(f"[green]已生成配置文件:[/green] {output.resolve()}")
+    console.print(
+        f"[green]已初始化双套风格库:[/green] {styles_dir.resolve()} "
+        "(native 原生顺序无特效 / imported 待导入参考视频)"
+    )
 
 
 @app.command("doctor")
@@ -216,6 +236,20 @@ def doctor_cmd(
                 f"未在 {cfg.director.execution_env} / WSL2({cfg.director.wsl_distro}) "
                 f"中检测到 `{cli_name}`",
             )
+
+    # 7. Multi-style library overview
+    styles = list_styles(cfg.director.styles_dir)
+    style_summary = ", ".join(
+        f"{bp.name}"
+        + ("★" if bp.name == cfg.director.default_style else "")
+        + ("(待导入)" if bp.status == "pending_import" else "")
+        for bp in styles
+    )
+    table.add_row(
+        "风格库",
+        f"[green]{len(styles)} 套[/green]",
+        f"目录: {Path(cfg.director.styles_dir).resolve()}\n当前可用: {style_summary}",
+    )
 
     console.print(table)
 
@@ -550,8 +584,8 @@ def ui_cmd(
     console.print(
         Panel(
             f"Cutcut 可视化时间轴已启动：[bold cyan]{url}[/bold cyan]\n"
-            "• 默认展示系统推荐高光，同时标出目标玩家整局所有击杀与死亡时间点\n"
-            "• 按 [bold]Ctrl+C[/bold] 停止服务",
+            "- 默认展示系统推荐高光，同时标出目标玩家整局所有击杀与死亡时间点\n"
+            "- 按 [bold]Ctrl+C[/bold] 停止服务",
             title="Cutcut Timeline Studio",
             border_style="cyan",
         )
@@ -563,36 +597,67 @@ def ui_cmd(
     uvicorn.run(web_app, host=host, port=port, log_level="warning")
 
 
-@app.command("style-extract")
-def style_extract_cmd(
-    videos: Annotated[
-        list[Path],
-        typer.Argument(help="1 个或多个优秀参考 CS2 集锦 .mp4 文件路径"),
-    ],
-    name: Annotated[
-        str,
-        typer.Option("--name", "-n", help="输出风格配方名称（如 virre / phonk_fast）"),
-    ] = "custom_style",
-    provider: Annotated[
-        str | None,
-        typer.Option("--provider", "-P", help="AI 后端: agy / codex / manual"),
-    ] = None,
-    out: Annotated[
-        Path | None,
-        typer.Option("--out", "-o", help="保存 StyleBlueprint JSON 路径"),
-    ] = None,
-    config: Annotated[
-        Path | None,
-        typer.Option("--config", "-c", help="cutcut.toml 路径"),
-    ] = None,
+def _format_ordering(strategy: str) -> str:
+    return {
+        "chronological": "顺序剪辑",
+        "climax_at_drop": "高潮踩Drop",
+        "hook_then_build": "钩子递增",
+    }.get(strategy, strategy)
+
+
+def _print_style_panel(blueprint: StyleBlueprint, saved_path: Path | None = None) -> None:
+    mode_txt = "特效剪辑" if blueprint.effects_enabled else "原生无特效"
+    kind_txt = "内置受保护" if blueprint.builtin else "自定义"
+    status_txt = (
+        "[green]就绪[/green]"
+        if blueprint.status == "ready"
+        else "[yellow]待导入参考视频[/yellow]"
+    )
+    lines = [
+        f"名称: [bold cyan]{blueprint.name}[/bold cyan] ({kind_txt}) | 状态: {status_txt}",
+        f"画面模式: {mode_txt} | 排序策略: {_format_ordering(blueprint.ordering_strategy)}",
+        (
+            f"平均镜头: {blueprint.avg_shot_sec:.2f}s | 硬切比例: {blueprint.hard_cut_ratio:.0%} | "
+            f"节拍卡点: {'开' if blueprint.beat_sync_enabled else '关'}"
+        ),
+        f"常用转场: {', '.join(blueprint.preferred_transitions)}",
+        (
+            f"片头/片尾: {blueprint.intro_duration_sec:.1f}s / "
+            f"{blueprint.outro_duration_sec:.1f}s | "
+            f"BGM 音量: {blueprint.bgm_volume:.2f} "
+            f"(闪避: {'开' if blueprint.duck_on_kills else '关'})"
+        ),
+        f"说明: {blueprint.description}",
+    ]
+    if blueprint.editing_notes:
+        lines.append("剪辑要领:")
+        lines.extend(f"  - {note}" for note in blueprint.editing_notes)
+    if blueprint.source_videos:
+        lines.append(f"参考视频 ({len(blueprint.source_videos)} 个):")
+        lines.extend(f"  - {vp}" for vp in blueprint.source_videos[:8])
+        if len(blueprint.source_videos) > 8:
+            lines.append(f"  ... 等共 {len(blueprint.source_videos)} 个文件")
+    if saved_path is not None:
+        lines.append(f"文件路径: {saved_path.resolve()}")
+
+    console.print(Panel("\n".join(lines), title="StyleBlueprint 详情", border_style="cyan"))
+
+
+def _run_style_import(
+    videos: list[Path],
+    *,
+    name: str,
+    provider: str | None,
+    out: Path | None,
+    use_after: bool,
+    config: Path | None,
 ) -> None:
-    """v2A：分析参考 CS2 集锦视频并提炼可复用的风格配方 StyleBlueprint。"""
     cfg = _load_config(config)
     if provider is not None and provider not in ("agy", "codex", "manual"):
         console.print("[red]--provider 仅支持 agy / codex / manual[/red]")
         raise typer.Exit(code=1)
 
-    with console.status(f"正在分析 {len(videos)} 个参考视频并提炼风格 `{name}` ..."):
+    with console.status(f"正在分析参考视频并写入风格 `{name}` ..."):
         try:
             blueprint, saved_path, kit_dir = extract_style_blueprint(
                 videos,
@@ -602,26 +667,251 @@ def style_extract_cmd(
                 output_path=out,
             )
         except Exception as exc:
-            console.print(f"[red]风格提炼失败:[/red] {exc}")
+            console.print(f"[red]风格导入/提炼失败:[/red] {exc}")
             raise typer.Exit(code=1) from exc
 
-    console.print(
-        Panel(
-            f"风格名称: [bold cyan]{blueprint.name}[/bold cyan]\n"
-            f"平均镜头: {blueprint.avg_shot_sec:.2f}s | 硬切比例: {blueprint.hard_cut_ratio:.0%} | "
-            f"叙事策略: {blueprint.ordering_strategy}\n"
-            f"常用转场: {', '.join(blueprint.preferred_transitions)}\n"
-            f"保存路径: {saved_path.resolve()}",
-            title="StyleBlueprint 已生成",
-            border_style="green",
+    _print_style_panel(blueprint, saved_path)
+    if use_after and out is None:
+        _, cfg_file = set_default_style_in_config(
+            blueprint.name,
+            config_path=config,
+            styles_dir=cfg.director.styles_dir,
         )
-    )
+        console.print(
+            f"[green]已将默认风格切换为:[/green] [bold]{blueprint.name}[/bold] "
+            f"({cfg_file.resolve()})"
+        )
     if kit_dir is not None:
         console.print(
             f"[cyan]Manual 提示词套件已生成:[/cyan] {kit_dir.resolve()}\n"
             "把 `style_extract_prompt.md` 与参考视频发给 Antigravity / Codex App，"
-            "将返回的 JSON 覆盖保存即可。"
+            f"将返回的 JSON 覆盖保存到 {saved_path.resolve()} 即可。"
         )
+
+
+@style_app.command("list")
+def style_list_cmd(
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="cutcut.toml 路径"),
+    ] = None,
+) -> None:
+    """列出当前所有剪辑风格库（含默认标记与参考视频导入状态）。"""
+    cfg = _load_config(config)
+    styles = list_styles(cfg.director.styles_dir)
+
+    table = Table(
+        title=f"Cutcut 剪辑风格库 ({Path(cfg.director.styles_dir).resolve()})",
+        show_lines=True,
+    )
+    table.add_column("风格名称", style="bold cyan", no_wrap=True)
+    table.add_column("状态", no_wrap=True)
+    table.add_column("模式 / 排序", no_wrap=True)
+    table.add_column("转场 / 素材")
+    table.add_column("说明")
+
+    for bp in styles:
+        is_default = bp.name == cfg.director.default_style
+        kind_tag = "[dim]内置[/dim]" if bp.builtin else "自定义"
+        name_cell = (
+            f"{bp.name} [green]★默认[/green]\n{kind_tag}"
+            if is_default
+            else f"{bp.name}\n{kind_tag}"
+        )
+        status_cell = (
+            "[green]就绪[/green]"
+            if bp.status == "ready"
+            else "[yellow]待导入视频[/yellow]"
+        )
+        mode_cell = (
+            f"特效剪辑\n{_format_ordering(bp.ordering_strategy)}"
+            if bp.effects_enabled
+            else f"[green]原生无特效[/green]\n{_format_ordering(bp.ordering_strategy)}"
+        )
+        trans_cell = f"{', '.join(bp.preferred_transitions)}\n参考视频: {len(bp.source_videos)} 个"
+        table.add_row(name_cell, status_cell, mode_cell, trans_cell, bp.description)
+
+    console.print(table)
+
+
+@style_app.command("show")
+def style_show_cmd(
+    name: Annotated[str, typer.Argument(help="风格名称（如 native / imported）或 JSON 路径")],
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="cutcut.toml 路径"),
+    ] = None,
+) -> None:
+    """查看某套风格库的完整参数与剪辑要领。"""
+    cfg = _load_config(config)
+    try:
+        bp = load_style_blueprint(name, styles_dir=cfg.director.styles_dir)
+    except Exception as exc:
+        console.print(f"[red]加载风格失败:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    candidate = Path(cfg.director.styles_dir) / f"{bp.name}.json"
+    _print_style_panel(bp, candidate if candidate.exists() else None)
+
+
+@style_app.command("import")
+def style_import_cmd(
+    videos: Annotated[
+        list[Path],
+        typer.Argument(help="1 个或多个参考视频文件、目录路径或通配符（如 references\\*.mp4）"),
+    ],
+    name: Annotated[
+        str,
+        typer.Option("--name", "-n", help="目标风格库名称（默认写入 imported，也可填新名称）"),
+    ] = IMPORTED_STYLE_NAME,
+    provider: Annotated[
+        str | None,
+        typer.Option("--provider", "-P", help="AI 后端: agy / codex / manual"),
+    ] = None,
+    use: Annotated[
+        bool,
+        typer.Option("--use", help="导入成功后同时将该风格设为默认风格"),
+    ] = False,
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", "-o", help="可选：自定义输出 JSON 路径"),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="cutcut.toml 路径"),
+    ] = None,
+) -> None:
+    """导入参考集锦视频（支持文件/目录/通配符）并提取风格写入指定风格库。"""
+    _run_style_import(videos, name=name, provider=provider, out=out, use_after=use, config=config)
+
+
+@style_app.command("create")
+def style_create_cmd(
+    name: Annotated[str, typer.Argument(help="新建自定义风格库名称（如 phonk_fast / cinematic）")],
+    base: Annotated[
+        str | None,
+        typer.Option("--from", help="可选：基于现有风格复制（如 native / imported）"),
+    ] = None,
+    desc: Annotated[
+        str | None,
+        typer.Option("--desc", "-d", help="可选：自定义风格说明"),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option("--force", "-f", help="若风格已存在则覆盖"),
+    ] = False,
+    use: Annotated[
+        bool,
+        typer.Option("--use", help="创建后同时设为默认风格"),
+    ] = False,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="cutcut.toml 路径"),
+    ] = None,
+) -> None:
+    """新建一套自定义风格库槽位，便于分类管理多种剪辑风格。"""
+    cfg = _load_config(config)
+    try:
+        bp, saved = create_style_blueprint(
+            name,
+            styles_dir=cfg.director.styles_dir,
+            base_style=base,
+            description=desc,
+            overwrite=force,
+        )
+    except Exception as exc:
+        console.print(f"[red]创建风格失败:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    _print_style_panel(bp, saved)
+    if use:
+        _, cfg_file = set_default_style_in_config(
+            bp.name,
+            config_path=config,
+            styles_dir=cfg.director.styles_dir,
+        )
+        console.print(f"[green]已切换默认风格为:[/green] {bp.name} ({cfg_file.resolve()})")
+
+
+@style_app.command("use")
+def style_use_cmd(
+    name: Annotated[str, typer.Argument(help="要设为默认的风格库名称（如 native / imported）")],
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="cutcut.toml 路径"),
+    ] = None,
+) -> None:
+    """将指定风格库设为默认风格（自动写入 cutcut.toml 的 [director].default_style）。"""
+    try:
+        bp, cfg_file = set_default_style_in_config(name, config_path=config)
+    except Exception as exc:
+        console.print(f"[red]切换默认风格失败:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"[green]默认剪辑风格已切换为:[/green] [bold cyan]{bp.name}[/bold cyan] "
+        f"({cfg_file.resolve()})"
+    )
+    if bp.status == "pending_import":
+        console.print(
+            f"[yellow]提示:[/yellow] `{bp.name}` 尚未导入参考视频，可运行 "
+            f"`cutcut style import <视频或目录> --name {bp.name}` 导入。"
+        )
+
+
+@style_app.command("delete")
+def style_delete_cmd(
+    name: Annotated[str, typer.Argument(help="要删除的自定义风格名称（内置 native 不可删除）")],
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="cutcut.toml 路径"),
+    ] = None,
+) -> None:
+    """删除一套自定义风格库（内置 native 受保护无法删除）。"""
+    cfg = _load_config(config)
+    try:
+        deleted = delete_style_blueprint(name, styles_dir=cfg.director.styles_dir)
+    except Exception as exc:
+        console.print(f"[red]删除风格失败:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(f"[green]已删除风格库:[/green] {deleted.resolve()}")
+    if deleted.stem == cfg.director.default_style:
+        console.print(
+            "[yellow]提示:[/yellow] 你刚刚删除了当前配置的默认风格，建议运行 "
+            "`cutcut style use native` 重新指定默认风格。"
+        )
+
+
+@app.command("style-extract")
+def style_extract_cmd(
+    videos: Annotated[
+        list[Path],
+        typer.Argument(help="1 个或多个参考 CS2 集锦视频文件、目录或通配符"),
+    ],
+    name: Annotated[
+        str,
+        typer.Option("--name", "-n", help="输出风格配方名称（默认 imported）"),
+    ] = IMPORTED_STYLE_NAME,
+    provider: Annotated[
+        str | None,
+        typer.Option("--provider", "-P", help="AI 后端: agy / codex / manual"),
+    ] = None,
+    use: Annotated[
+        bool,
+        typer.Option("--use", help="提取成功后同时设为默认风格"),
+    ] = False,
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", "-o", help="保存 StyleBlueprint JSON 路径"),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="cutcut.toml 路径"),
+    ] = None,
+) -> None:
+    """v2A：分析参考 CS2 集锦视频并提炼风格配方（等价于 `cutcut style import`）。"""
+    _run_style_import(videos, name=name, provider=provider, out=out, use_after=use, config=config)
 
 
 @app.command("direct")
@@ -633,7 +923,11 @@ def direct_cmd(
     ] = None,
     style: Annotated[
         str | None,
-        typer.Option("--style", "-s", help="风格配方名称或 JSON 路径（默认 default_fragmovie）"),
+        typer.Option(
+            "--style",
+            "-s",
+            help="风格库名称或 JSON 路径（如 native / imported，默认读配置）",
+        ),
     ] = None,
     provider: Annotated[
         str | None,
@@ -658,6 +952,27 @@ def direct_cmd(
         raise typer.Exit(code=1)
 
     timeline = TimelinePlan.load_json(timeline_path)
+    try:
+        selected_style = load_style_blueprint(
+            style or cfg.director.default_style,
+            styles_dir=cfg.director.styles_dir,
+        )
+    except Exception as exc:
+        console.print(f"[red]加载风格失败:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if selected_style.status == "pending_import":
+        console.print(
+            f"[yellow]提示:[/yellow] 风格 `{selected_style.name}` 尚未导入参考视频，"
+            "当前先使用默认特效参数；可运行 "
+            f"`cutcut style import <视频或目录> --name {selected_style.name}` 导入。"
+        )
+    if not selected_style.effects_enabled and bgm is not None:
+        console.print(
+            f"[dim]提示: 风格 `{selected_style.name}` 为原生无特效模式，"
+            "将自动忽略外置 BGM 与转场。[/dim]"
+        )
+
     with console.status("AI Director 正在规划镜头顺序、转场与节拍卡点..."):
         try:
             plan, kit_dir = generate_director_plan(
@@ -687,7 +1002,7 @@ def direct_cmd(
         beat_txt = f"{c.target_beat_sec:.2f}" if c.target_beat_sec is not None else "-"
         table.add_row(
             str(c.order_index + 1),
-            "[green]✓[/green]" if c.keep else "[dim]✗[/dim]",
+            "[green]√[/green]" if c.keep else "[dim]×[/dim]",
             c.title or c.clip_id,
             f"{c.duration_sec:.1f}s",
             beat_txt,

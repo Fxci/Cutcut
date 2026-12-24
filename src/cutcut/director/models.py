@@ -42,8 +42,11 @@ class ShotCutSummary(BaseModel):
 class StyleBlueprint(BaseModel):
     """Reusable editing style recipe extracted from reference CS2 fragmovies."""
 
-    name: str = "default_fragmovie"
+    name: str = "imported"
     description: str = "高能克制型 CS2 集锦风格：以踩拍硬切为主，大回合切换轻转场，高潮段压轴。"
+    builtin: bool = False
+    status: Literal["ready", "pending_import"] = "ready"
+    effects_enabled: bool = True
     source_videos: list[str] = Field(default_factory=list)
     avg_shot_sec: float = 5.5
     hard_cut_ratio: float = Field(default=0.72, ge=0.0, le=1.0)
@@ -130,7 +133,7 @@ class DirectorPlan(BaseModel):
     timeline_path: str = ""
     map_name: str = "unknown"
     player_name: str = ""
-    style_name: str = "default_fragmovie"
+    style_name: str = "native"
     provider: str = "rule"
     bgm_path: str | None = None
     bgm_start_offset_sec: float = Field(default=0.0, ge=0.0)

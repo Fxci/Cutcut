@@ -22,6 +22,8 @@ def test_cli_init_and_version(tmp_path: Path) -> None:
     res_init = runner.invoke(cli_module.app, ["init", "--out", str(cfg_path)])
     assert res_init.exit_code == 0
     assert cfg_path.exists()
+    assert (tmp_path / "styles" / "native.json").exists()
+    assert (tmp_path / "styles" / "imported.json").exists()
 
 
 def test_cli_doctor_runs_cleanly_offline(tmp_path: Path) -> None:

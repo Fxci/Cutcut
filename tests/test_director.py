@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 import numpy as np
+import pytest
 from typer.testing import CliRunner
 
 import cutcut.cli as cli_module
@@ -23,6 +24,18 @@ from cutcut.director.bridge import (
 from cutcut.director.engine import extract_style_blueprint, generate_director_plan
 from cutcut.director.models import AudioAnalysis, DirectorPlan, ShotCutSummary
 from cutcut.director.producer import DirectorProducer, render_title_card_png
+from cutcut.director.styles import (
+    IMPORTED_STYLE_NAME,
+    NATIVE_STYLE_NAME,
+    collect_reference_videos,
+    create_style_blueprint,
+    delete_style_blueprint,
+    ensure_style_library,
+    list_styles,
+    load_style_blueprint,
+    normalize_style_name,
+    set_default_style_in_config,
+)
 from tests.fixtures import build_sample_match
 
 
@@ -170,11 +183,12 @@ def test_rule_and_ai_director_plans_and_dataset_logging(tmp_path: Path) -> None:
         drop_sec=25.0,
     )
 
-    # 1. Offline rule director aligns kills to beats & logs dataset JSONL
+    # 1. Offline rule director with `imported` style aligns kills to beats & logs dataset JSONL
     plan_rule, kit = generate_director_plan(
         timeline,
         cfg,
         bgm_path=tmp_path / "bgm.mp3",
+        style_ref="imported",
         provider="rule",
         work_dir=tmp_path / "work",
         bgm_analyzer=lambda _: fake_bgm,
@@ -190,6 +204,7 @@ def test_rule_and_ai_director_plans_and_dataset_logging(tmp_path: Path) -> None:
     plan_manual, manual_kit = generate_director_plan(
         timeline,
         cfg,
+        style_ref="imported",
         provider="manual",
         work_dir=tmp_path / "work_manual",
     )
@@ -215,6 +230,7 @@ def test_rule_and_ai_director_plans_and_dataset_logging(tmp_path: Path) -> None:
     plan_ai, _ = generate_director_plan(
         timeline,
         cfg,
+        style_ref="imported",
         provider="codex",
         work_dir=tmp_path / "work_ai",
         which_fn=lambda n: r"C:\Windows\System32\wsl.exe" if n.startswith("wsl") else None,
@@ -261,6 +277,7 @@ def test_style_extract_manual_and_producer_dry_run_with_pillow_cards(tmp_path: P
         timeline,
         cfg,
         bgm_path=tmp_path / "music.mp3",
+        style_ref="imported",
         provider="rule",
         work_dir=tmp_path / "prod",
         bgm_analyzer=lambda p: AudioAnalysis(audio_path=str(p), duration_sec=60.0, bpm=128.0),
@@ -326,3 +343,240 @@ def test_cli_direct_and_produce_dry_run(tmp_path: Path) -> None:
     )
     assert res_prod.exit_code == 0, res_prod.stdout
     assert "FFmpeg" in res_prod.stdout
+
+
+def test_multi_style_library_crud_validation_and_config_switch(tmp_path: Path) -> None:
+    styles_dir = tmp_path / "styles"
+    ensure_style_library(styles_dir)
+
+    styles = list_styles(styles_dir)
+    assert [s.name for s in styles] == [NATIVE_STYLE_NAME, IMPORTED_STYLE_NAME]
+    assert styles[0].builtin is True
+    assert styles[0].effects_enabled is False
+    assert styles[0].ordering_strategy == "chronological"
+    assert styles[0].intro_duration_sec == 0.0
+    assert styles[0].outro_duration_sec == 0.0
+    assert styles[1].builtin is False
+    assert styles[1].status == "pending_import"
+    assert styles[1].effects_enabled is True
+
+    # Backward compatibility for legacy default name & invalid style names
+    legacy = load_style_blueprint("default_fragmovie", styles_dir=styles_dir)
+    assert legacy.name == IMPORTED_STYLE_NAME
+    assert normalize_style_name("极速踩点_01.json") == "极速踩点_01"
+    for bad in ("", "../evil", "_hidden", "has space", "a/b"):
+        with pytest.raises(ValueError):
+            normalize_style_name(bad)
+
+    # Protected built-in `native` cannot be deleted or overwritten
+    with pytest.raises(ValueError):
+        delete_style_blueprint("native", styles_dir=styles_dir)
+    with pytest.raises(ValueError):
+        create_style_blueprint("native", styles_dir=styles_dir)
+
+    # Create a 3rd custom style, switch default in a legacy TOML (without [director]), then delete
+    bp3, saved3 = create_style_blueprint(
+        "phonk_fast", styles_dir=styles_dir, base_style="imported", description="快节奏踩点"
+    )
+    assert saved3.exists()
+    assert bp3.status == "pending_import"
+    assert [s.name for s in list_styles(styles_dir)] == ["native", "imported", "phonk_fast"]
+
+    cfg_path = tmp_path / "cutcut.toml"
+    cfg_path.write_text('# keep my comment\nworkspace_dir = "output"\n', encoding="utf-8")
+    switched, _ = set_default_style_in_config(
+        "phonk_fast", config_path=cfg_path, styles_dir=styles_dir
+    )
+    assert switched.name == "phonk_fast"
+    text = cfg_path.read_text(encoding="utf-8")
+    assert "# keep my comment" in text
+    assert CutcutConfig.load(cfg_path).director.default_style == "phonk_fast"
+
+    # Update existing [director].default_style back to imported
+    set_default_style_in_config("imported", config_path=cfg_path, styles_dir=styles_dir)
+    assert CutcutConfig.load(cfg_path).director.default_style == "imported"
+
+    # Deleting `imported` must NOT resurrect it on next list_styles()
+    delete_style_blueprint("imported", styles_dir=styles_dir)
+    assert [s.name for s in list_styles(styles_dir)] == ["native", "phonk_fast"]
+
+
+def test_native_style_enforces_chronological_zero_effects_and_lossless_concat(
+    tmp_path: Path,
+) -> None:
+    match = build_sample_match()
+    timeline = detect_highlights(match, players_filter=["Fxci"])
+    for clip in timeline.clips:
+        clip.recorded_path = str(tmp_path / f"{clip.clip_id}.mp4")
+
+    cfg = CutcutConfig(workspace_dir=str(tmp_path / "out"))
+    cfg.director.save_dataset = False
+    cfg.director.styles_dir = str(tmp_path / "styles")
+
+    # 1. Rule engine with default `native` ignores BGM & keeps chronological zero-effect order
+    bgm_called = False
+
+    def fail_if_called(_: object) -> AudioAnalysis:
+        nonlocal bgm_called
+        bgm_called = True
+        return AudioAnalysis(audio_path="x.mp3", duration_sec=60.0)
+
+    plan_native, _ = generate_director_plan(
+        timeline,
+        cfg,
+        bgm_path=tmp_path / "bgm.mp3",
+        style_ref="native",
+        provider="rule",
+        work_dir=tmp_path / "work_native",
+        bgm_analyzer=fail_if_called,
+    )
+    assert bgm_called is False
+    assert plan_native.style_name == "native"
+    assert plan_native.intro.enabled is False
+    assert plan_native.outro.enabled is False
+    assert plan_native.bgm_path is None
+    assert plan_native.bgm_volume == 0.0
+    rounds = [c.round_num for c in plan_native.active_clips]
+    assert rounds == sorted(rounds)
+    assert all(c.transition_after == "hard_cut" for c in plan_native.active_clips)
+    assert all(c.transition_duration_sec == 0.0 for c in plan_native.active_clips)
+    assert all(c.speed == 1.0 for c in plan_native.active_clips)
+
+    # 2. Producer with `native` runs ONLY clip preps + lossless concat (no xfade/cards/BGM)
+    producer = DirectorProducer(RenderConfig(encoder="h264_nvenc"))
+    _, cmds = producer.produce(plan_native, tmp_path / "native_out.mp4", dry_run=True)
+    assert len(cmds) == len(plan_native.active_clips) + 1
+    joined = "\n".join(" ".join(c) for c in cmds)
+    assert "xfade" not in joined
+    assert "sidechaincompress" not in joined
+    assert "setpts=" not in joined
+    assert "-f concat" in joined
+
+    # 3. Even if AI provider hallucinates effects/reordering on `native`, reconciliation strips them
+    hallucinated = plan_native.model_dump()
+    hallucinated["intro"]["enabled"] = True
+    hallucinated["intro"]["duration_sec"] = 3.0
+    hallucinated["clips"].reverse()
+    for idx, item in enumerate(hallucinated["clips"]):
+        item["order_index"] = idx
+        item["transition_after"] = "flash_black"
+        item["transition_duration_sec"] = 0.4
+        item["speed"] = 1.4
+
+    def fake_codex(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        if "command -v" in cmd[-1]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="/usr/bin/codex\n", stderr="")
+        (tmp_path / "work_ai_native" / "_codex_result.json").write_text(
+            json.dumps(hallucinated, ensure_ascii=False), encoding="utf-8"
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    reconciled, _ = generate_director_plan(
+        timeline,
+        cfg,
+        style_ref="native",
+        provider="codex",
+        work_dir=tmp_path / "work_ai_native",
+        which_fn=lambda n: r"C:\Windows\System32\wsl.exe" if n.startswith("wsl") else None,
+        cli_runner=fake_codex,
+    )
+    assert reconciled.intro.enabled is False
+    assert [c.round_num for c in reconciled.active_clips] == sorted(rounds)
+    assert all(c.speed == 1.0 and c.transition_after == "hard_cut" for c in reconciled.active_clips)
+
+
+def test_collect_reference_videos_and_style_import_cli(tmp_path: Path) -> None:
+    refs_dir = tmp_path / "refs"
+    refs_dir.mkdir()
+    v1 = refs_dir / "01_frag.mp4"
+    v2 = refs_dir / "02_frag.mkv"
+    ignored = refs_dir / "notes.txt"
+    v1.write_bytes(b"mp4")
+    v2.write_bytes(b"mkv")
+    ignored.write_text("not a video", encoding="utf-8")
+
+    # Directory + PowerShell literal glob + deduplication
+    from_dir = collect_reference_videos([refs_dir])
+    assert from_dir == [v1.resolve(), v2.resolve()]
+    from_glob = collect_reference_videos([str(refs_dir / "*.mp4"), v1])
+    assert from_glob == [v1.resolve()]
+
+    # Importing into `native` must be rejected
+    cfg = CutcutConfig(workspace_dir=str(tmp_path / "out"))
+    cfg.director.styles_dir = str(tmp_path / "styles")
+    with pytest.raises(ValueError):
+        extract_style_blueprint([v1], "native", cfg, provider="manual")
+
+    # Importing via mocked `codex` upgrades `imported` from pending_import -> ready
+    def fake_import_codex(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        if "command -v" in cmd[-1]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="/usr/bin/codex\n", stderr="")
+        out_json = tmp_path / "styles" / "_imported_work" / "_codex_result.json"
+        out_json.write_text(
+            json.dumps(
+                {
+                    "name": "imported",
+                    "description": "导入的快切踩点风格",
+                    "avg_shot_sec": 3.8,
+                    "hard_cut_ratio": 0.8,
+                    "ordering_strategy": "climax_at_drop",
+                    "preferred_transitions": ["hard_cut", "flash_black"],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    bp, saved_path, _ = extract_style_blueprint(
+        [refs_dir],
+        "imported",
+        cfg,
+        provider="codex",
+        which_fn=lambda n: r"C:\Windows\System32\wsl.exe" if n.startswith("wsl") else None,
+        cli_runner=fake_import_codex,
+        analyze_video_fn=lambda p: ShotCutSummary(
+            video_path=str(p), duration_sec=30.0, cuts_sec=[4.0, 8.0], avg_shot_sec=4.0
+        ),
+    )
+    assert saved_path.exists()
+    assert bp.status == "ready"
+    assert bp.builtin is False
+    assert len(bp.source_videos) == 2
+
+    # CLI style subcommands end-to-end
+    runner = CliRunner()
+    cfg_path = tmp_path / "cutcut.toml"
+    cfg_path.write_text(
+        f'workspace_dir = "{tmp_path.as_posix()}/work"\n'
+        f'[director]\nstyles_dir = "{tmp_path.as_posix()}/styles"\ndefault_style = "native"\n',
+        encoding="utf-8",
+    )
+
+    res_list = runner.invoke(cli_module.app, ["style", "list", "--config", str(cfg_path)])
+    assert res_list.exit_code == 0, res_list.stdout
+    assert "native" in res_list.stdout and "imported" in res_list.stdout
+
+    res_show = runner.invoke(cli_module.app, ["style", "show", "native", "--config", str(cfg_path)])
+    assert res_show.exit_code == 0, res_show.stdout
+    assert "原生无特效" in res_show.stdout
+
+    res_use = runner.invoke(cli_module.app, ["style", "use", "imported", "--config", str(cfg_path)])
+    assert res_use.exit_code == 0, res_use.stdout
+    assert CutcutConfig.load(cfg_path).director.default_style == "imported"
+
+    res_create = runner.invoke(
+        cli_module.app,
+        ["style", "create", "cinematic", "--from", "imported", "--config", str(cfg_path)],
+    )
+    assert res_create.exit_code == 0, res_create.stdout
+
+    res_del_native = runner.invoke(
+        cli_module.app, ["style", "delete", "native", "--config", str(cfg_path)]
+    )
+    assert res_del_native.exit_code == 1
+
+    res_del_custom = runner.invoke(
+        cli_module.app, ["style", "delete", "cinematic", "--config", str(cfg_path)]
+    )
+    assert res_del_custom.exit_code == 0, res_del_custom.stdout

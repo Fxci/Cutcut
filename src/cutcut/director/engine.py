@@ -21,34 +21,17 @@ from cutcut.director.models import (
     StyleBlueprint,
     TransitionType,
 )
+from cutcut.director.styles import (
+    NATIVE_STYLE_NAME,
+    build_imported_style,
+    collect_reference_videos,
+    ensure_style_library,
+    load_style_blueprint,
+    normalize_style_name,
+)
 from cutcut.models import HighlightClip, TimelinePlan
 
 ProviderName = Literal["agy", "codex", "manual", "rule"]
-
-
-def load_style_blueprint(
-    style_ref: str | Path | None,
-    styles_dir: str | Path = "styles",
-) -> StyleBlueprint:
-    """Load a StyleBlueprint by file path or name, falling back to built-in CS2 preset."""
-    if not style_ref or str(style_ref) == "default_fragmovie":
-        candidate = Path(styles_dir) / "default_fragmovie.json"
-        if candidate.exists():
-            return StyleBlueprint.load_json(candidate)
-        return StyleBlueprint()
-
-    direct = Path(style_ref)
-    if direct.exists():
-        return StyleBlueprint.load_json(direct)
-
-    by_name = Path(styles_dir) / f"{style_ref}.json"
-    if by_name.exists():
-        return StyleBlueprint.load_json(by_name)
-
-    raise FileNotFoundError(
-        f"未找到风格配方 `{style_ref}`（已查找 {direct} 和 {by_name}）。"
-        "可先运行 `cutcut style-extract` 生成，或使用默认 `default_fragmovie`。"
-    )
 
 
 def _build_style_extract_prompt(
@@ -88,12 +71,22 @@ def extract_style_blueprint(
         (blueprint, saved_style_json_path, optional_manual_kit_dir)
     """
     if not video_paths:
-        raise ValueError("请至少提供 1 个参考集锦 .mp4 视频文件。")
+        raise ValueError("请至少提供 1 个参考集锦视频文件或目录。")
 
-    resolved_videos = [Path(p).resolve() for p in video_paths]
-    for vp in resolved_videos:
-        if not vp.exists():
-            raise FileNotFoundError(f"参考视频不存在: {vp}")
+    clean_name = normalize_style_name(style_name)
+    styles_root = ensure_style_library(config.director.styles_dir)
+    target_json = (
+        Path(output_path) if output_path is not None else styles_root / f"{clean_name}.json"
+    )
+    if output_path is None:
+        if clean_name == NATIVE_STYLE_NAME:
+            raise ValueError(
+                "内置风格 `native` 受保护，不能覆盖；请导入到 `imported` 或新建风格名。"
+            )
+        if target_json.exists() and StyleBlueprint.load_json(target_json).builtin:
+            raise ValueError(f"内置风格 `{clean_name}` 受保护，不能覆盖。")
+
+    resolved_videos = collect_reference_videos(video_paths)
 
     analyzer = analyze_video_fn or (
         lambda p: detect_scene_cuts(p, ffmpeg_path=config.render.ffmpeg_path)
@@ -108,15 +101,11 @@ def extract_style_blueprint(
         if config.director.provider in ("agy", "codex", "manual")
         else "manual"
     )
-    styles_root = Path(config.director.styles_dir)
-    target_json = (
-        Path(output_path) if output_path is not None else styles_root / f"{style_name}.json"
-    )
 
-    prompt = _build_style_extract_prompt(style_name, summaries)
+    prompt = _build_style_extract_prompt(clean_name, summaries)
 
     if active_provider == "manual":
-        kit_dir = styles_root / f"{style_name}_manual_kit"
+        kit_dir = styles_root / f"{clean_name}_manual_kit"
         kit_dir.mkdir(parents=True, exist_ok=True)
         (kit_dir / "style_extract_prompt.md").write_text(prompt, encoding="utf-8")
         (kit_dir / "style_metrics.json").write_text(
@@ -127,16 +116,20 @@ def extract_style_blueprint(
             json.dumps(StyleBlueprint.model_json_schema(), indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
-        starter = StyleBlueprint(
-            name=style_name,
-            source_videos=[str(vp) for vp in resolved_videos],
-            avg_shot_sec=mean_shot,
+        starter = build_imported_style().model_copy(
+            update={
+                "name": clean_name,
+                "builtin": False,
+                "status": "pending_import",
+                "source_videos": [str(vp) for vp in resolved_videos],
+                "avg_shot_sec": mean_shot,
+            }
         )
         saved = starter.save_json(target_json)
         return starter, saved, kit_dir
 
     kwargs: dict[str, Any] = {
-        "work_dir": styles_root / f"_{style_name}_work",
+        "work_dir": styles_root / f"_{clean_name}_work",
         "media_files": resolved_videos,
         "output_schema": StyleBlueprint.model_json_schema(),
         "runner": cli_runner,
@@ -150,7 +143,10 @@ def extract_style_blueprint(
         config.director,
         **kwargs,
     )
-    raw_json.setdefault("name", style_name)
+    raw_json["name"] = clean_name
+    raw_json["builtin"] = False
+    raw_json["status"] = "ready"
+    raw_json.setdefault("effects_enabled", True)
     raw_json["source_videos"] = [str(vp) for vp in resolved_videos]
     blueprint = StyleBlueprint.model_validate(raw_json)
     saved = blueprint.save_json(target_json)
@@ -204,23 +200,26 @@ def _build_rule_director_plan(
     total_kills = sum(c.clip_kill_count for c in ordered)
     total_hs = sum(c.headshot_count for c in ordered)
 
+    effects_on = style.effects_enabled
+    effective_bgm = bgm_analysis if (effects_on and style.bgm_volume > 0.0) else None
+
     intro = IntroCardSpec(
-        enabled=style.intro_duration_sec > 0,
-        duration_sec=style.intro_duration_sec,
+        enabled=effects_on and style.intro_duration_sec > 0,
+        duration_sec=style.intro_duration_sec if effects_on else 0.0,
         title=f"{timeline_plan.map_name.upper()} // {player_name}",
         subtitle=f"{len(ordered)} HIGHLIGHTS · {total_kills} KILLS · {total_hs} HS",
     )
     outro = OutroCardSpec(
-        enabled=style.outro_duration_sec > 0,
-        duration_sec=style.outro_duration_sec,
+        enabled=effects_on and style.outro_duration_sec > 0,
+        duration_sec=style.outro_duration_sec if effects_on else 0.0,
         title="GG WP",
         subtitle=f"{player_name} · {timeline_plan.map_name.upper()} · CUT BY CUTCUT",
     )
 
     # 2. Pick BGM start offset so the highest-scoring climax clip aligns near the BGM Drop
     bgm_offset = 0.0
-    beats = bgm_analysis.beats_sec if bgm_analysis is not None else []
-    if bgm_analysis is not None and bgm_analysis.drop_sec is not None:
+    beats = effective_bgm.beats_sec if effective_bgm is not None else []
+    if effective_bgm is not None and effective_bgm.drop_sec is not None:
         climax_id = max(ordered, key=lambda c: c.score).clip_id
         time_before_climax = intro.duration_sec if intro.enabled else 0.0
         for c in ordered:
@@ -229,7 +228,7 @@ def _build_rule_director_plan(
                 time_before_climax += first_kill_off
                 break
             time_before_climax += c.duration_sec
-        bgm_offset = round(max(0.0, bgm_analysis.drop_sec - time_before_climax), 2)
+        bgm_offset = round(max(0.0, effective_bgm.drop_sec - time_before_climax), 2)
 
     non_hard_transitions: list[TransitionType] = [
         t for t in style.preferred_transitions if t != "hard_cut"
@@ -245,7 +244,7 @@ def _build_rule_director_plan(
         kill_offsets = [m.offset_sec for m in clip.kill_markers]
         target_beat: float | None = None
 
-        if style.beat_sync_enabled and beats and kill_offsets:
+        if effects_on and style.beat_sync_enabled and beats and kill_offsets:
             expected_kill_in_bgm = bgm_offset + cursor_sec + kill_offsets[0]
             beat = _nearest_beat(expected_kill_in_bgm, beats)
             if beat is not None:
@@ -261,7 +260,7 @@ def _build_rule_director_plan(
         # Restrained transitions: hard_cut inside same round; light transition across rounds
         transition: TransitionType = "hard_cut"
         trans_dur = 0.0
-        if idx < len(ordered) - 1:
+        if effects_on and idx < len(ordered) - 1:
             next_clip = ordered[idx + 1]
             is_round_switch = next_clip.round_num != clip.round_num
             if is_round_switch and style.hard_cut_ratio < 0.95:
@@ -285,10 +284,25 @@ def _build_rule_director_plan(
                 kill_offsets_sec=kill_offsets,
                 score=clip.score,
                 tags=list(clip.tags),
-                reason=f"Rule director ({style.ordering_strategy})",
+                reason=(
+                    "原生顺序无特效剪辑"
+                    if not effects_on
+                    else f"Rule director ({style.ordering_strategy})"
+                ),
             )
         )
         cursor_sec += max(0.5, clip.duration_sec - trans_dur)
+
+    summary = (
+        f"按 `{style.name}` 风格完成原生顺序无特效编排（保留 {len(directed_clips)} 段原生画面）。"
+        if not effects_on
+        else (
+            f"按 `{style.name}` 风格完成编排（排序策略: {style.ordering_strategy}，"
+            f"保留 {len(directed_clips)} 段高光"
+            + (f"，BGM BPM={effective_bgm.bpm}" if effective_bgm else "，无外置 BGM")
+            + "）。"
+        )
+    )
 
     return DirectorPlan(
         demo_path=timeline_plan.demo_path,
@@ -297,20 +311,15 @@ def _build_rule_director_plan(
         player_name=player_name,
         style_name=style.name,
         provider="rule",
-        bgm_path=bgm_analysis.audio_path if bgm_analysis is not None else None,
+        bgm_path=effective_bgm.audio_path if effective_bgm is not None else None,
         bgm_start_offset_sec=bgm_offset,
-        bgm_volume=style.bgm_volume,
+        bgm_volume=style.bgm_volume if effects_on else 0.0,
         game_volume=style.game_volume,
-        duck_on_kills=style.duck_on_kills,
+        duck_on_kills=style.duck_on_kills if effects_on else False,
         intro=intro,
         outro=outro,
         clips=directed_clips,
-        reasoning_summary=(
-            f"按 `{style.name}` 风格完成编排（排序策略: {style.ordering_strategy}，"
-            f"保留 {len(directed_clips)} 段高光"
-            + (f"，BGM BPM={bgm_analysis.bpm}" if bgm_analysis else "，无外置 BGM")
-            + "）。"
-        ),
+        reasoning_summary=summary,
     )
 
 
@@ -382,9 +391,10 @@ def _reconcile_ai_plan(
     raw_plan: dict[str, Any],
     timeline_plan: TimelinePlan,
     baseline: DirectorPlan,
+    style: StyleBlueprint,
     provider: str,
 ) -> DirectorPlan:
-    """Validate AI JSON while binding file paths and bounds back to trusted local clips."""
+    """Validate AI JSON while binding file paths and style invariants back to trusted clips."""
     clips_by_id: dict[str, HighlightClip] = {c.clip_id: c for c in timeline_plan.selected_clips}
     baseline_by_id: dict[str, DirectedClipSpec] = {c.clip_id: c for c in baseline.clips}
 
@@ -410,10 +420,29 @@ def _reconcile_ai_plan(
         merged.setdefault("kill_offsets_sec", [m.offset_sec for m in orig.kill_markers])
         merged.setdefault("score", orig.score)
         merged.setdefault("tags", list(orig.tags))
+
+        # Enforce zero-effect native invariants when style disables effects
+        if not style.effects_enabled:
+            merged["speed"] = 1.0
+            merged["transition_after"] = "hard_cut"
+            merged["transition_duration_sec"] = 0.0
+            merged["target_beat_sec"] = None
+            merged["trim_start_sec"] = max(0.0, orig.trim_start_sec)
+
         sanitized_clips.append(merged)
 
     if not sanitized_clips:
         raise ValueError("AI 返回的 DirectorPlan 未包含任何有效的 candidate clip_id。")
+
+    if not style.effects_enabled and style.ordering_strategy == "chronological":
+        sanitized_clips.sort(
+            key=lambda item: (
+                clips_by_id[str(item["clip_id"])].round_num,
+                clips_by_id[str(item["clip_id"])].start_tick,
+            )
+        )
+        for idx, item in enumerate(sanitized_clips):
+            item["order_index"] = idx
 
     payload = dict(raw_plan)
     payload["demo_path"] = timeline_plan.demo_path
@@ -424,6 +453,14 @@ def _reconcile_ai_plan(
     payload["provider"] = provider
     payload["bgm_path"] = baseline.bgm_path
     payload["clips"] = sanitized_clips
+
+    if not style.effects_enabled:
+        payload["bgm_path"] = None
+        payload["bgm_start_offset_sec"] = 0.0
+        payload["bgm_volume"] = 0.0
+        payload["duck_on_kills"] = False
+        payload["intro"] = baseline.intro.model_dump()
+        payload["outro"] = baseline.outro.model_dump()
 
     return DirectorPlan.model_validate(payload)
 
@@ -477,7 +514,7 @@ def generate_director_plan(
     )
 
     bgm_analysis: AudioAnalysis | None = None
-    if bgm_path is not None:
+    if bgm_path is not None and style.effects_enabled and style.bgm_volume > 0.0:
         analyzer = bgm_analyzer or (
             lambda p: analyze_audio(p, ffmpeg_path=config.render.ffmpeg_path)
         )
@@ -550,6 +587,6 @@ def generate_director_plan(
         config.director,
         **kwargs,
     )
-    plan = _reconcile_ai_plan(raw_plan, timeline_plan, baseline, provider=active_provider)
+    plan = _reconcile_ai_plan(raw_plan, timeline_plan, baseline, style, provider=active_provider)
     _append_dataset_record(config, provider=active_provider, brief=brief, plan=plan)
     return plan, None

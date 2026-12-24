@@ -483,7 +483,7 @@ class DirectorProducer:
             segments.append((outro_mp4, plan.outro.duration_sec, "hard_cut", 0.0))
 
         # 4. Merge Segments (lossless concat if all hard_cut, else xfade graph)
-        needs_bgm = bool(plan.bgm_path)
+        needs_bgm = bool(plan.bgm_path) and plan.bgm_volume > 0.0
         merged_target = staging / "merged_no_bgm.mp4" if needs_bgm else final_path
 
         all_hard = all(trans == "hard_cut" for _, _, trans, _ in segments[:-1])

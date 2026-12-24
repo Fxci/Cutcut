@@ -69,12 +69,24 @@ uv run cutcut ui D:\demos\mirage.dem --player "你的游戏名或SteamID"
 # 一键全流程（解析 -> 录制 -> 渲染导出原生集锦）
 uv run cutcut run D:\demos\mirage.dem --player "你的游戏名或SteamID"
 
-# v2A · 外挂式 AI Director（参考视频提炼风格 -> AI 导演编排 -> 片头片尾/转场/BGM卡点出片）
-# 1. 从优秀 CS2 集锦提取风格配方（自动探测 Windows 原生或 WSL2 Ubuntu-22.04 的 agy / codex CLI）
-uv run cutcut style-extract references\frag1.mp4 references\frag2.mp4 --name virre --provider agy
-# 2. 生成导演方案（支持 agy / codex / manual / rule 四种后端，并自动记录数据到 dataset/）
-uv run cutcut direct output\mirage\timeline.json --bgm music.mp3 --style virre --provider agy
-# 3. FFmpeg NVENC 渲染带片头片尾、转场与 BGM 闪避混音的最终大片
+# v2A · 多套风格库管理 & 外挂式 AI Director
+# 默认自带两套风格库：
+#   - native   （默认，内置受保护）：顺序剪辑、无转场特效、无片头片尾、完整保留游戏原生画面与音效
+#   - imported （自定义导入槽位）：导入你的参考集锦视频后提取风格参数，也可随时新建第 3/4 套风格
+uv run cutcut style list
+uv run cutcut style show native
+
+# 1. 导入参考视频到 imported（支持单文件、多文件、目录或通配符；加 --use 可同时切换为默认风格）
+uv run cutcut style import references\my_style --name imported --provider agy
+# 也可以新建更多独立风格库，例如 phonk_fast / cinematic：
+uv run cutcut style import references\phonk\*.mp4 --name phonk_fast --provider agy
+uv run cutcut style use imported
+
+# 2. 生成导演方案（--style 指定风格库，支持 agy / codex / manual / rule 四种后端，并自动记录到 dataset/）
+uv run cutcut direct output\mirage\timeline.json --style native --provider rule
+uv run cutcut direct output\mirage\timeline.json --bgm music.mp3 --style imported --provider agy
+
+# 3. FFmpeg NVENC 渲染最终成片（native 走无损拼接纯原生画面；imported 自动渲染片头片尾/转场/BGM闪避）
 uv run cutcut produce output\mirage\director_plan.json
 
 # 分步执行（推荐：先看高光清单，人工在 timeline.json 里删减后再录）
