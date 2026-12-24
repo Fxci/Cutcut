@@ -149,6 +149,7 @@ class CS2NetconClient:
         fallback_duration_sec: float,
         poll_interval_sec: float = 0.15,
         timeout_margin_sec: float = 10.0,
+        demo_name: str | None = None,
     ) -> int | None:
         """Wait until demo reaches `target_tick`, falling back to wall-clock duration.
 
@@ -168,7 +169,10 @@ class CS2NetconClient:
             if now >= hard_deadline:
                 return last_tick
 
-            tick = self.get_current_tick(wait_sec=min(0.15, poll_interval_sec))
+            tick = self.get_current_tick(
+                wait_sec=min(0.15, poll_interval_sec),
+                demo_name=demo_name,
+            )
             if tick is not None:
                 observed_valid_tick = True
                 last_tick = tick

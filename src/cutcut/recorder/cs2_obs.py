@@ -205,12 +205,18 @@ class CS2OBSRecorder(RecorderBackend):
             time.sleep(cfg.tick_poll_interval_sec)
         raise TimeoutError(f"CS2 demo 未就绪，未检测到连续推进的 tick: {demo_name}")
 
-    def _wait_for_seek(self, netcon: CS2NetconClient, seek_tick: int) -> None:
+    def _wait_for_seek(
+        self,
+        netcon: CS2NetconClient,
+        seek_tick: int,
+        *,
+        demo_name: str | None = None,
+    ) -> None:
         """A paused seek may span several full-packet updates."""
         deadline = time.monotonic() + self.cs2_config.demo_ready_timeout_sec
         tick = None
         while time.monotonic() < deadline:
-            tick = netcon.get_current_tick()
+            tick = netcon.get_current_tick(demo_name=demo_name)
             if tick == seek_tick:
                 return
             time.sleep(self.cs2_config.tick_poll_interval_sec)
@@ -246,8 +252,7 @@ class CS2OBSRecorder(RecorderBackend):
             obs.connect()
             if obs.is_recording():
                 raise RuntimeError("OBS 正在录制，请先结束当前录制。")
-            if hasattr(obs, "prepare_capture"):
-                obs.prepare_capture()
+            obs.prepare_capture()
 
             target_rec_dir = (
                 Path(self.obs_config.recording_dir)
@@ -277,7 +282,7 @@ class CS2OBSRecorder(RecorderBackend):
                 netcon.send(f"demo_gototick {seek_tick}")
                 if self.cs2_config.seek_wait_sec > 0:
                     time.sleep(self.cs2_config.seek_wait_sec)
-                self._wait_for_seek(netcon, seek_tick)
+                self._wait_for_seek(netcon, seek_tick, demo_name=demo_play_arg)
 
                 # Resume briefly so Source 2 ticks a few frames before locking POV
                 netcon.send("demo_resume")
@@ -291,7 +296,13 @@ class CS2OBSRecorder(RecorderBackend):
                 if self.cs2_config.seek_wait_sec > 0:
                     time.sleep(0.2)
 
-                actual_start_tick = netcon.get_current_tick(demo_name=demo_play_arg)
+                actual_start_tick = None
+                for attempt in range(4):
+                    actual_start_tick = netcon.get_current_tick(demo_name=demo_play_arg)
+                    if actual_start_tick is not None and seek_tick < actual_start_tick:
+                        break
+                    if attempt < 3:
+                        time.sleep(self.cs2_config.tick_poll_interval_sec)
                 if actual_start_tick is None or not seek_tick < actual_start_tick < clip.end_tick:
                     raise RuntimeError(
                         f"CS2 恢复播放失败，取消录制 {clip.clip_id}，tick={actual_start_tick}"
@@ -309,6 +320,7 @@ class CS2OBSRecorder(RecorderBackend):
                         clip.end_tick,
                         fallback_duration_sec=expected_sec,
                         poll_interval_sec=self.cs2_config.tick_poll_interval_sec,
+                        demo_name=demo_play_arg,
                     )
                     netcon.send("demo_pause")
                 finally:
@@ -397,10 +409,11 @@ class CS2OBSRecorder(RecorderBackend):
         if src.resolve() == dest.resolve():
             return str(dest)
         try:
-            # OBS may still hold a hybrid MP4 open. shutil.move would fall back
-            # to copying the unfinished file if an in-place rename fails.
+            # OBS may still hold a hybrid MP4 open. Use replace() (not shutil.move)
+            # so Windows re-records overwrite existing clip_id.mp4 cleanly while
+            # failing safely if OBS still locks the source file.
             if src.resolve().anchor == dest.resolve().anchor:
-                src.rename(dest)
+                src.replace(dest)
             else:
                 shutil.move(str(src), str(dest))
             return str(dest)

@@ -17,6 +17,7 @@ class OBSClientProtocol(Protocol):
 
     def connect(self) -> None: ...
     def close(self) -> None: ...
+    def prepare_capture(self) -> None: ...
     def set_record_directory(self, directory: str | Path) -> None: ...
     def is_recording(self) -> bool: ...
     def start_record(self) -> None: ...
@@ -81,7 +82,7 @@ class OBSRecorderClient:
             targets_cs2 = (
                 kind == "window_capture"
                 or (kind == "game_capture" and settings.get("capture_mode") == "window")
-            ) and settings.get("window", "").lower().endswith(":cs2.exe")
+            ) and (settings.get("window") or "").lower().endswith(":cs2.exe")
             if settings.get(key):
                 sources.append((name, key, targets_cs2))
         return sources
@@ -89,8 +90,12 @@ class OBSRecorderClient:
     def prepare_capture(self) -> None:
         """Keep cursor capture disabled on explicitly bound CS2 inputs."""
         client = self._require_client()
-        for name, key, targets_cs2 in self.cursor_sources():
-            if not targets_cs2 or client.get_stream_status().output_active:
+        sources = self.cursor_sources()
+        if not sources:
+            return
+        streaming = bool(client.get_stream_status().output_active)
+        for name, key, targets_cs2 in sources:
+            if not targets_cs2 or streaming:
                 logger.warning("OBS 源 %s 仍会捕获光标，请在源属性中取消勾选「捕获光标」", name)
                 continue
             client.set_input_settings(name, {key: False}, True)

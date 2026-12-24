@@ -204,7 +204,7 @@ def test_obs_cursor_stays_disabled_after_close() -> None:
     client.get_input_default_settings.return_value.default_input_settings = {"capture_cursor": True}
     settings = {
         "CS2": {"capture_mode": "window", "window": "CS2:SDL_app:cs2.exe"},
-        "Other": {"capture_mode": "window", "window": "Other:SDL_app:other.exe"},
+        "Other": {"capture_mode": "window", "window": None},
     }
     client.get_input_settings.side_effect = lambda name: SimpleNamespace(
         input_settings=settings[name]
@@ -248,10 +248,36 @@ def test_busy_obs_leaves_cs2_alone(tmp_path: Path) -> None:
 def test_open_obs_file_keeps_original_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     source = tmp_path / "timestamp.mp4"
     source.write_bytes(b"in progress")
-    monkeypatch.setattr(Path, "rename", Mock(side_effect=PermissionError))
     recorder = CS2OBSRecorder(CS2Config(), OBSConfig())
-    assert recorder._relocate_recording(str(source), tmp_path, "r05") == str(source)
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "replace", Mock(side_effect=PermissionError))
+        assert recorder._relocate_recording(str(source), tmp_path, "r05") == str(source)
     assert not (tmp_path / "r05.mp4").exists()
+
+    # Re-record onto an existing clip_id.mp4 replaces it cleanly on Windows
+    existing = tmp_path / "r05.mp4"
+    existing.write_bytes(b"old")
+    assert recorder._relocate_recording(str(source), tmp_path, "r05") == str(existing)
+    assert existing.read_bytes() == b"in progress"
+    assert not source.exists()
+
+
+def test_wait_for_seek_and_tick_forward_demo_name() -> None:
+    recorder = CS2OBSRecorder(CS2Config(demo_ready_timeout_sec=1), OBSConfig())
+    mock_netcon = Mock(spec=CS2NetconClient)
+    mock_netcon.get_current_tick.return_value = 500
+    recorder._wait_for_seek(mock_netcon, 500, demo_name="active.dem")
+    mock_netcon.get_current_tick.assert_called_once_with(demo_name="active.dem")
+
+    real_client = CS2NetconClient()
+    real_client.get_current_tick = Mock(return_value=1200)
+    assert (
+        real_client.wait_for_tick(
+            1000, fallback_duration_sec=1.0, poll_interval_sec=0.1, demo_name="active.dem"
+        )
+        == 1200
+    )
+    real_client.get_current_tick.assert_called_once_with(wait_sec=0.1, demo_name="active.dem")
 
 
 def test_launch_command_injects_region_without_duplicates() -> None:

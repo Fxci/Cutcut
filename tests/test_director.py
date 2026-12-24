@@ -1073,3 +1073,69 @@ def test_director_modes_codex_images_beats_pagination_and_timeout(tmp_path: Path
         ],
     )
     assert good_mode.exit_code == 0, good_mode.stdout
+
+
+def test_producer_retime_frame_alignment_and_ffprobe_checks(tmp_path: Path) -> None:
+    prod = DirectorProducer(RenderConfig(encoder="h264_nvenc", fps=60))
+    src = tmp_path / "clip.mp4"
+    out = tmp_path / "prep.mp4"
+
+    # Input seek `-ss` precedes `-i`; tiny float jitter avoids needless resampling
+    cmd_jitter = prod.build_prepare_clip_command(
+        src, out, trim_start_sec=3.25, duration_sec=2.0, speed=1.00001, encoder="h264_nvenc"
+    )
+    assert cmd_jitter.index("-ss") < cmd_jitter.index("-i")
+    assert not any("atempo=" in part for part in cmd_jitter)
+
+    # Retimed clip limits output duration in retimed 60fps frames
+    cmd_fast = prod.build_prepare_clip_command(
+        src, out, trim_start_sec=1.0, duration_sec=4.0, speed=2.0, encoder="h264_nvenc"
+    )
+    t_idx = cmd_fast.index("-t") + 1
+    assert cmd_fast[t_idx] == "2.000000"
+    assert any("setpts=(PTS-STARTPTS)/2.0" in part for part in cmd_fast)
+    assert any("atempo=2.0" in part for part in cmd_fast)
+
+    # Transition merge trims/pads audio samples to match exact frame-aligned xfade
+    merge_cmd = prod.build_transition_merge_command(
+        [
+            (tmp_path / "a.mp4", 2.0, "hard_cut", 0.04),
+            (tmp_path / "b.mp4", 3.0, "hard_cut", 0.0),
+        ],
+        tmp_path / "merged.mp4",
+        "h264_nvenc",
+    )
+    fc = merge_cmd[merge_cmd.index("-filter_complex") + 1]
+    assert "atrim=end_sample=96000,apad=whole_len=96000" in fc
+    assert "xfade=transition=fade:" in fc
+
+    # _video_duration keeps first audio track duration and flags big A/V drift
+    ok_payload = json.dumps(
+        {
+            "streams": [
+                {"codec_type": "video", "duration": "2.000"},
+                {"codec_type": "audio", "duration": "2.010"},
+                {"codec_type": "audio", "duration": "9.999"},
+            ]
+        }
+    )
+    prod_ok = DirectorProducer(
+        RenderConfig(encoder="h264_nvenc", fps=60),
+        runner=lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout=ok_payload, stderr=""),
+    )
+    assert prod_ok._video_duration(out, check_audio=True) == 2.0
+
+    bad_payload = json.dumps(
+        {
+            "streams": [
+                {"codec_type": "video", "duration": "2.000"},
+                {"codec_type": "audio", "duration": "2.500"},
+            ]
+        }
+    )
+    prod_bad = DirectorProducer(
+        RenderConfig(encoder="h264_nvenc", fps=60),
+        runner=lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout=bad_payload, stderr=""),
+    )
+    with pytest.raises(RuntimeError, match="合成音画时长异常"):
+        prod_bad._video_duration(out, check_audio=True)

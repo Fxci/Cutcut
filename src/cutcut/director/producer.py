@@ -228,7 +228,7 @@ class DirectorProducer:
         ]
         af_parts: list[str] = []
 
-        if speed != 1.0:
+        if abs(speed - 1.0) > 1e-4:
             vf_parts.extend(["settb=AVTB", f"setpts=(PTS-STARTPTS)/{speed}"])
             af_parts.append(f"atempo={speed}")
 
@@ -421,11 +421,10 @@ class DirectorProducer:
         )
         if probe.returncode:
             raise RuntimeError(f"ffprobe 无法读取 {path}: {probe.stderr}")
-        durations = {
-            stream["codec_type"]: float(stream["duration"])
-            for stream in json.loads(probe.stdout)["streams"]
-            if stream.get("duration") not in (None, "N/A")
-        }
+        durations: dict[str, float] = {}
+        for stream in json.loads(probe.stdout)["streams"]:
+            if stream.get("duration") not in (None, "N/A"):
+                durations.setdefault(stream["codec_type"], float(stream["duration"]))
         video = durations.get("video", 0.0)
         if video <= 0:
             raise RuntimeError(f"缺少有效视频轨: {path}")
