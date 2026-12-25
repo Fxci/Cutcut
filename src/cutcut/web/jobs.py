@@ -6,14 +6,32 @@ import threading
 import uuid
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from cutcut.composer.ffmpeg import FFmpegComposer
-from cutcut.config import CutcutConfig
-from cutcut.models import HighlightClip
+from cutcut.config import CutcutConfig, HighlightRulesConfig
+from cutcut.demo.detector import detect_highlights
+from cutcut.director.audio import analyze_audio, synthesize_click_track_wav
+from cutcut.director.engine import extract_style_blueprint, generate_director_plan
+from cutcut.director.models import DirectorPlan
+from cutcut.director.producer import (
+    DirectorProducer,
+    align_plan_to_beats,
+    compute_clip_beat_alignments,
+)
+from cutcut.director.styles import set_default_style_in_config
+from cutcut.models import HighlightClip, TimelinePlan, merge_timeline_plans
 from cutcut.recorder.base import RecorderBackend
 from cutcut.recorder.cs2_obs import CS2OBSRecorder
 from cutcut.web.schemas import JobStatusResponse
 from cutcut.web.service import MatchTimelineService
+
+_QUALITY_PRESETS: dict[str, tuple[int, int, int, int, str]] = {
+    # preset: (width, height, nvenc_cq, x264_crf, audio_bitrate)
+    "light": (1280, 720, 26, 24, "128k"),
+    "share": (1920, 1080, 25, 23, "160k"),
+    "archive": (1920, 1080, 19, 18, "256k"),
+}
 
 RecorderFactory = Callable[
     [CutcutConfig, Callable[[int, int, HighlightClip, str], None]],
@@ -65,7 +83,9 @@ class PipelineJobManager:
         progress: float | None = None,
         log: str | None = None,
         timeline_path: str | None = None,
+        director_plan_path: str | None = None,
         final_output_path: str | None = None,
+        result_data: dict[str, Any] | None = None,
         error: str | None = None,
     ) -> None:
         with self._lock:
@@ -80,10 +100,29 @@ class PipelineJobManager:
                 job.logs.append(log)
             if timeline_path is not None:
                 job.timeline_path = timeline_path
+            if director_plan_path is not None:
+                job.director_plan_path = director_plan_path
             if final_output_path is not None:
                 job.final_output_path = final_output_path
+            if result_data is not None:
+                job.result_data = result_data
             if error is not None:
                 job.error = error
+
+    def _spawn(self, label: str, target: Callable[..., None], *args: Any) -> JobStatusResponse:
+        job_id = uuid.uuid4().hex[:10]
+        initial = JobStatusResponse(
+            job_id=job_id,
+            status="queued",
+            stage="准备任务",
+            progress=0.0,
+            logs=[f"已创建{label}任务 ({job_id})"],
+        )
+        with self._lock:
+            self._jobs[job_id] = initial
+        worker = threading.Thread(target=target, args=(job_id, *args), daemon=True)
+        worker.start()
+        return initial.model_copy(deep=True)
 
     def start_job(
         self,
@@ -217,6 +256,532 @@ class PipelineJobManager:
                 job_id,
                 status="failed",
                 stage="执行失败",
+                error=str(exc),
+                log=f"[ERROR] {exc}",
+            )
+
+    def start_analyze_batch_job(
+        self,
+        *,
+        demo_paths: list[str],
+        player: str,
+        rules: HighlightRulesConfig | None = None,
+    ) -> JobStatusResponse:
+        return self._spawn(
+            "多局解析",
+            self._run_analyze_batch_worker,
+            demo_paths,
+            player,
+            rules,
+        )
+
+    def _run_analyze_batch_worker(
+        self,
+        job_id: str,
+        demo_paths: list[str],
+        player: str,
+        rules: HighlightRulesConfig | None,
+    ) -> None:
+        try:
+            if not demo_paths:
+                raise ValueError("请至少选择 1 个 .dem 文件。")
+            active_rules = rules or self.config.highlight
+            saved_timelines: list[str] = []
+            total = len(demo_paths)
+            for idx, dp in enumerate(demo_paths, start=1):
+                self._update(
+                    job_id,
+                    status="running",
+                    stage=f"解析对局 [{idx}/{total}] {Path(dp).name}",
+                    progress=(idx - 0.5) / total,
+                    log=f"[{idx}/{total}] 正在解析 {dp} (玩家: {player})...",
+                )
+                match = self.service.get_match(dp)
+                plan = detect_highlights(
+                    match,
+                    rules=active_rules,
+                    players_filter=[player] if player.strip() else None,
+                )
+                tl_path = plan.save_json(self.service.default_timeline_path(match.demo_path))
+                saved_timelines.append(str(tl_path.resolve()))
+                self._update(
+                    job_id,
+                    progress=idx / total,
+                    log=f"已保存 {tl_path.name}（{len(plan.selected_clips)} 段高光）",
+                )
+
+            primary_tl = saved_timelines[0]
+            if len(saved_timelines) > 1:
+                merged, _ = merge_timeline_plans(saved_timelines)
+                comp_dir = (
+                    Path(self.config.workspace_dir) / f"compilation_{len(saved_timelines)}matches"
+                )
+                primary_tl = str(merged.save_json(comp_dir / "timeline.json").resolve())
+            self._update(
+                job_id,
+                status="completed",
+                stage="解析完成",
+                progress=1.0,
+                timeline_path=primary_tl,
+                result_data={"timeline_paths": saved_timelines},
+                log=f"全部 {total} 局解析完成。",
+            )
+        except Exception as exc:
+            self._update(
+                job_id,
+                status="failed",
+                stage="解析失败",
+                error=str(exc),
+                log=f"[ERROR] {exc}",
+            )
+
+    def start_record_job(
+        self,
+        *,
+        timeline_paths: list[str],
+        quit_after_record: bool | None = None,
+        dry_run: bool = False,
+    ) -> JobStatusResponse:
+        return self._spawn(
+            "离线演练录制" if dry_run else "CS2+OBS 自动录制",
+            self._run_record_worker,
+            timeline_paths,
+            quit_after_record,
+            dry_run,
+        )
+
+    def _run_record_worker(
+        self,
+        job_id: str,
+        timeline_paths: list[str],
+        quit_after_record: bool | None,
+        dry_run: bool,
+    ) -> None:
+        try:
+            if not timeline_paths:
+                raise ValueError("未指定需要录制的 timeline.json。")
+            cfg = self.config.model_copy(deep=True)
+            if quit_after_record is not None:
+                cfg.cs2.quit_after_record = quit_after_record
+
+            # Expand any merged compilation timeline into per-demo recording batches
+            batches: list[tuple[TimelinePlan, Path, Path, Path | None]] = []
+            for raw_tl in timeline_paths:
+                tl_path = Path(raw_tl).resolve()
+                plan = TimelinePlan.load_json(tl_path)
+                if len(plan.source_demos) > 1:
+                    for m_idx, src_demo in enumerate(plan.source_demos, start=1):
+                        sub_clips = [
+                            c.model_copy(deep=True)
+                            for c in plan.selected_clips
+                            if c.source_match_index == m_idx
+                        ]
+                        if not sub_clips:
+                            continue
+                        sub_map = (
+                            plan.source_maps[m_idx - 1]
+                            if m_idx - 1 < len(plan.source_maps)
+                            else sub_clips[0].source_map_name or plan.map_name
+                        )
+                        sub_plan = TimelinePlan(
+                            game=plan.game,
+                            demo_path=src_demo,
+                            map_name=sub_map,
+                            tickrate=plan.tickrate,
+                            target_players=plan.target_players,
+                            clips=sub_clips,
+                        )
+                        sub_dir = Path(self.config.workspace_dir) / Path(src_demo).stem
+                        batches.append((sub_plan, sub_dir / "raw_clips", tl_path, sub_dir))
+                else:
+                    batches.append((plan, tl_path.parent / "raw_clips", tl_path, None))
+
+            if not batches:
+                raise ValueError("当前没有已选中的高光片段可供录制。")
+
+            total_batches = len(batches)
+            last_tl = str(Path(timeline_paths[0]).resolve())
+            recorded_by_tl: dict[Path, dict[str, str]] = {}
+
+            for b_idx, (sub_plan, raw_dir, parent_tl, _sub_dir) in enumerate(batches, start=1):
+
+                def _on_progress(
+                    idx: int,
+                    total: int,
+                    clip: HighlightClip,
+                    stage_name: str,
+                    *,
+                    _b_idx: int = b_idx,
+                ) -> None:
+                    base = (_b_idx - 1) / total_batches
+                    span = 1.0 / total_batches
+                    frac = (idx - 0.5 if stage_name not in ("done", "dry-run") else idx) / max(
+                        total, 1
+                    )
+                    self._update(
+                        job_id,
+                        status="running",
+                        stage=f"录制 [{_b_idx}/{total_batches}] {idx}/{total} {clip.title}",
+                        progress=base + span * frac,
+                        log=f"[对局 {_b_idx}/{total_batches}] {clip.clip_id} -> {stage_name}",
+                    )
+
+                recorder = self._recorder_factory(cfg, _on_progress)
+                updated = recorder.record_plan(sub_plan, raw_dir, dry_run=dry_run)
+                if len(updated.source_demos) <= 1 and _sub_dir is None:
+                    updated.save_json(parent_tl)
+                else:
+                    mapping = recorded_by_tl.setdefault(parent_tl, {})
+                    for c in updated.clips:
+                        if c.recorded_path:
+                            mapping[c.clip_id] = c.recorded_path
+                last_tl = str(parent_tl)
+
+            for parent_tl, mapping in recorded_by_tl.items():
+                parent_plan = TimelinePlan.load_json(parent_tl)
+                for c in parent_plan.clips:
+                    if c.clip_id in mapping:
+                        c.recorded_path = mapping[c.clip_id]
+                parent_plan.save_json(parent_tl)
+
+            self._update(
+                job_id,
+                status="completed",
+                stage="录制完成",
+                progress=1.0,
+                timeline_path=last_tl,
+                log="全部选中高光录制完成。",
+            )
+        except Exception as exc:
+            self._update(
+                job_id,
+                status="failed",
+                stage="录制失败",
+                error=str(exc),
+                log=f"[ERROR] {exc}",
+            )
+
+    def start_direct_job(
+        self,
+        *,
+        timeline_paths: list[str],
+        bgm_path: str | None = None,
+        style_ref: str = "native",
+        provider: str = "codex",
+        mode: str = "deep",
+        timeout_sec: int = 600,
+    ) -> JobStatusResponse:
+        return self._spawn(
+            f"AI 导演编排 ({provider}/{mode})",
+            self._run_direct_worker,
+            timeline_paths,
+            bgm_path,
+            style_ref,
+            provider,
+            mode,
+            timeout_sec,
+        )
+
+    def _run_direct_worker(
+        self,
+        job_id: str,
+        timeline_paths: list[str],
+        bgm_path: str | None,
+        style_ref: str,
+        provider: str,
+        mode: str,
+        timeout_sec: int,
+    ) -> None:
+        try:
+            self._update(job_id, status="running", stage="合并对局时间轴", progress=0.1)
+            timeline, resolved = merge_timeline_plans(timeline_paths)
+            is_multi = len(resolved) > 1
+            work_dir = (
+                Path(self.config.workspace_dir).resolve() / f"compilation_{len(resolved)}matches"
+                if is_multi
+                else resolved[0].parent
+            )
+            work_dir.mkdir(parents=True, exist_ok=True)
+            tl_path = timeline.save_json(work_dir / "timeline.json") if is_multi else resolved[0]
+
+            self._update(
+                job_id,
+                stage=f"AI 导演规划中 ({provider} · {mode} · 风格 {style_ref})",
+                progress=0.35,
+                timeline_path=str(tl_path.resolve()),
+                log=(
+                    f"已合并 {len(resolved)} 局（{len(timeline.selected_clips)} 段），"
+                    f"开始调用 {provider}..."
+                ),
+            )
+            plan, kit_dir = generate_director_plan(
+                timeline,
+                self.config,
+                timeline_path=tl_path,
+                bgm_path=bgm_path or None,
+                style_ref=style_ref,
+                provider=provider,  # type: ignore[arg-type]
+                mode=mode,  # type: ignore[arg-type]
+                timeout_sec=timeout_sec,
+                work_dir=work_dir,
+            )
+            saved_plan = plan.save_json(work_dir / "director_plan.json")
+            self._update(
+                job_id,
+                status="completed",
+                stage="导演方案生成完成",
+                progress=1.0,
+                timeline_path=str(tl_path.resolve()),
+                director_plan_path=str(saved_plan.resolve()),
+                result_data={"manual_kit_dir": str(kit_dir.resolve()) if kit_dir else None},
+                log=f"导演方案已保存：{saved_plan.resolve()}（保留 {len(plan.active_clips)} 段）",
+            )
+        except Exception as exc:
+            self._update(
+                job_id,
+                status="failed",
+                stage="导演编排失败",
+                error=str(exc),
+                log=f"[ERROR] {exc}",
+            )
+
+    def start_produce_job(
+        self,
+        *,
+        director_plan_path: str | None = None,
+        timeline_paths: list[str] | None = None,
+        quality_preset: str = "share",
+        encoder: str = "h264_nvenc",
+        snap_beats: bool = True,
+        bgm_shift_sec: float = 0.0,
+        beat_debug: bool = False,
+        dry_run: bool = False,
+        output_mp4: str | None = None,
+    ) -> JobStatusResponse:
+        return self._spawn(
+            "演练导出" if dry_run else ("节拍核验渲染" if beat_debug else "压制导出"),
+            self._run_produce_worker,
+            director_plan_path,
+            timeline_paths or [],
+            quality_preset,
+            encoder,
+            snap_beats,
+            bgm_shift_sec,
+            beat_debug,
+            dry_run,
+            output_mp4,
+        )
+
+    def _run_produce_worker(
+        self,
+        job_id: str,
+        director_plan_path: str | None,
+        timeline_paths: list[str],
+        quality_preset: str,
+        encoder: str,
+        snap_beats: bool,
+        bgm_shift_sec: float,
+        beat_debug: bool,
+        dry_run: bool,
+        output_mp4: str | None,
+    ) -> None:
+        try:
+            width, height, cq, crf, audio_br = _QUALITY_PRESETS.get(
+                quality_preset, _QUALITY_PRESETS["share"]
+            )
+            render_cfg = self.config.render.model_copy(
+                update={"encoder": encoder, "cq": cq, "crf": crf, "audio_bitrate": audio_br}
+            )
+            self._update(
+                job_id,
+                status="running",
+                stage="准备渲染任务",
+                progress=0.1,
+                log=f"编码参数: {encoder} · {width}x{height} · cq={cq} · 音频 {audio_br}",
+            )
+
+            # Native timeline direct render when no director_plan_path is given
+            if not director_plan_path:
+                timeline, resolved = merge_timeline_plans(timeline_paths)
+                out_dir = (
+                    Path(self.config.workspace_dir).resolve()
+                    / f"compilation_{len(resolved)}matches"
+                    if len(resolved) > 1
+                    else resolved[0].parent
+                )
+                target = (
+                    Path(output_mp4)
+                    if output_mp4
+                    else out_dir / f"{Path(timeline.demo_path).stem}_highlights.mp4"
+                )
+                composer = FFmpegComposer(render_cfg)
+                out_file, cmds = composer.compose(
+                    timeline, target, work_dir=out_dir / "trimmed", dry_run=dry_run
+                )
+                self._update(
+                    job_id,
+                    status="completed",
+                    stage="原生导出完成",
+                    progress=1.0,
+                    final_output_path=str(out_file.resolve()),
+                    log=(
+                        f"{'演练完成' if dry_run else '导出完成'}"
+                        f"（{len(cmds)} 条命令）: {out_file}"
+                    ),
+                )
+                return
+
+            plan_path = Path(director_plan_path).resolve()
+            plan = DirectorPlan.load_json(plan_path)
+            if bgm_shift_sec != 0.0:
+                plan.bgm_start_offset_sec = round(
+                    max(0.0, plan.bgm_start_offset_sec + bgm_shift_sec), 3
+                )
+
+            fps = render_cfg.fps or 60
+            work_dir = plan_path.parent / "director_stage"
+            bgm_analysis = None
+            if (snap_beats or beat_debug) and plan.bgm_path and plan.bgm_volume > 0.0:
+                bgm_file = Path(plan.bgm_path)
+                if bgm_file.exists():
+                    self._update(job_id, stage="分析 BGM 节拍与重拍", progress=0.25)
+                    try:
+                        bgm_analysis = analyze_audio(bgm_file, ffmpeg_path=render_cfg.ffmpeg_path)
+                        self._update(
+                            job_id,
+                            log=(
+                                f"BGM 分析完成: BPM={bgm_analysis.bpm} · "
+                                f"Drop={bgm_analysis.drop_sec}s"
+                            ),
+                        )
+                    except Exception as exc:
+                        if snap_beats and not dry_run:
+                            raise
+                        self._update(job_id, log=f"[提示] 跳过节拍重分析: {exc}")
+
+            if snap_beats and bgm_analysis is not None and bgm_analysis.beats_sec:
+                alignments = align_plan_to_beats(plan, bgm_analysis.beats_sec, fps=fps)
+            else:
+                alignments = compute_clip_beat_alignments(
+                    plan,
+                    fps=fps,
+                    beats_sec=bgm_analysis.beats_sec if bgm_analysis else None,
+                )
+
+            click_wav: Path | None = None
+            if beat_debug and bgm_analysis is not None and bgm_analysis.beats_sec:
+                last_end = (
+                    alignments[-1].start_sec + alignments[-1].output_duration_sec
+                    if alignments
+                    else 0.0
+                )
+                outro_dur = plan.outro.duration_sec if plan.outro.enabled else 0.0
+                est_total = last_end + outro_dur + 2.0
+                click_wav = synthesize_click_track_wav(
+                    work_dir / "beat_debug_clicks.wav",
+                    duration_sec=max(1.0, est_total),
+                    beats_sec=bgm_analysis.beats_sec,
+                    strong_beats_sec=bgm_analysis.strong_beats_sec,
+                    offset_sec=plan.bgm_start_offset_sec,
+                )
+
+            suffix = "_beat_debug.mp4" if beat_debug else "_fragmovie.mp4"
+            final_mp4 = (
+                Path(output_mp4)
+                if output_mp4
+                else plan_path.parent / f"{Path(plan.demo_path).stem}{suffix}"
+            )
+            self._update(
+                job_id,
+                stage="FFmpeg 渲染成片中" if not dry_run else "生成渲染演练命令",
+                progress=0.55,
+                director_plan_path=str(plan_path),
+            )
+            producer = DirectorProducer(render_cfg, width=width, height=height)
+            out_file, cmds = producer.produce(
+                plan,
+                final_mp4,
+                work_dir=work_dir,
+                dry_run=dry_run,
+                click_track_path=click_wav,
+            )
+            if not beat_debug and bgm_shift_sec == 0.0:
+                plan.save_json(plan_path)
+            self._update(
+                job_id,
+                status="completed",
+                stage="导出完成" if not dry_run else "演练完成",
+                progress=1.0,
+                director_plan_path=str(plan_path),
+                final_output_path=str(out_file.resolve()),
+                log=(
+                    f"{'演练规划' if dry_run else '成品已导出'}"
+                    f"（共 {len(cmds)} 条 FFmpeg 命令）: {out_file}"
+                ),
+            )
+        except Exception as exc:
+            self._update(
+                job_id,
+                status="failed",
+                stage="导出失败",
+                error=str(exc),
+                log=f"[ERROR] {exc}",
+            )
+
+    def start_style_import_job(
+        self,
+        *,
+        video_paths: list[str],
+        style_name: str,
+        provider: str = "codex",
+        use_after: bool = False,
+    ) -> JobStatusResponse:
+        return self._spawn(
+            f"风格提取 ({style_name})",
+            self._run_style_import_worker,
+            video_paths,
+            style_name,
+            provider,
+            use_after,
+        )
+
+    def _run_style_import_worker(
+        self,
+        job_id: str,
+        video_paths: list[str],
+        style_name: str,
+        provider: str,
+        use_after: bool,
+    ) -> None:
+        try:
+            self._update(
+                job_id,
+                status="running",
+                stage=f"正在分析参考视频并提炼 `{style_name}`",
+                progress=0.3,
+                log=f"参考源: {', '.join(video_paths)}",
+            )
+            bp, saved, _ = extract_style_blueprint(
+                video_paths,
+                style_name,
+                self.config,
+                provider=provider,  # type: ignore[arg-type]
+            )
+            if use_after:
+                set_default_style_in_config(bp.name, styles_dir=self.config.director.styles_dir)
+            self._update(
+                job_id,
+                status="completed",
+                stage="风格提取完成",
+                progress=1.0,
+                result_data={"style_name": bp.name, "style_path": str(saved.resolve())},
+                log=f"风格 `{bp.name}` 已写入 {saved.resolve()}",
+            )
+        except Exception as exc:
+            self._update(
+                job_id,
+                status="failed",
+                stage="风格提取失败",
                 error=str(exc),
                 log=f"[ERROR] {exc}",
             )

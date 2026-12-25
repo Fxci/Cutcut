@@ -3,194 +3,501 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Cutcut · CS2 可视化高光时间轴</title>
+  <title>Cutcut — CS2 智能高光卡点控台</title>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
-  <div class="app-shell">
-    <!-- Top Bar -->
-    <header class="topbar">
-      <div class="brand">
-        <span class="brand-dot"></span>
-        <h1>Cutcut</h1>
-        <span class="badge">CS2 Timeline Studio</span>
-        <span id="matchMeta" class="match-meta">未加载 Demo</span>
+  <header class="console-top">
+    <div class="brand-block">
+      <div class="brand-mark" aria-hidden="true">CC</div>
+      <div class="brand-copy">
+        <h1 class="brand-title">Cutcut<span class="brand-sub">CS2 智能卡点控台</span></h1>
+      </div>
+    </div>
+
+    <nav class="step-bank" aria-label="剪辑流程步骤">
+      <button class="step-key" data-step="1" type="button">
+        <span class="step-led"></span>1 导入解析
+      </button>
+      <button class="step-key" data-step="2" type="button">
+        <span class="step-led"></span>2 选片录片
+      </button>
+      <button class="step-key active" data-step="3" type="button">
+        <span class="step-led"></span>3 风格卡点
+      </button>
+      <button class="step-key" data-step="4" type="button">
+        <span class="step-led"></span>4 压制导出
+      </button>
+    </nav>
+
+    <div class="led-strip">
+      <span id="workspaceBadge" class="project-pill mono" title="当前载入工作区">未载入项目</span>
+      <button id="openDoctorBtn" class="led-btn" type="button">
+        <span id="doctorLedDot" class="led-dot"></span>
+        <span id="doctorBtnText">环境体检</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="console-body">
+    <!-- Upper Recessed Hardware Console: CS2 Monitor + Interactive BPM Beat Sequencer -->
+    <section class="upper-deck" aria-label="监视器与节拍步进轨">
+      <div class="monitor-bay">
+        <div class="monitor-frame">
+          <img id="monImg" class="hidden" alt="CS2 实机高光预览画面" />
+          <div id="monFallback" class="monitor-fallback">
+            <div class="fallback-code mono">NO SIGNAL</div>
+            <div id="monFallbackText" class="fallback-text">请先导入对局或载入已有剪辑项目</div>
+          </div>
+          <div class="monitor-hud-top">
+            <span id="monMap" class="hud-chip mono">--</span>
+            <span id="monStatus" class="hud-chip">待命</span>
+          </div>
+          <div class="monitor-hud-bottom">
+            <div class="mon-copy-wrap">
+              <div id="monTitle" class="monitor-title">尚未选择高光片段</div>
+              <div id="monMeta" class="monitor-meta mono">选择对局或片段后即可核对击杀入点与拍点</div>
+            </div>
+            <span id="monErr" class="hud-chip mono">--</span>
+          </div>
+        </div>
+
+        <div class="transport-bar">
+          <div class="transport-btns">
+            <button id="prevClipBtn" class="t-btn" type="button">上一段</button>
+            <button id="playSimBtn" class="t-btn" type="button">顺序试看</button>
+            <button id="nextClipBtn" class="t-btn" type="button">下一段</button>
+          </div>
+          <span id="monCounter" class="mono mon-counter">00 / 00</span>
+        </div>
       </div>
 
-      <div class="demo-controls">
-        <select id="demoSelect" class="input select-demo" title="选择本地发现的 Demo">
-          <option value="">— 选择本地 Demo —</option>
-        </select>
-        <input
-          id="demoPathInput"
-          type="text"
-          class="input path-input"
-          placeholder="输入本地 .dem 或 .dem.bz2 路径..."
-        />
-        <button id="loadDemoBtn" class="btn btn-primary">加载解析</button>
-        <button id="refreshDemosBtn" class="btn btn-ghost" title="重新扫描本地 Demo">↻</button>
-      </div>
-    </header>
+      <div class="seq-bay">
+        <div class="seq-head">
+          <h2 id="seqHeading" class="seq-heading">节拍步进轨（点击格块核对每一杀落点）</h2>
+          <div class="seq-metrics">
+            <div class="seq-stat">
+              <span id="seqKept" class="seq-stat-val">0 段</span>
+              <span class="seq-stat-label">保留高光</span>
+            </div>
+            <div class="seq-stat">
+              <span id="seqDur" class="seq-stat-val">0.0s</span>
+              <span class="seq-stat-label">预计片长</span>
+            </div>
+            <div class="seq-stat">
+              <span id="seqDrop" class="seq-stat-val accent">--</span>
+              <span class="seq-stat-label">副歌 Drop</span>
+            </div>
+            <div class="seq-stat">
+              <span id="seqAvgErr" class="seq-stat-val">--</span>
+              <span class="seq-stat-label">平均踩拍差</span>
+            </div>
+          </div>
+        </div>
 
-    <!-- Player & Rule Controls -->
-    <section class="control-strip">
-      <div class="control-group">
-        <label class="ctrl-label" for="playerSelect">目标玩家</label>
-        <select id="playerSelect" class="input select-player" disabled>
-          <option value="">请先加载 Demo</option>
-        </select>
-      </div>
+        <div id="seqBeatWrap" class="seq-grid-wrap">
+          <div id="seqRuler" class="seq-ruler">
+            <span id="rulerStart" class="ruler-mark-start">-- 起播</span>
+            <span id="rulerDrop" class="ruler-mark-drop">主高潮 Drop</span>
+            <span id="rulerEnd" class="ruler-mark-end">-- 收官</span>
+          </div>
+          <div id="beatPads" class="beat-pads"></div>
+        </div>
 
-      <div class="control-divider"></div>
+        <div id="seqNativeNotice" class="native-banner hidden">
+          当前为内置「native 原生无特效」风格：按比赛与回合顺序直接无损拼接，跳过 BGM 节拍对齐、转场与片头片尾，完整保留 CS2 原生枪声与画面。
+        </div>
 
-      <div class="control-group rules-group">
-        <label class="ctrl-inline">
-          <span>最少击杀</span>
-          <input id="ruleMinKills" type="number" min="1" max="5" value="3" class="input num-sm" />
-        </label>
-        <label class="ctrl-inline checkbox-label">
-          <input id="ruleClutches" type="checkbox" checked />
-          <span>含1vN残局</span>
-        </label>
-        <label class="ctrl-inline checkbox-label">
-          <input id="ruleFast2k" type="checkbox" />
-          <span>极速2K</span>
-        </label>
-        <label class="ctrl-inline">
-          <span>前摇(s)</span>
-          <input id="rulePreRoll" type="number" min="0" max="15" step="0.5" value="3.5" class="input num-sm" />
-        </label>
-        <label class="ctrl-inline">
-          <span>后摇(s)</span>
-          <input id="rulePostRoll" type="number" min="0" max="15" step="0.5" value="2.5" class="input num-sm" />
-        </label>
-        <button id="reapplyRulesBtn" class="btn btn-secondary" disabled>按规则重置推荐</button>
+        <div id="seqControlsBar" class="seq-controls">
+          <div class="fader-group">
+            <label for="bgmShiftRange" class="fader-label">BGM 全局微调</label>
+            <input id="bgmShiftRange" type="range" min="-250" max="250" step="10" value="0" />
+            <span id="bgmShiftVal" class="fader-readout">0 ms</span>
+          </div>
+          <div class="seq-toggle-group">
+            <button id="snapToggleBtn" class="t-btn active" type="button">60fps 自动踩拍：开</button>
+            <button id="clickToggleBtn" class="t-btn" type="button">节拍器滴答试听：关</button>
+          </div>
+        </div>
       </div>
     </section>
 
-    <!-- Main Workspace -->
-    <main class="workspace">
-      <!-- Left: Minimap + Interactive Timeline -->
-      <section class="editor-column">
-        <!-- Round Minimap -->
-        <div class="panel minimap-panel">
-          <div class="panel-header">
-            <span class="panel-title">全场回合总览（点击跳转）</span>
-            <div class="legend">
-              <span class="legend-item"><i class="dot dot-kill"></i>击杀</span>
-              <span class="legend-item"><i class="dot dot-death"></i>死亡</span>
-              <span class="legend-item"><i class="dot dot-auto"></i>自动推荐片段</span>
-              <span class="legend-item"><i class="dot dot-manual"></i>手动片段</span>
-            </div>
-          </div>
-          <div id="roundMinimap" class="round-minimap">
-            <div class="empty-hint">加载 .dem 后将按回合展示整局击杀、死亡与高光分布</div>
+    <!-- Live Background Task Banner (shown during SSE streaming or recent result) -->
+    <section id="jobBanner" class="job-banner hidden" aria-live="polite">
+      <div class="job-banner-head">
+        <div class="job-banner-title-wrap">
+          <span id="jobLed" class="job-led running"></span>
+          <strong id="jobStage">任务运行中</strong>
+          <span id="jobPct" class="mono job-pct">0%</span>
+        </div>
+        <button id="closeJobBannerBtn" class="btn-secondary btn-compact" type="button">收起</button>
+      </div>
+      <div class="prog-track">
+        <div id="jobProgFill" class="prog-fill"></div>
+      </div>
+      <pre id="jobLogBox" class="job-log-box mono"></pre>
+    </section>
+
+    <!-- STEP 1: Import & Analyze (Direction 1 3-Column Hardware Rack) -->
+    <section id="stepPanel1" class="rack-grid hidden">
+      <div class="module">
+        <div class="module-head">
+          <h3 class="module-title">本地项目与对局文件</h3>
+          <div class="switch-pill" id="sourceTabSwitch">
+            <button class="switch-opt active" data-tab="projects" type="button">已有项目</button>
+            <button class="switch-opt" data-tab="demos" type="button">.dem 录像</button>
           </div>
         </div>
-
-        <!-- Detailed Timeline -->
-        <div class="panel timeline-panel">
-          <div class="panel-header timeline-toolbar">
-            <div class="toolbar-left">
-              <span class="panel-title">交互时间轴</span>
-              <span class="hint-text">点击击杀标记快速加段 · 拖拽片段左右手柄微调入/出点 · 红色虚线为阵亡时刻</span>
-            </div>
-            <div class="toolbar-right">
-              <button id="zoomOutBtn" class="btn btn-sm btn-ghost" title="缩小">－</button>
-              <span id="zoomLabel" class="zoom-label">12 px/s</span>
-              <button id="zoomInBtn" class="btn btn-sm btn-ghost" title="放大">＋</button>
-              <button id="fitTimelineBtn" class="btn btn-sm btn-ghost">适应全局</button>
-            </div>
+        <div class="module-body">
+          <div id="projectsPane" class="source-pane">
+            <div id="projectList" class="match-list"></div>
+            <button id="loadSelectedProjectsBtn" class="btn-secondary" type="button">
+              载入选中项目（支持多选合并合辑）
+            </button>
           </div>
 
-          <div id="timelineViewport" class="timeline-viewport">
-            <div id="timelineCanvas" class="timeline-canvas">
-              <div class="empty-hint">等待加载对局数据...</div>
-            </div>
-          </div>
-
-          <!-- Selected Clip Inspector Bar -->
-          <div id="clipInspector" class="clip-inspector hidden">
-            <div class="inspector-info">
-              <strong id="inspTitle">-</strong>
-              <span id="inspMeta" class="insp-meta">-</span>
-            </div>
-            <div class="inspector-actions">
-              <button id="btnNudgeInMinus" class="btn btn-sm btn-ghost">入点 -1s</button>
-              <button id="btnNudgeInPlus" class="btn btn-sm btn-ghost">入点 +1s</button>
-              <button id="btnNudgeOutMinus" class="btn btn-sm btn-ghost">出点 -1s</button>
-              <button id="btnNudgeOutPlus" class="btn btn-sm btn-ghost">出点 +1s</button>
-              <span class="action-sep"></span>
-              <button id="btnSplitClip" class="btn btn-sm btn-secondary" title="在当前片段中间拆分">拆分</button>
-              <button id="btnMergeNext" class="btn btn-sm btn-secondary" title="与下一段合并">与下段合并</button>
-              <button id="btnToggleClip" class="btn btn-sm btn-ghost">启用/停用</button>
-              <button id="btnDeleteClip" class="btn btn-sm btn-danger">删除</button>
+          <div id="demosPane" class="source-pane hidden">
+            <div id="demoList" class="match-list"></div>
+            <div class="inline-add-row">
+              <input
+                id="manualDemoInput"
+                class="input-ctrl mono"
+                type="text"
+                placeholder="手动粘贴 .dem 路径（回车加入列表）"
+              />
+              <button id="addManualDemoBtn" class="btn-secondary btn-compact" type="button">添加</button>
             </div>
           </div>
         </div>
+      </div>
 
-        <!-- Job Progress / Log Panel -->
-        <div id="jobPanel" class="panel job-panel hidden">
-          <div class="panel-header">
-            <span id="jobStage" class="panel-title">任务进度</span>
-            <span id="jobPercent" class="job-percent">0%</span>
-          </div>
-          <div class="progress-track">
-            <div id="jobProgressBar" class="progress-fill" style="width: 0%"></div>
-          </div>
-          <pre id="jobLogs" class="job-logs"></pre>
+      <div class="module">
+        <div class="module-head">
+          <h3 class="module-title">高光筛选规则</h3>
+          <span class="pill-tag">同步 UI 与 CLI</span>
         </div>
-      </section>
-
-      <!-- Right: Clip Queue & Export -->
-      <aside class="sidebar-column">
-        <div class="panel queue-panel">
-          <div class="panel-header">
-            <span class="panel-title">剪辑片段队列</span>
-            <div class="queue-header-actions">
-              <button id="selectAllBtn" class="btn btn-xs btn-ghost">全选</button>
-              <button id="clearAllBtn" class="btn btn-xs btn-ghost">清空</button>
+        <div class="module-body">
+          <div class="field-row">
+            <div>
+              <strong>目标玩家</strong>
+              <div class="field-desc">支持游戏名或 SteamID64</div>
             </div>
+            <input id="playerInput" class="input-ctrl mono field-narrow" value="" placeholder="例如 Fxci" />
           </div>
-
-          <div class="queue-stats">
-            <div class="stat-box">
-              <span class="stat-num" id="statSelected">0</span>
-              <span class="stat-label">已选片段</span>
+          <div class="field-row">
+            <div>
+              <strong>单回合最少击杀数</strong>
+              <div class="field-desc">默认保留 3K / 4K / ACE</div>
             </div>
-            <div class="stat-box">
-              <span class="stat-num" id="statDuration">0.0s</span>
-              <span class="stat-label">预计时长</span>
-            </div>
-            <div class="stat-box">
-              <span class="stat-num" id="statKills">0</span>
-              <span class="stat-label">覆盖击杀</span>
-            </div>
+            <select id="minKillsSelect" class="select-ctrl field-narrow">
+              <option value="2">2K 及以上</option>
+              <option value="3" selected>3K / 4K / ACE</option>
+              <option value="4">仅 4K / ACE</option>
+            </select>
           </div>
-
-          <div id="clipList" class="clip-list">
-            <div class="empty-hint">暂无片段，可加载 Demo 自动推荐或点击时间轴击杀标记手动添加</div>
-          </div>
-
-          <div class="export-footer">
-            <label class="checkbox-label dry-run-toggle">
-              <input id="dryRunCheck" type="checkbox" />
-              <span>演练模式（Dry Run，不唤起 CS2 / OBS）</span>
-            </label>
-            <div class="export-buttons">
-              <button id="saveTimelineBtn" class="btn btn-secondary" disabled>保存 timeline.json</button>
-              <button id="runExportBtn" class="btn btn-accent" disabled>一键录制并导出</button>
+          <div class="field-row">
+            <div>
+              <strong>极速双杀（2.5 秒内 2K）</strong>
+              <div class="field-desc">适合补充快节奏连爆短镜头</div>
             </div>
-            <div id="statusToast" class="status-toast"></div>
+            <input id="fast2kCheck" class="ctrl-check" type="checkbox" checked />
+          </div>
+          <div class="field-row">
+            <div>
+              <strong>保留 1vN 残局获胜</strong>
+              <div class="field-desc">1v2 起自动计入高光</div>
+            </div>
+            <input id="clutchCheck" class="ctrl-check" type="checkbox" checked />
           </div>
         </div>
-      </aside>
-    </main>
+      </div>
+
+      <div class="module">
+        <div class="module-head">
+          <h3 class="module-title">解析与载入状态</h3>
+          <span id="step1ReadyPill" class="pill-tag">待载入</span>
+        </div>
+        <div class="module-body">
+          <p id="step1SummaryText" class="module-lead">
+            在左侧勾选已有对局项目载入，或切换到「.dem 录像」勾选原始文件并点击下方开始解析。
+          </p>
+          <div id="cliPreview1" class="cli-drawer"></div>
+          <div class="action-col">
+            <button id="runAnalyzeBtn" class="btn-secondary" type="button">解析选中的 .dem 对局</button>
+            <button class="btn-primary" type="button" data-goto="2">确认素材，进入选片与录制</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- STEP 2: Select & Record — Direction 3 Editorial Gallery fused into Direction 1 Chassis -->
+    <section id="stepPanel2" class="editorial-module hidden">
+      <div class="module">
+        <div class="module-head editorial-head">
+          <div class="filter-bar">
+            <div class="filter-pills" id="clipFilterPills">
+              <button class="pill-btn active" data-filter="kept" type="button">已选上片（0）</button>
+              <button class="pill-btn" data-filter="all" type="button">全部候选（0）</button>
+              <button class="pill-btn" data-filter="dropped" type="button">已淘汰（0）</button>
+            </div>
+            <div class="record-toolbar">
+              <label class="inline-check-label" title="跨局连录避免 Demo 底栏残留">
+                <input id="quitAfterCheck" class="ctrl-check-sm" type="checkbox" checked />
+                <span>录完退出 CS2</span>
+              </label>
+              <label class="inline-check-label" title="不启动游戏，仅生成录制演练脚本">
+                <input id="recordDryRunCheck" class="ctrl-check-sm" type="checkbox" />
+                <span>演练模式</span>
+              </label>
+              <button id="runRecordBtn" class="btn-outline-strong" type="button">
+                启动 CS2 + OBS 自动录片
+              </button>
+              <button class="btn-primary btn-inline-go" type="button" data-goto="3">
+                进入风格与卡点编排
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="module-body editorial-body">
+          <div class="editorial-hint-bar">
+            <span class="field-desc">
+              点击画面卡片即可在上方监视器预览；点卡片右下按钮或双击画面切换「保留 / 淘汰」并实时保存。录制时自动隐藏 Demo 进度条并关闭 OBS 鼠标捕获。
+            </span>
+            <span id="saveStateHint" class="pill-tag ok hidden">已保存改动</span>
+          </div>
+          <div id="clipGallery" class="editorial-clip-grid"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- STEP 3: Style, BGM & AI Director (Direction 1 3-Column Hardware Rack) -->
+    <section id="stepPanel3" class="rack-grid">
+      <div class="module">
+        <div class="module-head">
+          <h3 class="module-title">剪辑风格库</h3>
+          <button id="openImportStyleBtn" class="btn-secondary btn-compact" type="button">
+            导入参考视频
+          </button>
+        </div>
+        <div class="module-body">
+          <div id="styleCards" class="style-cards"></div>
+        </div>
+      </div>
+
+      <div class="module">
+        <div class="module-head">
+          <h3 class="module-title">BGM 与 AI 导演参数</h3>
+          <span id="providerPill" class="pill-tag mono">codex / deep</span>
+        </div>
+        <div class="module-body">
+          <div class="field-row field-row-stack">
+            <div class="field-row-top">
+              <strong>背景音乐（bgm/ 目录）</strong>
+              <span id="bgmStatusPill" class="pill-tag">待选</span>
+            </div>
+            <select id="bgmSelect" class="select-ctrl full-width mono"></select>
+            <input
+              id="bgmCustomInput"
+              class="input-ctrl full-width mono hidden"
+              type="text"
+              placeholder="输入自定义音频路径，例如 bgm/track01.mp3"
+            />
+          </div>
+          <div class="field-row">
+            <div>
+              <strong>导演后端</strong>
+              <div class="field-desc">免额外 API，复用本地 CLI</div>
+            </div>
+            <div class="switch-pill" id="providerSwitch">
+              <button class="switch-opt active" data-val="codex" type="button">Codex</button>
+              <button class="switch-opt" data-val="agy" type="button">AGY</button>
+              <button class="switch-opt" data-val="rule" type="button">本地规则</button>
+            </div>
+          </div>
+          <div class="field-row">
+            <div>
+              <strong>编排深度</strong>
+              <div class="field-desc">深度可踢出黑屏坏片，快速约 40 秒</div>
+            </div>
+            <div class="switch-pill" id="modeSwitch">
+              <button class="switch-opt active" data-val="deep" type="button">深度精剪</button>
+              <button class="switch-opt" data-val="fast" type="button">快速编排</button>
+            </div>
+          </div>
+          <div class="field-row">
+            <div>
+              <strong>单次超时上限</strong>
+              <div class="field-desc">多局合辑建议 600 秒</div>
+            </div>
+            <select id="timeoutSelect" class="select-ctrl mono">
+              <option value="180">180s</option>
+              <option value="600" selected>600s</option>
+              <option value="900">900s</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="module">
+        <div class="module-head">
+          <h3 class="module-title">方案摘要与编排</h3>
+          <span id="planReadyPill" class="pill-tag">待编排</span>
+        </div>
+        <div class="module-body">
+          <p id="directorSummary" class="module-lead director-summary">
+            载入对局并选择风格与配乐后，可点击下方生成 AI 导演卡点方案。
+          </p>
+          <div id="cliPreview3" class="cli-drawer"></div>
+          <div class="action-col">
+            <button id="runDirectBtn" class="btn-secondary" type="button">生成 / 重新运行 AI 导演方案</button>
+            <button class="btn-primary" type="button" data-goto="4">进入压制与导出</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- STEP 4: Export & Produce (Direction 1 Wide-Left Hardware Rack) -->
+    <section id="stepPanel4" class="rack-grid wide-left hidden">
+      <div class="module">
+        <div class="module-head">
+          <h3 class="module-title">画质体积预设与渲染设置</h3>
+          <span id="nvencBadge" class="pill-tag">检测编码器中</span>
+        </div>
+        <div class="module-body">
+          <div id="presetGrid" class="preset-grid">
+            <button class="preset-btn" data-preset="light" type="button">
+              <strong>群聊轻享</strong>
+              <span class="mono preset-spec">720p60 / cq=26</span>
+              <span id="estLight" class="preset-est ok">约 22 MB（微信直发）</span>
+            </button>
+            <button class="preset-btn active" data-preset="share" type="button">
+              <strong>网络分享（推荐）</strong>
+              <span class="mono preset-spec">1080p60 / cq=25</span>
+              <span id="estShare" class="preset-est ok">约 58 MB（画质体积平衡）</span>
+            </button>
+            <button class="preset-btn" data-preset="archive" type="button">
+              <strong>本地收藏原画</strong>
+              <span class="mono preset-spec">1080p60 / cq=19</span>
+              <span id="estArchive" class="preset-est">约 240 MB（近无损）</span>
+            </button>
+          </div>
+
+          <div class="field-row">
+            <div>
+              <strong>硬件编码器</strong>
+              <div class="field-desc">H.264 全平台最兼容，HEVC 体积更小</div>
+            </div>
+            <select id="encoderSelect" class="select-ctrl mono">
+              <option value="auto" selected>auto（优先 NVENC）</option>
+              <option value="h264_nvenc">h264_nvenc</option>
+              <option value="hevc_nvenc">hevc_nvenc</option>
+              <option value="av1_nvenc">av1_nvenc</option>
+              <option value="libx264">libx264 (CPU)</option>
+            </select>
+          </div>
+
+          <div class="field-row">
+            <div>
+              <strong>导出演练（Dry Run）</strong>
+              <div class="field-desc">仅校验并输出 FFmpeg 命令清单，不实际渲染视频</div>
+            </div>
+            <input id="produceDryRunCheck" class="ctrl-check" type="checkbox" />
+          </div>
+
+          <div id="cliPreview4" class="cli-drawer"></div>
+        </div>
+      </div>
+
+      <div class="module">
+        <div class="module-head">
+          <h3 class="module-title">一键渲染出片</h3>
+          <span id="exportPct" class="mono export-pct">待命</span>
+        </div>
+        <div class="module-body">
+          <div class="prog-track">
+            <div id="exportProg" class="prog-fill"></div>
+          </div>
+          <div id="exportLog" class="field-desc mono export-log">
+            准备就绪，点击下方按钮调用 FFmpeg 压制导出。
+          </div>
+          <button id="runExportBtn" class="btn-primary" type="button">开始压制导出成片</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Environment Doctor Modal -->
+  <div id="doctorModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="环境体检">
+    <div class="modal-box">
+      <div class="module-head">
+        <h3 class="module-title">本地运行环境体检（cutcut doctor）</h3>
+        <div class="modal-head-actions">
+          <button id="refreshDoctorBtn" class="btn-secondary btn-compact" type="button">重新体检</button>
+          <button id="closeDoctorBtn" class="btn-secondary btn-compact" type="button">关闭</button>
+        </div>
+      </div>
+      <div id="doctorBody" class="module-body">
+        <div class="field-desc">正在检查本地 FFmpeg、CS2、OBS 与 AI CLI...</div>
+      </div>
+    </div>
   </div>
 
-  <!-- Floating Tooltip -->
-  <div id="tooltip" class="tooltip hidden"></div>
+  <!-- Import Reference Style Modal -->
+  <div
+    id="importStyleModal"
+    class="modal-backdrop"
+    role="dialog"
+    aria-modal="true"
+    aria-label="从参考视频学习新风格"
+  >
+    <div class="modal-box">
+      <div class="module-head">
+        <h3 class="module-title">从参考视频学习新风格（cutcut style import）</h3>
+        <button id="closeImportModalBtn" class="btn-secondary btn-compact" type="button">关闭</button>
+      </div>
+      <div class="module-body">
+        <div class="field-row field-row-stack">
+          <label for="styleNameInput"><strong>新风格名称（英文或下划线）</strong></label>
+          <input
+            id="styleNameInput"
+            class="input-ctrl full-width mono"
+            type="text"
+            placeholder="例如 fast_frag 或 montage_v2"
+          />
+        </div>
+        <div class="field-row field-row-stack">
+          <label for="stylePathsInput"><strong>参考视频路径或目录（支持多行）</strong></label>
+          <textarea
+            id="stylePathsInput"
+            class="input-ctrl full-width mono"
+            rows="3"
+            placeholder="references/beat_sync"
+          ></textarea>
+        </div>
+        <div class="field-row">
+          <div>
+            <strong>提取引擎</strong>
+            <div class="field-desc">Codex 配合 rea-video 可精准读取参考节奏</div>
+          </div>
+          <select id="styleImportProvider" class="select-ctrl mono">
+            <option value="codex" selected>codex</option>
+            <option value="agy">agy</option>
+            <option value="manual">manual</option>
+          </select>
+        </div>
+        <div class="field-row">
+          <div>
+            <strong>提取完成后设为默认风格</strong>
+            <div class="field-desc">自动写入 cutcut.toml</div>
+          </div>
+          <input id="styleUseAfterCheck" class="ctrl-check" type="checkbox" checked />
+        </div>
+        <button id="submitImportStyleBtn" class="btn-primary" type="button">开始提取风格配方</button>
+      </div>
+    </div>
+  </div>
 
-  <script type="module" src="/static/app.js"></script>
+  <script src="/static/app.js"></script>
 </body>
 </html>

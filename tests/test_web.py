@@ -7,8 +7,16 @@ import time
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from cutcut.config import CutcutConfig
+from cutcut.director.models import (
+    DirectedClipSpec,
+    DirectorPlan,
+    IntroCardSpec,
+    OutroCardSpec,
+)
+from cutcut.models import HighlightClip, KillMarker, TimelinePlan
 from cutcut.web.app import create_app
 from cutcut.web.service import MatchTimelineService
 from tests.fixtures import build_sample_match, sec
@@ -211,3 +219,313 @@ def test_async_dry_run_pipeline_job_and_sse_stream(tmp_path: Path) -> None:
     assert data_lines
     last_event = json.loads(data_lines[-1])
     assert last_event["status"] == "completed"
+
+
+def _wait_job(client: TestClient, job_id: str) -> dict:
+    for _ in range(80):
+        st = client.get(f"/api/jobs/{job_id}").json()
+        if st["status"] in ("completed", "failed"):
+            return st
+        time.sleep(0.05)
+    raise AssertionError(f"Job {job_id} did not finish in time")
+
+
+def _seed_studio_project(ws_root: Path) -> tuple[Path, Path]:
+    proj_dir = ws_root / "compilation_2matches"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    tl = TimelinePlan(
+        game="cs2",
+        demo_path="compilation_2matches",
+        map_name="2 MATCHES",
+        tickrate=64.0,
+        target_players=["Fxci"],
+        source_demos=["demo01.dem", "demo02.dem"],
+        source_maps=["de_ancient", "de_mirage"],
+        clips=[
+            HighlightClip(
+                clip_id="m01_r05_fxci_3k",
+                round_num=5,
+                player_steamid="76561198000000001",
+                player_name="Fxci",
+                start_tick=640,
+                end_tick=1280,
+                duration_sec=10.0,
+                round_kill_count=3,
+                clip_kill_count=3,
+                headshot_count=2,
+                score=42.0,
+                tags=["3K", "2HS"],
+                title="[de_ancient] R05 | Fxci | 3K",
+                kill_markers=[
+                    KillMarker(
+                        tick=960,
+                        offset_sec=5.0,
+                        victim_name="enemy1",
+                        weapon="ak47",
+                        headshot=True,
+                    )
+                ],
+                selected=True,
+                source_match_index=1,
+                source_map_name="de_ancient",
+            ),
+            HighlightClip(
+                clip_id="m02_r10_fxci_ace",
+                round_num=10,
+                player_steamid="76561198000000001",
+                player_name="Fxci",
+                start_tick=1280,
+                end_tick=1920,
+                duration_sec=10.0,
+                round_kill_count=5,
+                clip_kill_count=5,
+                headshot_count=3,
+                score=85.0,
+                tags=["ACE", "3HS"],
+                title="[de_mirage] R10 | Fxci | ACE",
+                kill_markers=[
+                    KillMarker(
+                        tick=1600,
+                        offset_sec=5.0,
+                        victim_name="enemy2",
+                        weapon="ak47",
+                        headshot=True,
+                    )
+                ],
+                selected=True,
+                source_match_index=2,
+                source_map_name="de_mirage",
+            ),
+        ],
+    )
+    tl_path = tl.save_json(proj_dir / "timeline.json")
+
+    plan = DirectorPlan(
+        timeline_path=str(tl_path),
+        demo_path="compilation_2matches",
+        map_name="2 MATCHES",
+        player_name="Fxci",
+        style_name="beat_sync",
+        provider="codex",
+        bgm_path="bgm/track01.mp3",
+        bgm_start_offset_sec=80.0,
+        bgm_volume=0.8,
+        intro=IntroCardSpec(enabled=False, duration_sec=0.0),
+        outro=OutroCardSpec(enabled=False, duration_sec=0.0),
+        clips=[
+            DirectedClipSpec(
+                clip_id="m01_r05_fxci_3k",
+                title="[de_ancient] R05 | Fxci | 3K",
+                round_num=5,
+                source_path="raw1.mp4",
+                order_index=1,
+                keep=True,
+                trim_start_sec=3.0,
+                duration_sec=4.0,
+                speed=1.0,
+                kill_offsets_sec=[2.0],
+                target_beat_sec=82.0,
+                reason="古堡三杀开场",
+            ),
+            DirectedClipSpec(
+                clip_id="m02_r10_fxci_ace",
+                title="[de_mirage] R10 | Fxci | ACE",
+                round_num=10,
+                source_path="raw2.mp4",
+                order_index=2,
+                keep=True,
+                trim_start_sec=3.0,
+                duration_sec=4.0,
+                speed=1.0,
+                kill_offsets_sec=[2.0],
+                target_beat_sec=86.0,
+                reason="荒漠迷城五杀副歌压轴",
+            ),
+        ],
+    )
+    plan_path = plan.save_json(proj_dir / "director_plan.json")
+
+    # Generate an offline contact sheet matching `build_contact_sheets` layout (3x2 grid)
+    sheet = Image.new("RGB", (1000, 500), color=(48, 86, 128))
+    sheet.save(proj_dir / "director_contact_sheet_p1.jpg", format="JPEG")
+    return tl_path, plan_path
+
+
+def test_studio_bootstrap_doctor_workspace_and_thumb_security(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    ws_root = tmp_path / "out"
+    tl_path, plan_path = _seed_studio_project(ws_root)
+
+    cfg = CutcutConfig(workspace_dir=str(ws_root))
+    cfg.director.styles_dir = str(tmp_path / "styles")
+    app = create_app(cfg)
+    client = TestClient(app)
+
+    boot = client.get("/api/bootstrap").json()
+    assert len(boot["workspace_projects"]) == 1
+    assert boot["workspace_projects"][0]["kind"] == "compilation"
+    assert any(s["name"] == "native" for s in boot["styles"])
+
+    doc = client.get("/api/doctor")
+    assert doc.status_code == 200
+    doc_data = doc.json()
+    assert doc_data["total_count"] == 4
+    assert {it["key"] for it in doc_data["items"]} == {"ffmpeg", "cs2", "obs", "director"}
+
+    ws = client.post(
+        "/api/studio/load-workspace",
+        json={"director_plan_path": str(plan_path)},
+    )
+    assert ws.status_code == 200, ws.text
+    ws_data = ws.json()
+    assert ws_data["timeline_path"] == str(tl_path.resolve())
+    assert len(ws_data["alignments"]) == 2
+    assert "m01_r05_fxci_3k" in ws_data["thumb_urls"]
+
+    # Offline contact-sheet crop thumbnail succeeds
+    thumb_resp = client.get(ws_data["thumb_urls"]["m01_r05_fxci_3k"])
+    assert thumb_resp.status_code == 200
+    assert thumb_resp.headers["content-type"].startswith("image/jpeg")
+
+    # Path traversal outside workspace_dir must be rejected
+    bad_thumb = client.get("/api/studio/thumb?project=..&clip_id=m01_r05_fxci_3k")
+    assert bad_thumb.status_code == 404
+
+
+def test_studio_plan_save_beat_preview_and_style_use(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    ws_root = tmp_path / "out"
+    tl_path, plan_path = _seed_studio_project(ws_root)
+
+    cfg = CutcutConfig(workspace_dir=str(ws_root))
+    cfg.director.styles_dir = str(tmp_path / "styles")
+    client = TestClient(create_app(cfg))
+
+    ws_data = client.post(
+        "/api/studio/load-workspace",
+        json={"director_plan_path": str(plan_path)},
+    ).json()
+
+    # Beat preview shifts timing without mutating on-disk plan
+    preview = client.post(
+        "/api/studio/beat-preview",
+        json={"plan": ws_data["plan"], "bgm_shift_sec": 0.05, "snap_beats": False, "fps": 60},
+    )
+    assert preview.status_code == 200
+    rows = preview.json()
+    assert len(rows) == 2
+    assert rows[0]["error_ms"] == 50.0
+
+    # Toggle clip keep=False and persist via /api/studio/plan/save
+    ws_data["plan"]["clips"][0]["keep"] = False
+    save_resp = client.post(
+        "/api/studio/plan/save",
+        json={
+            "timeline_path": str(tl_path),
+            "director_plan_path": str(plan_path),
+            "timeline_selected": {"m01_r05_fxci_3k": False},
+            "plan": ws_data["plan"],
+        },
+    )
+    assert save_resp.status_code == 200
+    reloaded_plan = DirectorPlan.load_json(plan_path)
+    assert reloaded_plan.clips[0].keep is False
+    assert TimelinePlan.load_json(tl_path).clips[0].selected is False
+
+    # Switch default style safely inside tmp_path
+    use_resp = client.post("/api/styles/use", json={"style_name": "native"})
+    assert use_resp.status_code == 200
+    assert use_resp.json()["style"]["name"] == "native"
+    assert (tmp_path / "cutcut.toml").exists()
+
+
+def test_studio_async_jobs_analyze_record_direct_and_produce_dry_run(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    demo1 = tmp_path / "match1.dem"
+    demo2 = tmp_path / "match2.dem"
+    demo1.write_bytes(b"HL2DEMO")
+    demo2.write_bytes(b"HL2DEMO")
+
+    def fake_parser(path: str | Path):
+        match = build_sample_match()
+        match.demo_path = str(path)
+        return match
+
+    cfg = CutcutConfig(workspace_dir=str(tmp_path / "out"))
+    cfg.director.styles_dir = str(tmp_path / "styles")
+    svc = MatchTimelineService(cfg, parser_fn=fake_parser)
+    client = TestClient(create_app(cfg, service=svc))
+
+    # 1. Batch analyze 2 demos -> creates merged compilation_2matches/timeline.json
+    j_analyze = client.post(
+        "/api/jobs/analyze-batch",
+        json={"demo_paths": [str(demo1), str(demo2)], "player": "Fxci"},
+    ).json()
+    st_analyze = _wait_job(client, j_analyze["job_id"])
+    assert st_analyze["status"] == "completed", st_analyze
+    comp_tl = Path(st_analyze["timeline_path"])
+    assert comp_tl.exists()
+    assert comp_tl.parent.name == "compilation_2matches"
+
+    # 2. Dry-run record on the merged compilation timeline expands into per-match dry-run scripts
+    j_rec = client.post(
+        "/api/jobs/record",
+        json={"timeline_paths": [str(comp_tl)], "quit_after_record": True, "dry_run": True},
+    ).json()
+    st_rec = _wait_job(client, j_rec["job_id"])
+    assert st_rec["status"] == "completed", st_rec
+    assert (tmp_path / "out" / "match1" / "raw_clips" / "recording_dry_run.txt").exists()
+    assert (tmp_path / "out" / "match2" / "raw_clips" / "recording_dry_run.txt").exists()
+
+    # 3. Direct with rule provider & native style
+    j_dir = client.post(
+        "/api/jobs/direct",
+        json={
+            "timeline_paths": [str(comp_tl)],
+            "style_ref": "native",
+            "provider": "rule",
+            "mode": "fast",
+        },
+    ).json()
+    st_dir = _wait_job(client, j_dir["job_id"])
+    assert st_dir["status"] == "completed", st_dir
+    plan_path = Path(st_dir["director_plan_path"])
+    assert plan_path.exists()
+
+    # 4. Dry-run produce on the generated director_plan.json
+    j_prod = client.post(
+        "/api/jobs/produce",
+        json={
+            "director_plan_path": str(plan_path),
+            "quality_preset": "light",
+            "encoder": "h264_nvenc",
+            "snap_beats": True,
+            "bgm_shift_sec": 0.04,
+            "dry_run": True,
+        },
+    ).json()
+    st_prod = _wait_job(client, j_prod["job_id"])
+    assert st_prod["status"] == "completed", st_prod
+    assert st_prod["final_output_path"] is not None
+
+    # 5. Dry-run native render without director_plan_path
+    j_native = client.post(
+        "/api/jobs/produce",
+        json={
+            "timeline_paths": [str(comp_tl)],
+            "quality_preset": "share",
+            "encoder": "libx264",
+            "dry_run": True,
+        },
+    ).json()
+    st_native = _wait_job(client, j_native["job_id"])
+    assert st_native["status"] == "completed", st_native

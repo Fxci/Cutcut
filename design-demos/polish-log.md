@@ -25,3 +25,13 @@
 - **`dir-2.html`**：桌面三栏结构与窄屏预览均已恢复；检出 2 处细节——`.filmstrip` 缺 `position: relative` 导致 `Drop` 线右偏 98px，及淘汰列表的「恢复」按钮被挤压成 2 行竖排。→ 均已补齐 `position: relative` 与 `white-space: nowrap; flex-shrink: 0;`，并重截最终图验证。
 - **跨方向核验结论**：三版在骨架结构、色彩温度与核心交互对象上完全独立（暖铝硬件控台 / 电影暗房三栏+底轨 / 瑞士纯白分步向导），非换皮。
 - **环境说明**：Windows 无头 Edge `--headless=new` 桌面最小布局宽约 500px，窄屏 375px 真实断点在用户浏览器 DevTools 中效果准确；未做 Python `playwright` 自动化 `design_lint.py` 数值检测。
+
+## Round 3（正式融合落地 · `src/cutcut/web/` 实机 API 视觉审校）
+- **融合形态**：方向一主控台骨架 + 方向三 Step 2 候选高光卡片墙，直连真实 FastAPI `/api/bootstrap`、`/api/doctor`、`/api/studio/load-workspace`、`/api/studio/beat-preview` 与 `/api/studio/thumb`（全部 22 张 CS2 实机缩略图离线裁切成功）。
+- **离线提速修复**：移除阻塞国服网络的 Google Fonts 外链，切换 Windows 本地清晰无衬线/等宽字体栈，实现本地零外网瞬开。
+- **首轮审校发现并修复**：
+  1. Step 4 `硬件编码器` 下拉因默认配置为 `auto` 而未列选项导致空白，且顶部徽标写死「RTX NVENC」与 `0/4` 体检矛盾 → 补齐 `auto（优先 NVENC）` 选项并按真实 `/api/doctor` 状态动态切换徽标。
+  2. Step 3 第 3 栏长导演摘要把主操作按钮顶出 900px 首屏 → 摘要框设 4 行滚动容器并微调风格卡间距，首屏完整露出全部风格卡与双操作按钮。
+  3. 顶部节拍尺 `Drop` 标牌未对准 08 号鼓点、监视器底栏目标拍截断、Step 3 等效命令词中折行、`-0ms` 负零显示及 BGM 跨机绝对路径 → 改为按列百分比锁死 `Drop` 标牌于 08 号正上方，统一 1 位小数展示、归一化 `0ms`、改用 `overflow-wrap: break-word`、按文件名自动匹配本地 `bgm/` 曲目。
+  4. Step 1 第 2 栏输入控件等宽对齐、Step 2 卡片标题统一两行最小高度保证每行指标与理由基线齐平。
+- **二轮复检结果**：4 个步骤页面（Step 1~4）全部 **PASS**，零高/中危缺陷。

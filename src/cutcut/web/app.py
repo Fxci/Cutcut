@@ -5,29 +5,44 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncGenerator
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from cutcut.config import CutcutConfig
-from cutcut.models import HighlightClip
+from cutcut.director.producer import align_plan_to_beats, compute_clip_beat_alignments
+from cutcut.director.styles import list_styles, set_default_style_in_config
+from cutcut.models import HighlightClip, TimelinePlan
 from cutcut.web.jobs import PipelineJobManager
 from cutcut.web.schemas import (
+    AnalyzeBatchRequest,
+    BeatPreviewRequest,
     CreateClipFromEventRequest,
     DemoFileItem,
+    DirectWorkspaceRequest,
+    DoctorReportResponse,
     JobStatusResponse,
     LoadDemoRequest,
+    LoadWorkspaceRequest,
     MergeClipsRequest,
     PlayerTimelineResponse,
     PlayerViewRequest,
+    ProduceWorkspaceRequest,
     RecalculateClipRequest,
+    RecordWorkspaceRequest,
     RunPipelineRequest,
+    SaveStudioPlanRequest,
     SaveTimelineRequest,
     SaveTimelineResponse,
     SplitClipRequest,
+    StudioBeatAlignmentItem,
+    StudioWorkspaceResponse,
+    StyleImportRequest,
+    StyleUseRequest,
 )
 from cutcut.web.service import MatchTimelineService
 
@@ -58,13 +73,137 @@ def create_app(
     @app.get("/api/bootstrap")
     def bootstrap() -> dict[str, Any]:
         demos = svc.list_local_demos()
+        projects = svc.list_workspace_projects()
+        bgms = svc.list_bgm_files()
+        styles = list_styles(cfg.director.styles_dir)
         return {
             "initial_demo": initial_demo,
             "initial_player": initial_player,
             "demos": [d.model_dump() for d in demos],
+            "workspace_projects": [p.model_dump() for p in projects],
+            "bgm_files": [b.model_dump() for b in bgms],
+            "styles": [s.model_dump() for s in styles],
             "default_rules": cfg.highlight.model_dump(),
+            "director_defaults": cfg.director.model_dump(),
+            "render_defaults": cfg.render.model_dump(),
             "cs2_region": cfg.cs2.region,
+            "quit_after_record": cfg.cs2.quit_after_record,
         }
+
+    @app.get("/api/doctor", response_model=DoctorReportResponse)
+    def doctor_report() -> DoctorReportResponse:
+        return svc.run_doctor_diagnostics()
+
+    @app.post("/api/studio/load-workspace", response_model=StudioWorkspaceResponse)
+    def load_studio_workspace(req: LoadWorkspaceRequest) -> StudioWorkspaceResponse:
+        try:
+            return svc.load_studio_workspace(
+                timeline_paths=req.timeline_paths or None,
+                director_plan_path=req.director_plan_path,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/studio/thumb", include_in_schema=False)
+    def studio_clip_thumb(
+        project: str = Query(...),
+        clip_id: str = Query(...),
+    ) -> FileResponse:
+        thumb = svc.resolve_clip_thumbnail(project, clip_id)
+        if thumb is None:
+            raise HTTPException(status_code=404, detail="Thumbnail unavailable")
+        return FileResponse(thumb, media_type="image/jpeg")
+
+    @app.post("/api/studio/plan/save")
+    def save_studio_plan(req: SaveStudioPlanRequest) -> dict[str, Any]:
+        try:
+            tl_path = Path(req.timeline_path).resolve()
+            if tl_path.exists() and req.timeline_selected:
+                tl = TimelinePlan.load_json(tl_path)
+                for c in tl.clips:
+                    if c.clip_id in req.timeline_selected:
+                        c.selected = bool(req.timeline_selected[c.clip_id])
+                tl.save_json(tl_path)
+            saved_plan = None
+            if req.plan is not None and req.director_plan_path:
+                saved_plan = str(req.plan.save_json(Path(req.director_plan_path)).resolve())
+            return {"ok": True, "timeline_path": str(tl_path), "director_plan_path": saved_plan}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/studio/beat-preview", response_model=list[StudioBeatAlignmentItem])
+    def beat_preview(req: BeatPreviewRequest) -> list[StudioBeatAlignmentItem]:
+        plan_copy = req.plan.model_copy(deep=True)
+        plan_copy.bgm_start_offset_sec = round(
+            max(0.0, plan_copy.bgm_start_offset_sec + req.bgm_shift_sec), 3
+        )
+        if req.snap_beats:
+            beats = [c.target_beat_sec for c in plan_copy.active_clips if c.target_beat_sec]
+            rows = align_plan_to_beats(plan_copy, beats, fps=req.fps)
+        else:
+            rows = compute_clip_beat_alignments(plan_copy, fps=req.fps)
+        return [StudioBeatAlignmentItem(**asdict(r)) for r in rows]
+
+    @app.post("/api/styles/use")
+    def use_style(req: StyleUseRequest) -> dict[str, Any]:
+        try:
+            bp, cfg_file = set_default_style_in_config(
+                req.style_name, styles_dir=cfg.director.styles_dir
+            )
+            cfg.director.default_style = bp.name
+            return {"style": bp.model_dump(), "config_path": str(cfg_file.resolve())}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/jobs/analyze-batch", response_model=JobStatusResponse)
+    def start_analyze_batch(req: AnalyzeBatchRequest) -> JobStatusResponse:
+        return jobs.start_analyze_batch_job(
+            demo_paths=req.demo_paths, player=req.player, rules=req.rules
+        )
+
+    @app.post("/api/jobs/record", response_model=JobStatusResponse)
+    def start_record_job(req: RecordWorkspaceRequest) -> JobStatusResponse:
+        return jobs.start_record_job(
+            timeline_paths=req.timeline_paths,
+            quit_after_record=req.quit_after_record,
+            dry_run=req.dry_run,
+        )
+
+    @app.post("/api/jobs/direct", response_model=JobStatusResponse)
+    def start_direct_job(req: DirectWorkspaceRequest) -> JobStatusResponse:
+        return jobs.start_direct_job(
+            timeline_paths=req.timeline_paths,
+            bgm_path=req.bgm_path,
+            style_ref=req.style_ref,
+            provider=req.provider,
+            mode=req.mode,
+            timeout_sec=req.timeout_sec,
+        )
+
+    @app.post("/api/jobs/produce", response_model=JobStatusResponse)
+    def start_produce_job(req: ProduceWorkspaceRequest) -> JobStatusResponse:
+        return jobs.start_produce_job(
+            director_plan_path=req.director_plan_path,
+            timeline_paths=req.timeline_paths,
+            quality_preset=req.quality_preset,
+            encoder=req.encoder,
+            snap_beats=req.snap_beats,
+            bgm_shift_sec=req.bgm_shift_sec,
+            beat_debug=req.beat_debug,
+            dry_run=req.dry_run,
+            output_mp4=req.output_mp4,
+        )
+
+    @app.post("/api/jobs/style-import", response_model=JobStatusResponse)
+    def start_style_import(req: StyleImportRequest) -> JobStatusResponse:
+        return jobs.start_style_import_job(
+            video_paths=req.video_paths,
+            style_name=req.style_name,
+            provider=req.provider,
+            use_after=req.use_after,
+        )
 
     @app.get("/api/demos", response_model=list[DemoFileItem])
     def list_demos() -> list[DemoFileItem]:

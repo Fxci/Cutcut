@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from cutcut.config import HighlightRulesConfig
-from cutcut.models import HighlightClip
+from cutcut.director.models import DirectorPlan, StyleBlueprint
+from cutcut.models import HighlightClip, TimelinePlan
 
 
 class DemoFileItem(BaseModel):
@@ -151,5 +152,131 @@ class JobStatusResponse(BaseModel):
     progress: float = 0.0
     logs: list[str] = Field(default_factory=list)
     timeline_path: str | None = None
+    director_plan_path: str | None = None
     final_output_path: str | None = None
+    result_data: dict[str, Any] | None = None
     error: str | None = None
+
+
+class WorkspaceProjectItem(BaseModel):
+    """Discoverable existing `output/<name>` match or compilation workspace."""
+
+    name: str
+    kind: Literal["match", "compilation"]
+    map_name: str = ""
+    player_name: str = ""
+    timeline_path: str
+    director_plan_path: str | None = None
+    clip_count: int = 0
+    selected_count: int = 0
+    recorded_count: int = 0
+
+
+class BgmFileItem(BaseModel):
+    """Discoverable audio track inside `bgm/`."""
+
+    name: str
+    path: str
+    size_mb: float
+
+
+class DoctorCheckItem(BaseModel):
+    key: str
+    label: str
+    status: Literal["ok", "warn", "offline"]
+    detail: str
+
+
+class DoctorReportResponse(BaseModel):
+    ok_count: int
+    total_count: int
+    items: list[DoctorCheckItem]
+
+
+class StudioBeatAlignmentItem(BaseModel):
+    clip_id: str
+    order_index: int
+    start_sec: float
+    output_duration_sec: float
+    kill_video_sec: float | None = None
+    kill_bgm_sec: float | None = None
+    target_beat_sec: float | None = None
+    nearest_beat_sec: float | None = None
+    error_ms: float | None = None
+    applied_shift_sec: float = 0.0
+
+
+class StudioWorkspaceResponse(BaseModel):
+    """Unified state for the Cutcut Studio 4-step workbench."""
+
+    project_dir: str
+    timeline_path: str
+    director_plan_path: str | None = None
+    timeline: TimelinePlan
+    plan: DirectorPlan | None = None
+    alignments: list[StudioBeatAlignmentItem] = Field(default_factory=list)
+    thumb_urls: dict[str, str] = Field(default_factory=dict)
+    styles: list[StyleBlueprint] = Field(default_factory=list)
+
+
+class LoadWorkspaceRequest(BaseModel):
+    timeline_paths: list[str] = Field(default_factory=list)
+    director_plan_path: str | None = None
+
+
+class SaveStudioPlanRequest(BaseModel):
+    timeline_path: str
+    director_plan_path: str | None = None
+    timeline_selected: dict[str, bool] = Field(default_factory=dict)
+    plan: DirectorPlan | None = None
+
+
+class BeatPreviewRequest(BaseModel):
+    plan: DirectorPlan
+    bgm_shift_sec: float = 0.0
+    snap_beats: bool = False
+    fps: int = Field(default=60, ge=1)
+
+
+class AnalyzeBatchRequest(BaseModel):
+    demo_paths: list[str]
+    player: str
+    rules: HighlightRulesConfig | None = None
+
+
+class RecordWorkspaceRequest(BaseModel):
+    timeline_paths: list[str]
+    quit_after_record: bool | None = None
+    dry_run: bool = False
+
+
+class DirectWorkspaceRequest(BaseModel):
+    timeline_paths: list[str]
+    bgm_path: str | None = None
+    style_ref: str = "native"
+    provider: Literal["agy", "codex", "manual", "rule"] = "codex"
+    mode: Literal["deep", "fast"] = "deep"
+    timeout_sec: int = Field(default=600, ge=15)
+
+
+class ProduceWorkspaceRequest(BaseModel):
+    director_plan_path: str | None = None
+    timeline_paths: list[str] = Field(default_factory=list)
+    quality_preset: Literal["light", "share", "archive"] = "share"
+    encoder: Literal["auto", "h264_nvenc", "hevc_nvenc", "av1_nvenc", "libx264"] = "h264_nvenc"
+    snap_beats: bool = True
+    bgm_shift_sec: float = 0.0
+    beat_debug: bool = False
+    dry_run: bool = False
+    output_mp4: str | None = None
+
+
+class StyleUseRequest(BaseModel):
+    style_name: str
+
+
+class StyleImportRequest(BaseModel):
+    video_paths: list[str]
+    style_name: str
+    provider: Literal["agy", "codex", "manual"] = "codex"
+    use_after: bool = False

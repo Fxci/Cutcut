@@ -3,15 +3,25 @@
 from __future__ import annotations
 
 import bz2
+import contextlib
 import shutil
+import socket
+import subprocess
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import asdict
 from pathlib import Path
+from urllib.parse import quote
 
+from cutcut.composer.ffmpeg import inspect_ffmpeg
 from cutcut.config import CutcutConfig, HighlightRulesConfig
 from cutcut.demo.detector import detect_highlights
 from cutcut.demo.parser import parse_demo
+from cutcut.director.bridge import probe_director_runtimes
+from cutcut.director.models import DirectorPlan
+from cutcut.director.producer import compute_clip_beat_alignments
+from cutcut.director.styles import list_styles
 from cutcut.models import (
     HighlightClip,
     KillEvent,
@@ -19,13 +29,21 @@ from cutcut.models import (
     MatchData,
     RoundInfo,
     TimelinePlan,
+    merge_timeline_plans,
 )
+from cutcut.recorder.obs import OBSRecorderClient
 from cutcut.web.schemas import (
+    BgmFileItem,
     DemoFileItem,
+    DoctorCheckItem,
+    DoctorReportResponse,
     PlayerSummary,
     PlayerTimelineResponse,
     RoundTimeline,
+    StudioBeatAlignmentItem,
+    StudioWorkspaceResponse,
     TimelineEvent,
+    WorkspaceProjectItem,
 )
 
 
@@ -567,3 +585,345 @@ class MatchTimelineService:
         )
         saved = plan.save_json(target)
         return saved, plan
+
+    def list_workspace_projects(self) -> list[WorkspaceProjectItem]:
+        """Discover existing `output/<name>` match and compilation workspaces."""
+        root = Path(self.config.workspace_dir)
+        if not root.exists() or not root.is_dir():
+            return []
+
+        items: list[WorkspaceProjectItem] = []
+        for child in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+            if not child.is_dir():
+                continue
+            tl_file = child / "timeline.json"
+            if not tl_file.exists():
+                continue
+            try:
+                tl = TimelinePlan.load_json(tl_file)
+            except Exception:
+                continue
+            plan_file = child / "director_plan.json"
+            kind = (
+                "compilation"
+                if child.name.startswith("compilation_") or len(tl.source_demos) > 1
+                else "match"
+            )
+            recorded = sum(
+                1 for c in tl.clips if c.recorded_path and Path(c.recorded_path).exists()
+            )
+            items.append(
+                WorkspaceProjectItem(
+                    name=child.name,
+                    kind=kind,  # type: ignore[arg-type]
+                    map_name=tl.map_name,
+                    player_name=tl.target_players[0] if tl.target_players else "",
+                    timeline_path=str(tl_file.resolve()),
+                    director_plan_path=str(plan_file.resolve()) if plan_file.exists() else None,
+                    clip_count=len(tl.clips),
+                    selected_count=len(tl.selected_clips),
+                    recorded_count=recorded,
+                )
+            )
+        items.sort(key=lambda i: (0 if i.kind == "compilation" else 1, i.name.lower()))
+        return items
+
+    def list_bgm_files(self) -> list[BgmFileItem]:
+        """Discover local BGM audio files inside `bgm/`."""
+        bgm_dir = Path("bgm")
+        if not bgm_dir.exists() or not bgm_dir.is_dir():
+            return []
+        exts = {".mp3", ".wav", ".flac", ".m4a", ".ogg"}
+        files: list[BgmFileItem] = []
+        for fp in sorted(bgm_dir.iterdir(), key=lambda p: p.name.lower()):
+            if fp.is_file() and fp.suffix.lower() in exts:
+                files.append(
+                    BgmFileItem(
+                        name=fp.name,
+                        path=str(fp.resolve()),
+                        size_mb=round(fp.stat().st_size / (1024 * 1024), 1),
+                    )
+                )
+        return files
+
+    def load_studio_workspace(
+        self,
+        *,
+        timeline_paths: list[str] | None = None,
+        director_plan_path: str | None = None,
+    ) -> StudioWorkspaceResponse:
+        """Load 1..N match timelines or an existing `director_plan.json` into Studio state."""
+        plan: DirectorPlan | None = None
+        plan_file: Path | None = None
+
+        if director_plan_path:
+            plan_file = Path(director_plan_path).resolve()
+            if not plan_file.exists():
+                raise FileNotFoundError(f"未找到导演方案: {plan_file}")
+            plan = DirectorPlan.load_json(plan_file)
+            candidate_tl = plan_file.parent / "timeline.json"
+            if candidate_tl.exists():
+                timeline_file = candidate_tl
+                timeline = TimelinePlan.load_json(timeline_file)
+            elif plan.timeline_path and Path(plan.timeline_path).exists():
+                timeline_file = Path(plan.timeline_path).resolve()
+                timeline = TimelinePlan.load_json(timeline_file)
+            else:
+                raise FileNotFoundError(f"未找到关联的 timeline.json: {candidate_tl}")
+            project_dir = plan_file.parent
+        else:
+            inputs = timeline_paths or []
+            if not inputs:
+                raise ValueError("请至少选择 1 个对局 timeline.json 或目录。")
+            timeline, resolved = merge_timeline_plans(inputs)
+            if len(resolved) > 1:
+                ws_root = Path(self.config.workspace_dir).resolve()
+                project_dir = ws_root / f"compilation_{len(resolved)}matches"
+                project_dir.mkdir(parents=True, exist_ok=True)
+                timeline_file = timeline.save_json(project_dir / "timeline.json")
+            else:
+                timeline_file = resolved[0]
+                project_dir = timeline_file.parent
+            candidate_plan = project_dir / "director_plan.json"
+            if candidate_plan.exists():
+                with contextlib.suppress(Exception):
+                    plan = DirectorPlan.load_json(candidate_plan)
+                    plan_file = candidate_plan
+
+        fps = self.config.render.fps or 60
+        alignments = (
+            [
+                StudioBeatAlignmentItem(**asdict(a))
+                for a in compute_clip_beat_alignments(plan, fps=fps)
+            ]
+            if plan is not None
+            else []
+        )
+
+        # Build safe relative thumbnail URLs scoped by project directory name
+        ws_root = Path(self.config.workspace_dir).resolve()
+        try:
+            rel_dir = project_dir.resolve().relative_to(ws_root).as_posix()
+        except ValueError:
+            rel_dir = project_dir.name
+
+        thumb_urls = {
+            c.clip_id: (
+                f"/api/studio/thumb?project={quote(rel_dir)}&clip_id={quote(c.clip_id)}"
+            )
+            for c in timeline.clips
+        }
+
+        return StudioWorkspaceResponse(
+            project_dir=str(project_dir.resolve()),
+            timeline_path=str(timeline_file.resolve()),
+            director_plan_path=str(plan_file.resolve()) if plan_file is not None else None,
+            timeline=timeline,
+            plan=plan,
+            alignments=alignments,
+            thumb_urls=thumb_urls,
+            styles=list_styles(self.config.director.styles_dir),
+        )
+
+    def resolve_clip_thumbnail(self, project_rel: str, clip_id: str) -> Path | None:
+        """Resolve or lazily generate a JPEG thumbnail for a clip inside `workspace_dir`."""
+        ws_root = Path(self.config.workspace_dir).resolve()
+        project_dir = (ws_root / project_rel).resolve()
+        try:
+            project_dir.relative_to(ws_root)
+        except ValueError:
+            return None
+
+        tl_file = project_dir / "timeline.json"
+        if not tl_file.exists():
+            return None
+
+        cache_dir = project_dir / ".thumb_cache"
+        safe_id = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in clip_id)
+        cached = cache_dir / f"{safe_id}.jpg"
+        if cached.exists() and cached.stat().st_size > 0:
+            return cached
+
+        tl = TimelinePlan.load_json(tl_file)
+        clip_idx = next((i for i, c in enumerate(tl.clips) if c.clip_id == clip_id), None)
+        clip = tl.clips[clip_idx] if clip_idx is not None else None
+        if clip is None:
+            return None
+
+        cache_dir.mkdir(parents=True, exist_ok=True)
+
+        # Tier 1: Crop directly from existing contact sheet (works 100% offline without FFmpeg)
+        if clip_idx is not None:
+            page_num = clip_idx // 8 + 1
+            row = clip_idx % 8
+            sheet_path = project_dir / f"director_contact_sheet_p{page_num}.jpg"
+            if not sheet_path.exists() and page_num == 1:
+                sheet_path = project_dir / "director_contact_sheet.jpg"
+            if sheet_path.exists():
+                try:
+                    import numpy as np
+                    from PIL import Image
+
+                    with Image.open(sheet_path) as sheet:
+                        best_crop = None
+                        best_score = -1.0
+                        for col in (1, 2, 0):
+                            x = 8 + col * 328
+                            y = 8 + row * 214 + 26
+                            if x + 320 <= sheet.width and y + 180 <= sheet.height:
+                                crop = sheet.crop((x, y, x + 320, y + 180))
+                                arr = np.asarray(crop, dtype=np.float32)
+                                score = float(arr.std()) + 0.3 * float(arr.mean())
+                                if col == 1 and arr.std() > 28 and arr.mean() > 25:
+                                    best_crop = crop
+                                    break
+                                if score > best_score:
+                                    best_score = score
+                                    best_crop = crop
+                        if best_crop is not None:
+                            best_crop.save(cached, format="JPEG", quality=80)
+                            return cached
+                except Exception:
+                    pass
+
+        # Tier 2: Extract 1 keyframe via FFmpeg from local recorded MP4
+        if clip.recorded_path and Path(clip.recorded_path).exists():
+            ffmpeg_exe = shutil.which(self.config.render.ffmpeg_path)
+            if ffmpeg_exe:
+                ts = max(0.0, clip.trim_start_sec) + (
+                    clip.kill_markers[0].offset_sec
+                    if clip.kill_markers
+                    else clip.duration_sec * 0.5
+                )
+                proc = subprocess.run(
+                    [
+                        ffmpeg_exe,
+                        "-y",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-ss",
+                        f"{ts:.3f}",
+                        "-i",
+                        str(clip.recorded_path),
+                        "-vframes",
+                        "1",
+                        "-vf",
+                        "scale=384:216:force_original_aspect_ratio=decrease,"
+                        "pad=384:216:(ow-iw)/2:(oh-ih)/2",
+                        str(cached),
+                    ],
+                    capture_output=True,
+                    check=False,
+                    timeout=10,
+                )
+                if proc.returncode == 0 and cached.exists():
+                    return cached
+
+        return None
+
+    def run_doctor_diagnostics(self) -> DoctorReportResponse:
+        """Run live local environment checks mirroring `cutcut doctor`."""
+        items: list[DoctorCheckItem] = []
+
+        ff = inspect_ffmpeg(self.config.render.ffmpeg_path)
+        if ff.available:
+            enc_list = ", ".join(ff.encoders) if ff.encoders else "仅基础编码器"
+            items.append(
+                DoctorCheckItem(
+                    key="ffmpeg",
+                    label="FFmpeg + 硬件编码",
+                    status="ok" if ff.has_nvenc else "warn",
+                    detail=f"可用编码器: {enc_list}",
+                )
+            )
+        else:
+            items.append(
+                DoctorCheckItem(
+                    key="ffmpeg",
+                    label="FFmpeg + 硬件编码",
+                    status="offline",
+                    detail="未在 PATH 中找到 ffmpeg（本机若为开发机可正常离线编辑与预览）",
+                )
+            )
+
+        cs2_exe = Path(self.config.cs2.exe_path)
+        items.append(
+            DoctorCheckItem(
+                key="cs2",
+                label=f"CS2 客户端 ({self.config.cs2.region or '默认区服'})",
+                status="ok" if cs2_exe.exists() else "warn",
+                detail=(
+                    f"已就绪 · spec_mode={self.config.cs2.spec_mode} · "
+                    f"录完退出={'开' if self.config.cs2.quit_after_record else '关'}"
+                    if cs2_exe.exists()
+                    else f"未检测到 {cs2_exe}（请在 cutcut.toml 配置实际路径）"
+                ),
+            )
+        )
+
+        obs_open = False
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.35)
+            obs_open = sock.connect_ex((self.config.obs.host, self.config.obs.port)) == 0
+        if obs_open:
+            obs_client = OBSRecorderClient(self.config.obs)
+            try:
+                obs_client.connect()
+                rec_dir = obs_client.get_record_directory()
+                cursor_warns = obs_client.cursor_sources()
+                extra = (
+                    " · 录制时将自动关闭 cs2.exe 捕获光标"
+                    if any(t for _, _, t in cursor_warns)
+                    else ""
+                )
+                items.append(
+                    DoctorCheckItem(
+                        key="obs",
+                        label="OBS Studio WebSocket",
+                        status="ok",
+                        detail=f"已连接 {self.config.obs.host}:{self.config.obs.port} "
+                        f"(目录: {rec_dir}){extra}",
+                    )
+                )
+            except Exception as exc:
+                items.append(
+                    DoctorCheckItem(
+                        key="obs",
+                        label="OBS Studio WebSocket",
+                        status="warn",
+                        detail=f"端口开放但连接失败: {exc}",
+                    )
+                )
+            finally:
+                obs_client.close()
+        else:
+            items.append(
+                DoctorCheckItem(
+                    key="obs",
+                    label="OBS Studio WebSocket",
+                    status="offline",
+                    detail=(
+                        f"{self.config.obs.host}:{self.config.obs.port} "
+                        "未监听（请启动 OBS 并开启 WebSocket）"
+                    ),
+                )
+            )
+
+        runtimes = probe_director_runtimes(self.config.director)
+        avail = [f"{name} ({rt.mode})" for name, rt in runtimes.items() if rt is not None]
+        items.append(
+            DoctorCheckItem(
+                key="director",
+                label="AI 导演 CLI (Codex / AGY)",
+                status="ok" if avail else "warn",
+                detail=(
+                    f"已检测到: {', '.join(avail)} · 默认模式 {self.config.director.mode}"
+                    if avail
+                    else "未检测到 agy/codex CLI，可使用本地 rule 规则卡点或 manual 模式"
+                ),
+            )
+        )
+
+        ok_count = sum(1 for it in items if it.status == "ok")
+        return DoctorReportResponse(ok_count=ok_count, total_count=len(items), items=items)
