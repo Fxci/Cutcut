@@ -586,45 +586,63 @@ class MatchTimelineService:
         saved = plan.save_json(target)
         return saved, plan
 
-    def list_workspace_projects(self) -> list[WorkspaceProjectItem]:
-        """Discover existing `output/<name>` match and compilation workspaces."""
-        root = Path(self.config.workspace_dir)
-        if not root.exists() or not root.is_dir():
-            return []
+    def _find_director_plan_for_project(
+        self,
+        project_name: str,
+        project_dir: Path,
+    ) -> Path | None:
+        new_plan = self.config.director_plan_path(project_name)
+        if new_plan.exists():
+            return new_plan.resolve()
+        legacy_plan = project_dir / "director_plan.json"
+        if legacy_plan.exists():
+            return legacy_plan.resolve()
+        return None
 
+    def list_workspace_projects(self) -> list[WorkspaceProjectItem]:
+        """Discover match/compilation projects in `work/` and legacy `output/` subdirs."""
+        roots: list[Path] = []
+        for raw_root in (self.config.workspace_dir, self.config.output_dir):
+            p = Path(raw_root).resolve()
+            if p.exists() and p.is_dir() and p not in roots:
+                roots.append(p)
+
+        seen_names: set[str] = set()
         items: list[WorkspaceProjectItem] = []
-        for child in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-            if not child.is_dir():
-                continue
-            tl_file = child / "timeline.json"
-            if not tl_file.exists():
-                continue
-            try:
-                tl = TimelinePlan.load_json(tl_file)
-            except Exception:
-                continue
-            plan_file = child / "director_plan.json"
-            kind = (
-                "compilation"
-                if child.name.startswith("compilation_") or len(tl.source_demos) > 1
-                else "match"
-            )
-            recorded = sum(
-                1 for c in tl.clips if c.recorded_path and Path(c.recorded_path).exists()
-            )
-            items.append(
-                WorkspaceProjectItem(
-                    name=child.name,
-                    kind=kind,  # type: ignore[arg-type]
-                    map_name=tl.map_name,
-                    player_name=tl.target_players[0] if tl.target_players else "",
-                    timeline_path=str(tl_file.resolve()),
-                    director_plan_path=str(plan_file.resolve()) if plan_file.exists() else None,
-                    clip_count=len(tl.clips),
-                    selected_count=len(tl.selected_clips),
-                    recorded_count=recorded,
+        for root in roots:
+            for child in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+                if not child.is_dir() or child.name in seen_names:
+                    continue
+                tl_file = child / "timeline.json"
+                if not tl_file.exists():
+                    continue
+                try:
+                    tl = TimelinePlan.load_json(tl_file)
+                except Exception:
+                    continue
+                seen_names.add(child.name)
+                plan_file = self._find_director_plan_for_project(child.name, child)
+                kind = (
+                    "compilation"
+                    if child.name.startswith("compilation_") or len(tl.source_demos) > 1
+                    else "match"
                 )
-            )
+                recorded = sum(
+                    1 for c in tl.clips if c.recorded_path and Path(c.recorded_path).exists()
+                )
+                items.append(
+                    WorkspaceProjectItem(
+                        name=child.name,
+                        kind=kind,  # type: ignore[arg-type]
+                        map_name=tl.map_name,
+                        player_name=tl.target_players[0] if tl.target_players else "",
+                        timeline_path=str(tl_file.resolve()),
+                        director_plan_path=str(plan_file) if plan_file is not None else None,
+                        clip_count=len(tl.clips),
+                        selected_count=len(tl.selected_clips),
+                        recorded_count=recorded,
+                    )
+                )
         items.sort(key=lambda i: (0 if i.kind == "compilation" else 1, i.name.lower()))
         return items
 
@@ -661,31 +679,34 @@ class MatchTimelineService:
             if not plan_file.exists():
                 raise FileNotFoundError(f"未找到导演方案: {plan_file}")
             plan = DirectorPlan.load_json(plan_file)
-            candidate_tl = plan_file.parent / "timeline.json"
-            if candidate_tl.exists():
-                timeline_file = candidate_tl
-                timeline = TimelinePlan.load_json(timeline_file)
-            elif plan.timeline_path and Path(plan.timeline_path).exists():
-                timeline_file = Path(plan.timeline_path).resolve()
-                timeline = TimelinePlan.load_json(timeline_file)
-            else:
-                raise FileNotFoundError(f"未找到关联的 timeline.json: {candidate_tl}")
-            project_dir = plan_file.parent
+            project_stem = Path(plan.demo_path).stem
+            candidates = [
+                Path(plan.timeline_path) if plan.timeline_path else None,
+                self.config.project_work_dir(project_stem) / "timeline.json",
+                plan_file.parent / "timeline.json",
+            ]
+            timeline_file = next((p.resolve() for p in candidates if p and p.exists()), None)
+            if timeline_file is None:
+                ref = plan.timeline_path or plan_file.parent
+                raise FileNotFoundError(f"未找到关联的 timeline.json（参考路径: {ref}）")
+            timeline = TimelinePlan.load_json(timeline_file)
+            project_dir = timeline_file.parent
         else:
             inputs = timeline_paths or []
             if not inputs:
                 raise ValueError("请至少选择 1 个对局 timeline.json 或目录。")
             timeline, resolved = merge_timeline_plans(inputs)
             if len(resolved) > 1:
-                ws_root = Path(self.config.workspace_dir).resolve()
-                project_dir = ws_root / f"compilation_{len(resolved)}matches"
+                project_dir = self.config.project_work_dir(
+                    f"compilation_{len(resolved)}matches"
+                ).resolve()
                 project_dir.mkdir(parents=True, exist_ok=True)
                 timeline_file = timeline.save_json(project_dir / "timeline.json")
             else:
                 timeline_file = resolved[0]
                 project_dir = timeline_file.parent
-            candidate_plan = project_dir / "director_plan.json"
-            if candidate_plan.exists():
+            candidate_plan = self._find_director_plan_for_project(project_dir.name, project_dir)
+            if candidate_plan is not None:
                 with contextlib.suppress(Exception):
                     plan = DirectorPlan.load_json(candidate_plan)
                     plan_file = candidate_plan
@@ -701,11 +722,14 @@ class MatchTimelineService:
         )
 
         # Build safe relative thumbnail URLs scoped by project directory name
-        ws_root = Path(self.config.workspace_dir).resolve()
-        try:
-            rel_dir = project_dir.resolve().relative_to(ws_root).as_posix()
-        except ValueError:
-            rel_dir = project_dir.name
+        rel_dir = project_dir.name
+        for root_raw in (self.config.workspace_dir, self.config.output_dir):
+            root_path = Path(root_raw).resolve()
+            try:
+                rel_dir = project_dir.resolve().relative_to(root_path).as_posix()
+                break
+            except ValueError:
+                continue
 
         thumb_urls = {
             c.clip_id: (
@@ -726,17 +750,23 @@ class MatchTimelineService:
         )
 
     def resolve_clip_thumbnail(self, project_rel: str, clip_id: str) -> Path | None:
-        """Resolve or lazily generate a JPEG thumbnail for a clip inside `workspace_dir`."""
-        ws_root = Path(self.config.workspace_dir).resolve()
-        project_dir = (ws_root / project_rel).resolve()
-        try:
-            project_dir.relative_to(ws_root)
-        except ValueError:
+        """Resolve or lazily generate a JPEG thumbnail inside `work/` or legacy `output/`."""
+        project_dir: Path | None = None
+        for root_raw in (self.config.workspace_dir, self.config.output_dir):
+            root_path = Path(root_raw).resolve()
+            candidate = (root_path / project_rel).resolve()
+            try:
+                candidate.relative_to(root_path)
+            except ValueError:
+                continue
+            if (candidate / "timeline.json").exists():
+                project_dir = candidate
+                break
+
+        if project_dir is None:
             return None
 
         tl_file = project_dir / "timeline.json"
-        if not tl_file.exists():
-            return None
 
         cache_dir = project_dir / ".thumb_cache"
         safe_id = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in clip_id)

@@ -1279,7 +1279,11 @@ def test_align_plan_to_beats_click_track_and_produce_debug_cli(tmp_path: Path) -
     # and does NOT overwrite the original director_plan.json offset on disk.
     plan_file = plan.save_json(tmp_path / "director_plan.json")
     cfg_file = tmp_path / "cutcut.toml"
-    cfg_file.write_text('[render]\nencoder = "h264_nvenc"\n', encoding="utf-8")
+    cfg_file.write_text(
+        f'workspace_dir = "{tmp_path.as_posix()}/work"\n'
+        '[render]\nencoder = "h264_nvenc"\n',
+        encoding="utf-8",
+    )
     runner = CliRunner()
     res = runner.invoke(
         cli_module.app,

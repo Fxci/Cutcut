@@ -181,7 +181,7 @@ class PipelineJobManager:
             )
 
             work_dir = saved_path.parent
-            raw_dir = work_dir / "raw_clips"
+            raw_dir = self.config.clip_video_dir(match.demo_path)
 
             def _on_clip_progress(
                 idx: int,
@@ -212,7 +212,7 @@ class PipelineJobManager:
             final_path = (
                 Path(output_mp4)
                 if output_mp4
-                else work_dir / f"{Path(plan.demo_path).stem}_highlights.mp4"
+                else self.config.final_video_path(Path(plan.demo_path).stem, "_highlights.mp4")
             )
             self._update(
                 job_id,
@@ -391,10 +391,14 @@ class PipelineJobManager:
                             target_players=plan.target_players,
                             clips=sub_clips,
                         )
-                        sub_dir = Path(self.config.workspace_dir) / Path(src_demo).stem
-                        batches.append((sub_plan, sub_dir / "raw_clips", tl_path, sub_dir))
+                        sub_work_dir = self.config.project_work_dir(Path(src_demo).stem)
+                        batches.append(
+                            (sub_plan, self.config.clip_video_dir(src_demo), tl_path, sub_work_dir)
+                        )
                 else:
-                    batches.append((plan, tl_path.parent / "raw_clips", tl_path, None))
+                    batches.append(
+                        (plan, self.config.clip_video_dir(plan.demo_path), tl_path, None)
+                    )
 
             if not batches:
                 raise ValueError("当前没有已选中的高光片段可供录制。")
@@ -432,9 +436,20 @@ class PipelineJobManager:
                     updated.save_json(parent_tl)
                 else:
                     mapping = recorded_by_tl.setdefault(parent_tl, {})
+                    tick_map: dict[tuple[int, int], str] = {}
                     for c in updated.clips:
                         if c.recorded_path:
                             mapping[c.clip_id] = c.recorded_path
+                            tick_map[(c.start_tick, c.end_tick)] = c.recorded_path
+                    if _sub_dir is not None and tick_map:
+                        indiv_tl = _sub_dir / "timeline.json"
+                        if indiv_tl.exists():
+                            indiv_plan = TimelinePlan.load_json(indiv_tl)
+                            for ic in indiv_plan.clips:
+                                rec_p = tick_map.get((ic.start_tick, ic.end_tick))
+                                if rec_p:
+                                    ic.recorded_path = rec_p
+                            indiv_plan.save_json(indiv_tl)
                 last_tl = str(parent_tl)
 
             for parent_tl, mapping in recorded_by_tl.items():
@@ -496,8 +511,13 @@ class PipelineJobManager:
             self._update(job_id, status="running", stage="合并对局时间轴", progress=0.1)
             timeline, resolved = merge_timeline_plans(timeline_paths)
             is_multi = len(resolved) > 1
+            project_name = (
+                f"compilation_{len(resolved)}matches"
+                if is_multi
+                else Path(timeline.demo_path).stem
+            )
             work_dir = (
-                Path(self.config.workspace_dir).resolve() / f"compilation_{len(resolved)}matches"
+                self.config.project_work_dir(project_name).resolve()
                 if is_multi
                 else resolved[0].parent
             )
@@ -525,7 +545,7 @@ class PipelineJobManager:
                 timeout_sec=timeout_sec,
                 work_dir=work_dir,
             )
-            saved_plan = plan.save_json(work_dir / "director_plan.json")
+            saved_plan = plan.save_json(self.config.director_plan_path(project_name))
             self._update(
                 job_id,
                 status="completed",
@@ -603,20 +623,25 @@ class PipelineJobManager:
             # Native timeline direct render when no director_plan_path is given
             if not director_plan_path:
                 timeline, resolved = merge_timeline_plans(timeline_paths)
-                out_dir = (
-                    Path(self.config.workspace_dir).resolve()
-                    / f"compilation_{len(resolved)}matches"
-                    if len(resolved) > 1
+                is_multi = len(resolved) > 1
+                project_name = (
+                    f"compilation_{len(resolved)}matches"
+                    if is_multi
+                    else Path(timeline.demo_path).stem
+                )
+                stage_base = (
+                    self.config.project_work_dir(project_name).resolve()
+                    if is_multi
                     else resolved[0].parent
                 )
                 target = (
                     Path(output_mp4)
                     if output_mp4
-                    else out_dir / f"{Path(timeline.demo_path).stem}_highlights.mp4"
+                    else self.config.final_video_path(project_name, "_highlights.mp4")
                 )
                 composer = FFmpegComposer(render_cfg)
                 out_file, cmds = composer.compose(
-                    timeline, target, work_dir=out_dir / "trimmed", dry_run=dry_run
+                    timeline, target, work_dir=stage_base / "trimmed", dry_run=dry_run
                 )
                 self._update(
                     job_id,
@@ -639,7 +664,17 @@ class PipelineJobManager:
                 )
 
             fps = render_cfg.fps or 60
-            work_dir = plan_path.parent / "director_stage"
+            project_name = Path(plan.demo_path).stem
+            tl_parent = (
+                Path(plan.timeline_path).resolve().parent
+                if plan.timeline_path and Path(plan.timeline_path).exists()
+                else None
+            )
+            out_root = Path(self.config.output_dir).resolve()
+            if tl_parent is not None and tl_parent != out_root:
+                work_dir = tl_parent / "director_stage"
+            else:
+                work_dir = self.config.project_work_dir(project_name) / "director_stage"
             bgm_analysis = None
             if (snap_beats or beat_debug) and plan.bgm_path and plan.bgm_volume > 0.0:
                 bgm_file = Path(plan.bgm_path)
@@ -689,7 +724,7 @@ class PipelineJobManager:
             final_mp4 = (
                 Path(output_mp4)
                 if output_mp4
-                else plan_path.parent / f"{Path(plan.demo_path).stem}{suffix}"
+                else self.config.final_video_path(project_name, suffix)
             )
             self._update(
                 job_id,

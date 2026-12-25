@@ -123,12 +123,41 @@ class DirectorConfig(BaseModel):
 class CutcutConfig(BaseModel):
     """Root application configuration."""
 
-    workspace_dir: str = "output"
+    workspace_dir: str = "work"
+    video_dir: str = "video"
+    output_dir: str = "output"
     highlight: HighlightRulesConfig = Field(default_factory=HighlightRulesConfig)
     cs2: CS2Config = Field(default_factory=CS2Config)
     obs: OBSConfig = Field(default_factory=OBSConfig)
     render: RenderConfig = Field(default_factory=RenderConfig)
     director: DirectorConfig = Field(default_factory=DirectorConfig)
+
+    def model_post_init(self, context: object, /) -> None:
+        ws = Path(self.workspace_dir)
+        if "workspace_dir" in self.model_fields_set and ws.is_absolute():
+            if "video_dir" not in self.model_fields_set:
+                self.video_dir = str(ws.parent / "video")
+            if "output_dir" not in self.model_fields_set:
+                self.output_dir = str(ws.parent / "output")
+
+    def project_work_dir(self, project_name: str) -> Path:
+        """Intermediate workspace directory (`work/<project_name>`)."""
+        return Path(self.workspace_dir) / project_name
+
+    def clip_video_dir(self, demo_name: str) -> Path:
+        """OBS raw clip directory (`video/<demo_stem>`)."""
+        stem = Path(demo_name).stem
+        if stem.endswith(".dem"):
+            stem = stem[:-4]
+        return Path(self.video_dir) / stem
+
+    def director_plan_path(self, project_name: str) -> Path:
+        """Final AI Director plan path (`output/<project_name>_director_plan.json`)."""
+        return Path(self.output_dir) / f"{project_name}_director_plan.json"
+
+    def final_video_path(self, project_name: str, suffix: str = "_fragmovie.mp4") -> Path:
+        """Final rendered MP4 deliverable path (`output/<project_name><suffix>`)."""
+        return Path(self.output_dir) / f"{project_name}{suffix}"
 
     @classmethod
     def load(cls, path: str | Path | None = None) -> CutcutConfig:
@@ -148,8 +177,14 @@ class CutcutConfig(BaseModel):
         return cls.model_validate(raw)
 
 
-EXAMPLE_TOML = """# Cutcut v1 Configuration (CS2 .dem -> OBS -> FFmpeg NVENC)
-workspace_dir = "output"
+EXAMPLE_TOML = """# Cutcut Configuration (CS2 .dem -> OBS -> FFmpeg NVENC)
+# 三层目录分离：
+# - video_dir:     OBS 录制的原始高光片段 (video/<demo名>/*.mp4)
+# - workspace_dir: 中间工作文件 (work/<项目名>/timeline.json、联系表、stage/trimmed)
+# - output_dir:    最终交付物 (output/<项目名>_director_plan.json 与成品 .mp4)
+video_dir = "video"
+workspace_dir = "work"
+output_dir = "output"
 
 [highlight]
 # 单局至少多少杀才计入高光（默认 3K / 4K / ACE）
@@ -208,7 +243,7 @@ password = ""
 timeout_sec = 5.0
 post_stop_settle_sec = 1.0
 # 可选：指定 OBS 录制输出目录；留空则使用 OBS 当前默认目录
-# recording_dir = 'D:\\Play\\Cutcut\\output\\raw_clips'
+# recording_dir = 'D:\\Play\\Cutcut\\video'
 
 [render]
 ffmpeg_path = "ffmpeg"

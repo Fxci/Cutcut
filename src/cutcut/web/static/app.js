@@ -445,7 +445,7 @@
     const projects = boot.workspace_projects || [];
     const projEl = $("projectList");
     if (projects.length === 0) {
-      projEl.innerHTML = `<div class="empty-notice">output/ 目录下暂无已解析项目，请切换到「.dem 录像」解析新对局。</div>`;
+      projEl.innerHTML = `<div class="empty-notice">work/ 目录下暂无已解析项目，请切换到「.dem 录像」解析新对局。</div>`;
     } else {
       projEl.innerHTML = projects
         .map((p) => {
@@ -848,14 +848,15 @@
     $("cliPreview1").textContent = `uv run cutcut analyze ${demoArgs} -p "${player}"${fast2k}`;
 
     const tlPaths = getActiveTimelinePaths();
-    const tlArg = tlPaths.length ? tlPaths.map((p) => `"${p}"`).join(" ") : "output\\<项目>";
+    const tlArg = tlPaths.length ? tlPaths.map((p) => `"${p}"`).join(" ") : "work\\<项目>";
     const bgmFlag = state.bgmPath ? ` --bgm "${state.bgmPath}"` : "";
     $("cliPreview3").textContent =
       state.selectedStyle === "native"
         ? `uv run cutcut render ${tlArg}`
         : `uv run cutcut direct ${tlArg}${bgmFlag} --style ${state.selectedStyle} --provider ${state.provider} --mode ${state.mode} --timeout ${state.timeoutSec}`;
 
-    const planPath = state.workspace?.director_plan_path || "output\\<项目>\\director_plan.json";
+    const planPath =
+      state.workspace?.director_plan_path || "output\\<项目>_director_plan.json";
     if (state.selectedStyle === "native" || !state.workspace?.director_plan_path) {
       $("cliPreview4").textContent = `uv run cutcut render ${tlArg} --encoder ${state.encoder}`;
     } else {

@@ -337,7 +337,7 @@ def analyze_cmd(
     target_json = (
         out
         if out is not None
-        else Path(cfg.workspace_dir) / demo_path.stem / "timeline.json"
+        else cfg.project_work_dir(demo_path.stem) / "timeline.json"
     )
     saved = plan.save_json(target_json)
 
@@ -399,7 +399,7 @@ def record_cmd(
         console.print("[yellow]时间轴中没有已启用的高光片段，跳过录制。[/yellow]")
         raise typer.Exit(code=0)
 
-    raw_dir = output_dir if output_dir is not None else timeline_path.parent / "raw_clips"
+    raw_dir = output_dir if output_dir is not None else cfg.clip_video_dir(plan.demo_path)
 
     def _on_progress(idx: int, total: int, clip: HighlightClip, stage: str) -> None:
         console.print(f"  [{idx}/{total}] [cyan]{clip.title}[/cyan] -> [bold]{stage}[/bold]")
@@ -449,7 +449,7 @@ def merge_cmd(
     target = (
         out
         if out is not None
-        else Path(cfg.workspace_dir) / f"compilation_{len(resolved)}matches" / "timeline.json"
+        else cfg.project_work_dir(f"compilation_{len(resolved)}matches") / "timeline.json"
     )
     saved = merged.save_json(target)
     _render_timeline_table(merged)
@@ -506,17 +506,16 @@ def render_cmd(
         raise typer.Exit(code=1) from exc
 
     is_multi = len(resolved) > 1
-    default_dir = (
-        Path(cfg.workspace_dir) / f"compilation_{len(resolved)}matches"
-        if is_multi
-        else resolved[0].parent
+    project_name = (
+        f"compilation_{len(resolved)}matches" if is_multi else Path(plan.demo_path).stem
     )
+    work_dir = cfg.project_work_dir(project_name) if is_multi else resolved[0].parent
     final_mp4 = (
         out
         if out is not None
-        else default_dir / f"{Path(plan.demo_path).stem}_highlights.mp4"
+        else cfg.final_video_path(project_name, "_highlights.mp4")
     )
-    trim_dir = (out.parent if out is not None else default_dir) / "trimmed"
+    trim_dir = work_dir / "trimmed"
 
     composer = FFmpegComposer(render_cfg)
     try:
@@ -567,7 +566,7 @@ def run_cmd(
 ) -> None:
     """一键全流程：解析 .dem -> 驱动 CS2+OBS 录制 -> FFmpeg NVENC 导出原生集锦。"""
     cfg = _load_config(config)
-    work_dir = Path(cfg.workspace_dir) / demo_path.stem
+    work_dir = cfg.project_work_dir(demo_path.stem)
     timeline_path = work_dir / "timeline.json"
 
     console.rule("[bold cyan]阶段 1/3 · 解析 Demo 与高光检测[/bold cyan]")
@@ -591,7 +590,7 @@ def run_cmd(
     console.rule("[bold cyan]阶段 2/3 · CS2 + OBS 自动录制原片[/bold cyan]")
     record_cmd(
         timeline_path=timeline_path,
-        output_dir=work_dir / "raw_clips",
+        output_dir=cfg.clip_video_dir(demo_path.name),
         dry_run=dry_run,
         config=config,
     )
@@ -599,7 +598,7 @@ def run_cmd(
     console.rule("[bold cyan]阶段 3/3 · FFmpeg NVENC 裁剪与原生合成[/bold cyan]")
     render_cmd(
         timeline_paths=[timeline_path],
-        out=out or (work_dir / f"{demo_path.stem}_highlights.mp4"),
+        out=out or cfg.final_video_path(demo_path.stem, "_highlights.mp4"),
         encoder=None,
         crossfade=None,
         dry_run=dry_run,
@@ -1091,14 +1090,13 @@ def direct_cmd(
         raise typer.Exit(code=1) from exc
 
     is_multi = len(resolved) > 1
+    project_name = (
+        f"compilation_{len(resolved)}matches" if is_multi else Path(timeline.demo_path).stem
+    )
     work_dir = (
         out.parent
         if out is not None
-        else (
-            Path(cfg.workspace_dir) / f"compilation_{len(resolved)}matches"
-            if is_multi
-            else resolved[0].parent
-        )
+        else (cfg.project_work_dir(project_name) if is_multi else resolved[0].parent)
     )
     if is_multi:
         timeline.save_json(work_dir / "timeline.json")
@@ -1146,7 +1144,7 @@ def direct_cmd(
             console.print(f"[red]导演编排失败:[/red] {exc}")
             raise typer.Exit(code=1) from exc
 
-    target_json = out if out is not None else work_dir / "director_plan.json"
+    target_json = out if out is not None else cfg.director_plan_path(project_name)
     saved = plan.save_json(target_json)
 
     table = Table(title=f"AI Director 分镜方案 ({plan.provider} · 风格: {plan.style_name})")
@@ -1239,7 +1237,17 @@ def produce_cmd(
         plan.bgm_start_offset_sec = round(max(0.0, plan.bgm_start_offset_sec + bgm_shift), 3)
 
     fps = render_cfg.fps or 60
-    work_dir = director_plan_path.parent / "director_stage"
+    project_name = Path(plan.demo_path).stem
+    tl_parent = (
+        Path(plan.timeline_path).resolve().parent
+        if plan.timeline_path and Path(plan.timeline_path).exists()
+        else None
+    )
+    out_root = Path(cfg.output_dir).resolve()
+    if tl_parent is not None and tl_parent != out_root:
+        work_dir = tl_parent / "director_stage"
+    else:
+        work_dir = cfg.project_work_dir(project_name) / "director_stage"
     bgm_analysis = None
     if (snap_beats or beat_debug) and plan.bgm_path and plan.bgm_volume > 0.0:
         bgm_file = Path(plan.bgm_path)
@@ -1313,11 +1321,7 @@ def produce_cmd(
         )
 
     suffix = "_beat_debug.mp4" if beat_debug else "_fragmovie.mp4"
-    final_mp4 = (
-        out
-        if out is not None
-        else director_plan_path.parent / f"{Path(plan.demo_path).stem}{suffix}"
-    )
+    final_mp4 = out if out is not None else cfg.final_video_path(project_name, suffix)
 
     producer = DirectorProducer(render_cfg)
     try:

@@ -362,10 +362,15 @@ def test_studio_bootstrap_doctor_workspace_and_thumb_security(
     monkeypatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    ws_root = tmp_path / "out"
-    tl_path, plan_path = _seed_studio_project(ws_root)
+    # Seed a legacy project under `output/` while config points to 3-tier `work/` + `output/`
+    out_root = tmp_path / "output"
+    tl_path, plan_path = _seed_studio_project(out_root)
 
-    cfg = CutcutConfig(workspace_dir=str(ws_root))
+    cfg = CutcutConfig(
+        workspace_dir=str(tmp_path / "work"),
+        video_dir=str(tmp_path / "video"),
+        output_dir=str(out_root),
+    )
     cfg.director.styles_dir = str(tmp_path / "styles")
     app = create_app(cfg)
     client = TestClient(app)
@@ -466,12 +471,12 @@ def test_studio_async_jobs_analyze_record_direct_and_produce_dry_run(
         match.demo_path = str(path)
         return match
 
-    cfg = CutcutConfig(workspace_dir=str(tmp_path / "out"))
+    cfg = CutcutConfig(workspace_dir=str(tmp_path / "work"))
     cfg.director.styles_dir = str(tmp_path / "styles")
     svc = MatchTimelineService(cfg, parser_fn=fake_parser)
     client = TestClient(create_app(cfg, service=svc))
 
-    # 1. Batch analyze 2 demos -> creates merged compilation_2matches/timeline.json
+    # 1. Batch analyze 2 demos -> creates merged work/compilation_2matches/timeline.json
     j_analyze = client.post(
         "/api/jobs/analyze-batch",
         json={"demo_paths": [str(demo1), str(demo2)], "player": "Fxci"},
@@ -480,19 +485,21 @@ def test_studio_async_jobs_analyze_record_direct_and_produce_dry_run(
     assert st_analyze["status"] == "completed", st_analyze
     comp_tl = Path(st_analyze["timeline_path"])
     assert comp_tl.exists()
-    assert comp_tl.parent.name == "compilation_2matches"
+    assert comp_tl.parent == (tmp_path / "work" / "compilation_2matches").resolve()
 
-    # 2. Dry-run record on the merged compilation timeline expands into per-match dry-run scripts
+    # 2. Dry-run record writes OBS raw outputs under video/<demo>/ and syncs individual timelines
     j_rec = client.post(
         "/api/jobs/record",
         json={"timeline_paths": [str(comp_tl)], "quit_after_record": True, "dry_run": True},
     ).json()
     st_rec = _wait_job(client, j_rec["job_id"])
     assert st_rec["status"] == "completed", st_rec
-    assert (tmp_path / "out" / "match1" / "raw_clips" / "recording_dry_run.txt").exists()
-    assert (tmp_path / "out" / "match2" / "raw_clips" / "recording_dry_run.txt").exists()
+    assert (tmp_path / "video" / "match1" / "recording_dry_run.txt").exists()
+    assert (tmp_path / "video" / "match2" / "recording_dry_run.txt").exists()
+    m1_tl = TimelinePlan.load_json(tmp_path / "work" / "match1" / "timeline.json")
+    assert all(c.recorded_path for c in m1_tl.selected_clips)
 
-    # 3. Direct with rule provider & native style
+    # 3. Direct saves final director_plan under output/<project>_director_plan.json
     j_dir = client.post(
         "/api/jobs/direct",
         json={
@@ -506,8 +513,9 @@ def test_studio_async_jobs_analyze_record_direct_and_produce_dry_run(
     assert st_dir["status"] == "completed", st_dir
     plan_path = Path(st_dir["director_plan_path"])
     assert plan_path.exists()
+    assert plan_path == (tmp_path / "output" / "compilation_2matches_director_plan.json").resolve()
 
-    # 4. Dry-run produce on the generated director_plan.json
+    # 4. Dry-run produce targets output/<project>_fragmovie.mp4 and keeps staging out of output/
     j_prod = client.post(
         "/api/jobs/produce",
         json={
@@ -521,9 +529,12 @@ def test_studio_async_jobs_analyze_record_direct_and_produce_dry_run(
     ).json()
     st_prod = _wait_job(client, j_prod["job_id"])
     assert st_prod["status"] == "completed", st_prod
-    assert st_prod["final_output_path"] is not None
+    assert st_prod["final_output_path"] == str(
+        (tmp_path / "output" / "compilation_2matches_fragmovie.mp4").resolve()
+    )
+    assert not (tmp_path / "output" / "director_stage").exists()
 
-    # 5. Dry-run native render without director_plan_path
+    # 5. Dry-run native render targets output/<project>_highlights.mp4
     j_native = client.post(
         "/api/jobs/produce",
         json={
@@ -535,6 +546,9 @@ def test_studio_async_jobs_analyze_record_direct_and_produce_dry_run(
     ).json()
     st_native = _wait_job(client, j_native["job_id"])
     assert st_native["status"] == "completed", st_native
+    assert st_native["final_output_path"] == str(
+        (tmp_path / "output" / "compilation_2matches_highlights.mp4").resolve()
+    )
 
 
 def test_desktop_app_launcher_workdir_port_and_build_script(

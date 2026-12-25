@@ -12,6 +12,8 @@ build/
 # Local configs & outputs
 cutcut.toml
 output/
+work/
+video/
 /demo/
 /bgm/
 /references/
