@@ -172,6 +172,18 @@ class WorkspaceProjectItem(BaseModel):
     recorded_count: int = 0
 
 
+class SavedDirectorPlanItem(BaseModel):
+    """Discoverable saved `director_plan.json` under `output/` or `output/<subdir>/`."""
+
+    label: str
+    output_subdir: str | None = None
+    director_plan_path: str
+    timeline_path: str = ""
+    style_name: str = ""
+    bgm_name: str = ""
+    kept_count: int = 0
+
+
 class BgmFileItem(BaseModel):
     """Discoverable audio track inside `bgm/`."""
 
@@ -212,6 +224,7 @@ class StudioWorkspaceResponse(BaseModel):
     project_dir: str
     timeline_path: str
     director_plan_path: str | None = None
+    output_subdir: str | None = None
     timeline: TimelinePlan
     plan: DirectorPlan | None = None
     alignments: list[StudioBeatAlignmentItem] = Field(default_factory=list)
@@ -257,6 +270,7 @@ class DirectWorkspaceRequest(BaseModel):
     provider: Literal["agy", "codex", "manual", "rule"] = "codex"
     mode: Literal["deep", "fast"] = "deep"
     timeout_sec: int = Field(default=600, ge=15)
+    output_subdir: str | None = None
 
 
 class ProduceWorkspaceRequest(BaseModel):
@@ -269,6 +283,7 @@ class ProduceWorkspaceRequest(BaseModel):
     beat_debug: bool = False
     dry_run: bool = False
     output_mp4: str | None = None
+    output_subdir: str | None = None
 
 
 class StyleUseRequest(BaseModel):

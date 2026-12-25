@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from cutcut.composer.ffmpeg import FFmpegComposer
-from cutcut.config import CutcutConfig, HighlightRulesConfig
+from cutcut.config import CutcutConfig, HighlightRulesConfig, normalize_output_subdir
 from cutcut.demo.detector import detect_highlights
 from cutcut.director.audio import analyze_audio, synthesize_click_track_wav
 from cutcut.director.engine import extract_style_blueprint, generate_director_plan
@@ -485,7 +485,9 @@ class PipelineJobManager:
         provider: str = "codex",
         mode: str = "deep",
         timeout_sec: int = 600,
+        output_subdir: str | None = None,
     ) -> JobStatusResponse:
+        clean_subdir = normalize_output_subdir(output_subdir)
         return self._spawn(
             f"AI 导演编排 ({provider}/{mode})",
             self._run_direct_worker,
@@ -495,6 +497,7 @@ class PipelineJobManager:
             provider,
             mode,
             timeout_sec,
+            clean_subdir,
         )
 
     def _run_direct_worker(
@@ -506,6 +509,7 @@ class PipelineJobManager:
         provider: str,
         mode: str,
         timeout_sec: int,
+        output_subdir: str | None,
     ) -> None:
         try:
             self._update(job_id, status="running", stage="合并对局时间轴", progress=0.1)
@@ -545,7 +549,8 @@ class PipelineJobManager:
                 timeout_sec=timeout_sec,
                 work_dir=work_dir,
             )
-            saved_plan = plan.save_json(self.config.director_plan_path(project_name))
+            target_plan_path = self.config.director_plan_path(project_name, subdir=output_subdir)
+            saved_plan = plan.save_json(target_plan_path)
             self._update(
                 job_id,
                 status="completed",
@@ -577,7 +582,9 @@ class PipelineJobManager:
         beat_debug: bool = False,
         dry_run: bool = False,
         output_mp4: str | None = None,
+        output_subdir: str | None = None,
     ) -> JobStatusResponse:
+        clean_subdir = normalize_output_subdir(output_subdir)
         return self._spawn(
             "演练导出" if dry_run else ("节拍核验渲染" if beat_debug else "压制导出"),
             self._run_produce_worker,
@@ -590,6 +597,7 @@ class PipelineJobManager:
             beat_debug,
             dry_run,
             output_mp4,
+            clean_subdir,
         )
 
     def _run_produce_worker(
@@ -604,6 +612,7 @@ class PipelineJobManager:
         beat_debug: bool,
         dry_run: bool,
         output_mp4: str | None,
+        output_subdir: str | None,
     ) -> None:
         try:
             width, height, cq, crf, audio_br = _QUALITY_PRESETS.get(
@@ -637,7 +646,9 @@ class PipelineJobManager:
                 target = (
                     Path(output_mp4)
                     if output_mp4
-                    else self.config.final_video_path(project_name, "_highlights.mp4")
+                    else self.config.final_video_path(
+                        project_name, "_highlights.mp4", subdir=output_subdir
+                    )
                 )
                 composer = FFmpegComposer(render_cfg)
                 out_file, cmds = composer.compose(
@@ -665,16 +676,27 @@ class PipelineJobManager:
 
             fps = render_cfg.fps or 60
             project_name = Path(plan.demo_path).stem
+            out_root = Path(self.config.output_dir).resolve()
+            inferred_subdir = output_subdir
+            if (
+                inferred_subdir is None
+                and plan_path.parent != out_root
+                and plan_path.parent.parent == out_root
+            ):
+                inferred_subdir = plan_path.parent.name
+
             tl_parent = (
                 Path(plan.timeline_path).resolve().parent
                 if plan.timeline_path and Path(plan.timeline_path).exists()
                 else None
             )
-            out_root = Path(self.config.output_dir).resolve()
-            if tl_parent is not None and tl_parent != out_root:
-                work_dir = tl_parent / "director_stage"
+            stage_name = (
+                f"director_stage_{inferred_subdir}" if inferred_subdir else "director_stage"
+            )
+            if tl_parent is not None and tl_parent != out_root and tl_parent.parent != out_root:
+                work_dir = tl_parent / stage_name
             else:
-                work_dir = self.config.project_work_dir(project_name) / "director_stage"
+                work_dir = self.config.project_work_dir(project_name) / stage_name
             bgm_analysis = None
             if (snap_beats or beat_debug) and plan.bgm_path and plan.bgm_volume > 0.0:
                 bgm_file = Path(plan.bgm_path)
@@ -724,7 +746,7 @@ class PipelineJobManager:
             final_mp4 = (
                 Path(output_mp4)
                 if output_mp4
-                else self.config.final_video_path(project_name, suffix)
+                else self.config.final_video_path(project_name, suffix, subdir=inferred_subdir)
             )
             self._update(
                 job_id,

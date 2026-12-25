@@ -348,6 +348,25 @@
           <p id="directorSummary" class="module-lead director-summary">
             载入对局并选择风格与配乐后，可点击下方生成 AI 导演卡点方案。
           </p>
+          <div class="field-row">
+            <div>
+              <strong>结果存放目录名</strong>
+              <div class="field-desc mono">output\&lt;目录名&gt;\（留空存根目录）</div>
+            </div>
+            <input
+              id="outputSubdirInput"
+              class="input-ctrl mono field-narrow"
+              type="text"
+              placeholder="例如 movie01"
+            />
+          </div>
+          <div id="savedPlansRow" class="field-row hidden">
+            <div>
+              <strong>已保存方案</strong>
+              <div class="field-desc">一键切换不同 BGM 版本</div>
+            </div>
+            <select id="savedPlansSelect" class="select-ctrl mono field-narrow"></select>
+          </div>
           <div id="cliPreview3" class="cli-drawer"></div>
           <div class="action-col">
             <button id="runDirectBtn" class="btn-secondary" type="button">生成 / 重新运行 AI 导演方案</button>

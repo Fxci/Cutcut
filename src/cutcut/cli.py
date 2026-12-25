@@ -1238,16 +1238,21 @@ def produce_cmd(
 
     fps = render_cfg.fps or 60
     project_name = Path(plan.demo_path).stem
+    out_root = Path(cfg.output_dir).resolve()
+    plan_parent = director_plan_path.resolve().parent
+    inferred_subdir = (
+        plan_parent.name if plan_parent != out_root and plan_parent.parent == out_root else None
+    )
     tl_parent = (
         Path(plan.timeline_path).resolve().parent
         if plan.timeline_path and Path(plan.timeline_path).exists()
         else None
     )
-    out_root = Path(cfg.output_dir).resolve()
-    if tl_parent is not None and tl_parent != out_root:
-        work_dir = tl_parent / "director_stage"
+    stage_name = f"director_stage_{inferred_subdir}" if inferred_subdir else "director_stage"
+    if tl_parent is not None and tl_parent != out_root and tl_parent.parent != out_root:
+        work_dir = tl_parent / stage_name
     else:
-        work_dir = cfg.project_work_dir(project_name) / "director_stage"
+        work_dir = cfg.project_work_dir(project_name) / stage_name
     bgm_analysis = None
     if (snap_beats or beat_debug) and plan.bgm_path and plan.bgm_volume > 0.0:
         bgm_file = Path(plan.bgm_path)
@@ -1321,7 +1326,11 @@ def produce_cmd(
         )
 
     suffix = "_beat_debug.mp4" if beat_debug else "_fragmovie.mp4"
-    final_mp4 = out if out is not None else cfg.final_video_path(project_name, suffix)
+    final_mp4 = (
+        out
+        if out is not None
+        else cfg.final_video_path(project_name, suffix, subdir=inferred_subdir)
+    )
 
     producer = DirectorProducer(render_cfg)
     try:

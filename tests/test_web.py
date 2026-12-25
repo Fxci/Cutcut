@@ -550,6 +550,71 @@ def test_studio_async_jobs_analyze_record_direct_and_produce_dry_run(
         (tmp_path / "output" / "compilation_2matches_highlights.mp4").resolve()
     )
 
+    # 6. Output subdirectories isolate multiple BGM director plans & renders without overwriting
+    j_m1 = client.post(
+        "/api/jobs/direct",
+        json={
+            "timeline_paths": [str(comp_tl)],
+            "style_ref": "native",
+            "provider": "rule",
+            "mode": "fast",
+            "output_subdir": "movie01",
+        },
+    ).json()
+    st_m1 = _wait_job(client, j_m1["job_id"])
+    assert st_m1["status"] == "completed", st_m1
+    m1_plan = Path(st_m1["director_plan_path"])
+    assert m1_plan == (tmp_path / "output" / "movie01" / "director_plan.json").resolve()
+
+    j_m2 = client.post(
+        "/api/jobs/direct",
+        json={
+            "timeline_paths": [str(comp_tl)],
+            "style_ref": "native",
+            "provider": "rule",
+            "mode": "fast",
+            "output_subdir": "movie02",
+        },
+    ).json()
+    st_m2 = _wait_job(client, j_m2["job_id"])
+    assert st_m2["status"] == "completed", st_m2
+    m2_plan = Path(st_m2["director_plan_path"])
+    assert m2_plan == (tmp_path / "output" / "movie02" / "director_plan.json").resolve()
+    assert m1_plan.exists() and m2_plan.exists()
+
+    # Bootstrap lists both saved plans and load-workspace reports output_subdir
+    boot_after = client.get("/api/bootstrap").json()
+    subdirs = {sp["output_subdir"] for sp in boot_after["saved_plans"]}
+    assert {"movie01", "movie02"}.issubset(subdirs)
+
+    ws_m1 = client.post(
+        "/api/studio/load-workspace",
+        json={"director_plan_path": str(m1_plan)},
+    ).json()
+    assert ws_m1["output_subdir"] == "movie01"
+
+    # Producing movie01 automatically places MP4 inside output/movie01/
+    j_m1_prod = client.post(
+        "/api/jobs/produce",
+        json={"director_plan_path": str(m1_plan), "dry_run": True},
+    ).json()
+    st_m1_prod = _wait_job(client, j_m1_prod["job_id"])
+    assert st_m1_prod["status"] == "completed", st_m1_prod
+    assert st_m1_prod["final_output_path"] == str(
+        (tmp_path / "output" / "movie01" / "compilation_2matches_fragmovie.mp4").resolve()
+    )
+
+    # Path traversal in output_subdir must be rejected with HTTP 400
+    bad_dir = client.post(
+        "/api/jobs/direct",
+        json={
+            "timeline_paths": [str(comp_tl)],
+            "provider": "rule",
+            "output_subdir": "../evil",
+        },
+    )
+    assert bad_dir.status_code == 400
+
 
 def test_desktop_app_launcher_workdir_port_and_build_script(
     tmp_path: Path,

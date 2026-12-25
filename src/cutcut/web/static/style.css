@@ -761,7 +761,7 @@ textarea {
 }
 
 .director-summary {
-  max-height: 87px;
+  max-height: 66px;
   overflow-y: auto;
   padding-right: 4px;
   line-height: 1.55;

@@ -40,6 +40,7 @@ from cutcut.web.schemas import (
     PlayerSummary,
     PlayerTimelineResponse,
     RoundTimeline,
+    SavedDirectorPlanItem,
     StudioBeatAlignmentItem,
     StudioWorkspaceResponse,
     TimelineEvent,
@@ -646,6 +647,48 @@ class MatchTimelineService:
         items.sort(key=lambda i: (0 if i.kind == "compilation" else 1, i.name.lower()))
         return items
 
+    def list_saved_plans(self) -> list[SavedDirectorPlanItem]:
+        """Discover saved DirectorPlan files in `output/` and `output/<subdir>/`."""
+        out_root = Path(self.config.output_dir).resolve()
+        if not out_root.exists() or not out_root.is_dir():
+            return []
+
+        candidates: list[tuple[str | None, Path]] = []
+        for child in sorted(out_root.iterdir(), key=lambda p: p.name.lower()):
+            if child.is_file() and child.name.endswith("director_plan.json"):
+                candidates.append((None, child))
+            elif child.is_dir():
+                sub_names = [
+                    "director_plan.json",
+                    *sorted(p.name for p in child.glob("*_director_plan.json")),
+                ]
+                for fname in sub_names:
+                    fp = child / fname
+                    if fp.is_file():
+                        candidates.append((child.name, fp))
+                        break
+
+        items: list[SavedDirectorPlanItem] = []
+        for subdir, fp in candidates:
+            try:
+                plan = DirectorPlan.load_json(fp)
+            except Exception:
+                continue
+            bgm_name = Path(plan.bgm_path).name if plan.bgm_path else "无BGM"
+            base_label = f"output/{subdir}" if subdir else f"output/{fp.stem}"
+            items.append(
+                SavedDirectorPlanItem(
+                    label=f"{base_label} · {bgm_name}",
+                    output_subdir=subdir,
+                    director_plan_path=str(fp.resolve()),
+                    timeline_path=plan.timeline_path,
+                    style_name=plan.style_name,
+                    bgm_name=bgm_name,
+                    kept_count=len(plan.active_clips),
+                )
+            )
+        return items
+
     def list_bgm_files(self) -> list[BgmFileItem]:
         """Discover local BGM audio files inside `bgm/`."""
         bgm_dir = Path("bgm")
@@ -738,10 +781,18 @@ class MatchTimelineService:
             for c in timeline.clips
         }
 
+        output_subdir: str | None = None
+        if plan_file is not None:
+            out_root = Path(self.config.output_dir).resolve()
+            plan_parent = plan_file.resolve().parent
+            if plan_parent != out_root and plan_parent.parent == out_root:
+                output_subdir = plan_parent.name
+
         return StudioWorkspaceResponse(
             project_dir=str(project_dir.resolve()),
             timeline_path=str(timeline_file.resolve()),
             director_plan_path=str(plan_file.resolve()) if plan_file is not None else None,
+            output_subdir=output_subdir,
             timeline=timeline,
             plan=plan,
             alignments=alignments,

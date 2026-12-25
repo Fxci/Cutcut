@@ -100,6 +100,7 @@ def create_app(
     def bootstrap() -> dict[str, Any]:
         demos = svc.list_local_demos()
         projects = svc.list_workspace_projects()
+        saved_plans = svc.list_saved_plans()
         bgms = svc.list_bgm_files()
         styles = list_styles(cfg.director.styles_dir)
         return {
@@ -107,6 +108,7 @@ def create_app(
             "initial_player": initial_player,
             "demos": [d.model_dump() for d in demos],
             "workspace_projects": [p.model_dump() for p in projects],
+            "saved_plans": [sp.model_dump() for sp in saved_plans],
             "bgm_files": [b.model_dump() for b in bgms],
             "styles": [s.model_dump() for s in styles],
             "default_rules": cfg.highlight.model_dump(),
@@ -199,28 +201,36 @@ def create_app(
 
     @app.post("/api/jobs/direct", response_model=JobStatusResponse)
     def start_direct_job(req: DirectWorkspaceRequest) -> JobStatusResponse:
-        return jobs.start_direct_job(
-            timeline_paths=req.timeline_paths,
-            bgm_path=req.bgm_path,
-            style_ref=req.style_ref,
-            provider=req.provider,
-            mode=req.mode,
-            timeout_sec=req.timeout_sec,
-        )
+        try:
+            return jobs.start_direct_job(
+                timeline_paths=req.timeline_paths,
+                bgm_path=req.bgm_path,
+                style_ref=req.style_ref,
+                provider=req.provider,
+                mode=req.mode,
+                timeout_sec=req.timeout_sec,
+                output_subdir=req.output_subdir,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/jobs/produce", response_model=JobStatusResponse)
     def start_produce_job(req: ProduceWorkspaceRequest) -> JobStatusResponse:
-        return jobs.start_produce_job(
-            director_plan_path=req.director_plan_path,
-            timeline_paths=req.timeline_paths,
-            quality_preset=req.quality_preset,
-            encoder=req.encoder,
-            snap_beats=req.snap_beats,
-            bgm_shift_sec=req.bgm_shift_sec,
-            beat_debug=req.beat_debug,
-            dry_run=req.dry_run,
-            output_mp4=req.output_mp4,
-        )
+        try:
+            return jobs.start_produce_job(
+                director_plan_path=req.director_plan_path,
+                timeline_paths=req.timeline_paths,
+                quality_preset=req.quality_preset,
+                encoder=req.encoder,
+                snap_beats=req.snap_beats,
+                bgm_shift_sec=req.bgm_shift_sec,
+                beat_debug=req.beat_debug,
+                dry_run=req.dry_run,
+                output_mp4=req.output_mp4,
+                output_subdir=req.output_subdir,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/jobs/style-import", response_model=JobStatusResponse)
     def start_style_import(req: StyleImportRequest) -> JobStatusResponse:

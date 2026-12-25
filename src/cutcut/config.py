@@ -2,11 +2,29 @@
 
 from __future__ import annotations
 
+import re
 import tomllib
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
+
+_OUTPUT_SUBDIR_RE = re.compile(r"^[A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9_\-\u4e00-\u9fff]{0,63}$")
+
+
+def normalize_output_subdir(name: str | None) -> str | None:
+    """Validate an optional output subdirectory name (e.g. `movie01`), blocking traversal."""
+    if name is None:
+        return None
+    cleaned = name.strip()
+    if not cleaned:
+        return None
+    if not _OUTPUT_SUBDIR_RE.match(cleaned):
+        raise ValueError(
+            f"无效的输出目录名 `{name}`：仅支持中英文、数字、下划线或短横线，"
+            "不能包含路径分隔符或 `..`。"
+        )
+    return cleaned
 
 
 class HighlightRulesConfig(BaseModel):
@@ -151,12 +169,29 @@ class CutcutConfig(BaseModel):
             stem = stem[:-4]
         return Path(self.video_dir) / stem
 
-    def director_plan_path(self, project_name: str) -> Path:
-        """Final AI Director plan path (`output/<project_name>_director_plan.json`)."""
+    def director_plan_path(
+        self,
+        project_name: str,
+        *,
+        subdir: str | None = None,
+    ) -> Path:
+        """Final AI Director plan path under `output/` or `output/<subdir>/`."""
+        clean_sub = normalize_output_subdir(subdir)
+        if clean_sub:
+            return Path(self.output_dir) / clean_sub / "director_plan.json"
         return Path(self.output_dir) / f"{project_name}_director_plan.json"
 
-    def final_video_path(self, project_name: str, suffix: str = "_fragmovie.mp4") -> Path:
-        """Final rendered MP4 deliverable path (`output/<project_name><suffix>`)."""
+    def final_video_path(
+        self,
+        project_name: str,
+        suffix: str = "_fragmovie.mp4",
+        *,
+        subdir: str | None = None,
+    ) -> Path:
+        """Final rendered MP4 deliverable path under `output/` or `output/<subdir>/`."""
+        clean_sub = normalize_output_subdir(subdir)
+        if clean_sub:
+            return Path(self.output_dir) / clean_sub / f"{project_name}{suffix}"
         return Path(self.output_dir) / f"{project_name}{suffix}"
 
     @classmethod

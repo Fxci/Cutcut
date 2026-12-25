@@ -17,6 +17,7 @@
     selectedStyle: "native",
     defaultStyle: "native",
     bgmPath: "",
+    outputSubdir: "",
     provider: "codex",
     mode: "deep",
     timeoutSec: 600,
@@ -862,13 +863,16 @@
     const tlPaths = getActiveTimelinePaths();
     const tlArg = tlPaths.length ? tlPaths.map((p) => `"${p}"`).join(" ") : "work\\<项目>";
     const bgmFlag = state.bgmPath ? ` --bgm "${state.bgmPath}"` : "";
+    const outSub = state.outputSubdir.trim();
+    const outDirFlag = outSub ? ` -o "output\\${outSub}\\director_plan.json"` : "";
     $("cliPreview3").textContent =
       state.selectedStyle === "native"
         ? `uv run cutcut render ${tlArg}`
-        : `uv run cutcut direct ${tlArg}${bgmFlag} --style ${state.selectedStyle} --provider ${state.provider} --mode ${state.mode} --timeout ${state.timeoutSec}`;
+        : `uv run cutcut direct ${tlArg}${bgmFlag} --style ${state.selectedStyle} --provider ${state.provider} --mode ${state.mode} --timeout ${state.timeoutSec}${outDirFlag}`;
 
     const planPath =
-      state.workspace?.director_plan_path || "output\\<项目>_director_plan.json";
+      state.workspace?.director_plan_path ||
+      (outSub ? `output\\${outSub}\\director_plan.json` : "output\\<项目>_director_plan.json");
     if (state.selectedStyle === "native" || !state.workspace?.director_plan_path) {
       $("cliPreview4").textContent = `uv run cutcut render ${tlArg} --encoder ${state.encoder}`;
     } else {
@@ -1016,6 +1020,25 @@
     };
   }
 
+  function renderSavedPlansSelect() {
+    const saved = state.bootstrap?.saved_plans || [];
+    const row = $("savedPlansRow");
+    const sel = $("savedPlansSelect");
+    if (!row || !sel) return;
+    if (saved.length === 0) {
+      row.classList.add("hidden");
+      return;
+    }
+    row.classList.remove("hidden");
+    const curPath = state.workspace?.director_plan_path || "";
+    const opts = [`<option value="">选择已有方案...</option>`];
+    saved.forEach((sp) => {
+      opts.push(`<option value="${esc(sp.director_plan_path)}">${esc(sp.label)}</option>`);
+    });
+    sel.innerHTML = opts.join("");
+    sel.value = saved.some((sp) => sp.director_plan_path === curPath) ? curPath : "";
+  }
+
   /* ============================================================
    * Workspace Loading & Bootstrap
    * ============================================================ */
@@ -1032,8 +1055,14 @@
     state.activeClipId = null;
 
     const projectName = ws.project_dir.split(/[\\/]/).filter(Boolean).pop() || "workspace";
-    $("workspaceBadge").textContent = projectName;
-    $("workspaceBadge").title = ws.project_dir;
+    const badgeName = ws.output_subdir ? `${projectName} / ${ws.output_subdir}` : projectName;
+    $("workspaceBadge").textContent = badgeName;
+    $("workspaceBadge").title = ws.director_plan_path || ws.project_dir;
+
+    if (ws.output_subdir !== undefined) {
+      state.outputSubdir = ws.output_subdir || "";
+      $("outputSubdirInput").value = state.outputSubdir;
+    }
 
     if (ws.timeline?.target_players?.length && !$("playerInput").value.trim()) {
       $("playerInput").value = ws.timeline.target_players[0];
@@ -1056,6 +1085,7 @@
     renderStep1();
     renderStyles();
     renderBgmSelect();
+    renderSavedPlansSelect();
     renderClipGallery();
     renderMonitor();
     renderSequencer();
@@ -1109,6 +1139,7 @@
     renderStep1();
     renderStyles();
     renderBgmSelect();
+    renderSavedPlansSelect();
     updateCliPreviews();
     return boot;
   }
@@ -1342,6 +1373,21 @@
       updateCliPreviews();
     });
 
+    $("outputSubdirInput").addEventListener("input", (ev) => {
+      state.outputSubdir = ev.target.value.trim();
+      updateCliPreviews();
+    });
+
+    $("savedPlansSelect").addEventListener("change", async (ev) => {
+      const targetPlan = ev.target.value;
+      if (!targetPlan) return;
+      try {
+        await loadWorkspace({ directorPlanPath: targetPlan });
+      } catch (err) {
+        showErrorBanner(`切换已存方案失败：${err.message}`);
+      }
+    });
+
     $("runDirectBtn").addEventListener("click", async () => {
       const tlPaths = getActiveTimelinePaths();
       if (tlPaths.length === 0) {
@@ -1358,6 +1404,7 @@
             provider: state.provider,
             mode: state.mode,
             timeout_sec: state.timeoutSec,
+            output_subdir: state.outputSubdir || null,
           }),
         });
         watchJob(job, {
@@ -1414,6 +1461,7 @@
             bgm_shift_sec: state.bgmShiftMs / 1000,
             beat_debug: state.beatDebug,
             dry_run: $("produceDryRunCheck").checked,
+            output_subdir: state.outputSubdir || null,
           }),
         });
         watchJob(job, { mirrorExport: true });
