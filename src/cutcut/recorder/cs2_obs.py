@@ -21,6 +21,12 @@ logger = logging.getLogger(__name__)
 
 STAGED_DEMO_NAME = "_cutcut_active.dem"
 STEAMID64_BASE = 76561197960265728
+DEFAULT_RELOCATE_TIMEOUT_SEC = 10.0
+DEFAULT_RELOCATE_POLL_SEC = 0.2
+
+
+def _clip_filename_stem(index: int) -> str:
+    return f"clip{index:02d}"
 
 
 def _is_port_open(host: str, port: int, timeout: float = 0.5) -> bool:
@@ -230,15 +236,17 @@ class CS2OBSRecorder(RecorderBackend):
         *,
         dry_run: bool = False,
     ) -> TimelinePlan:
-        selected = plan.selected_clips
+        indexed_selected = [
+            (pos, clip) for pos, clip in enumerate(plan.clips, start=1) if clip.selected
+        ]
         out_dir = Path(output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        if not selected:
+        if not indexed_selected:
             return plan
 
         if dry_run:
-            return self._dry_run(plan, selected, out_dir)
+            return self._dry_run(plan, indexed_selected, out_dir)
 
         demo_path = Path(plan.demo_path)
         if not demo_path.exists():
@@ -272,8 +280,8 @@ class CS2OBSRecorder(RecorderBackend):
                     self._wait_for_demo_loaded(netcon, demo_play_arg)
                 time.sleep(0.05)
 
-            total = len(selected)
-            for idx, clip in enumerate(selected, start=1):
+            total = len(indexed_selected)
+            for idx, (clip_pos, clip) in enumerate(indexed_selected, start=1):
                 self._notify(idx, total, clip, "seeking")
                 seek_tick, _ = self.build_clip_commands(clip, plan.tickrate)
                 pov_cmds = self.build_pov_commands(clip)
@@ -327,7 +335,9 @@ class CS2OBSRecorder(RecorderBackend):
                 finally:
                     raw_path = obs.stop_record()
 
-                clip.recorded_path = self._relocate_recording(raw_path, out_dir, clip.clip_id)
+                clip.recorded_path = self._relocate_recording(
+                    raw_path, out_dir, _clip_filename_stem(clip_pos)
+                )
                 clip.trim_start_sec = round(
                     max(0.0, (clip.start_tick - actual_start_tick) / max(plan.tickrate, 1.0)),
                     3,
@@ -358,7 +368,7 @@ class CS2OBSRecorder(RecorderBackend):
     def _dry_run(
         self,
         plan: TimelinePlan,
-        selected: list[HighlightClip],
+        indexed_selected: list[tuple[int, HighlightClip]],
         out_dir: Path,
     ) -> TimelinePlan:
         """Simulate recording without CS2/OBS, writing a human-readable script."""
@@ -374,11 +384,12 @@ class CS2OBSRecorder(RecorderBackend):
             lines.append(f"CS2> {cmd}")
         lines.append("")
 
-        for idx, clip in enumerate(selected, start=1):
+        total = len(indexed_selected)
+        for idx, (clip_pos, clip) in enumerate(indexed_selected, start=1):
             seek_tick, clip_cmds = self.build_clip_commands(clip, plan.tickrate)
             trim_sec = round(max(0.0, (clip.start_tick - seek_tick) / max(plan.tickrate, 1.0)), 3)
             lines.append(
-                f"## Clip {idx}/{len(selected)}: {clip.title} "
+                f"## Clip {idx}/{total}: {clip.title} "
                 f"(ticks {clip.start_tick}..{clip.end_tick}, {clip.duration_sec}s)"
             )
             for cmd in clip_cmds:
@@ -390,9 +401,9 @@ class CS2OBSRecorder(RecorderBackend):
             lines.append("OBS> StopRecord")
             lines.append("")
 
-            clip.recorded_path = str(out_dir / f"{clip.clip_id}.mp4")
+            clip.recorded_path = str(out_dir / f"{_clip_filename_stem(clip_pos)}.mp4")
             clip.trim_start_sec = trim_sec
-            self._notify(idx, len(selected), clip, "dry-run")
+            self._notify(idx, total, clip, "dry-run")
 
         if self.cs2_config.quit_after_record:
             lines.append("CS2> quit")
@@ -400,26 +411,63 @@ class CS2OBSRecorder(RecorderBackend):
         script_path.write_text("\n".join(lines), encoding="utf-8")
         return plan
 
-    def _relocate_recording(self, raw_path: str, out_dir: Path, clip_id: str) -> str:
+    def _relocate_recording(
+        self,
+        raw_path: str,
+        out_dir: Path,
+        target_stem: str,
+        *,
+        timeout_sec: float = DEFAULT_RELOCATE_TIMEOUT_SEC,
+        poll_interval_sec: float = DEFAULT_RELOCATE_POLL_SEC,
+    ) -> str:
         if not raw_path:
-            return str(out_dir / f"{clip_id}.mp4")
+            return str(out_dir / f"{target_stem}.mp4")
         src = Path(raw_path)
         if not src.exists():
             return raw_path
-        dest = out_dir / f"{clip_id}{src.suffix or '.mp4'}"
+        dest = out_dir / f"{target_stem}{src.suffix or '.mp4'}"
         if src.resolve() == dest.resolve():
             return str(dest)
-        try:
-            # OBS may still hold a hybrid MP4 open. Use replace() (not shutil.move)
-            # so Windows re-records overwrite existing clip_id.mp4 cleanly while
-            # failing safely if OBS still locks the source file.
-            if src.resolve().anchor == dest.resolve().anchor:
-                src.replace(dest)
-            else:
-                shutil.move(str(src), str(dest))
-            return str(dest)
-        except OSError:
-            return str(src)
+
+        # OBS hybrid MP4 finalization often keeps the file locked briefly after StopRecord.
+        # Retry until the handle closes so re-records reliably overwrite clipNN.mp4.
+        same_anchor = src.resolve().anchor == dest.resolve().anchor
+        deadline = time.monotonic() + max(0.0, timeout_sec)
+        last_err: OSError | None = None
+        while True:
+            try:
+                if same_anchor:
+                    src.replace(dest)
+                else:
+                    # Atomic same-drive rename verifies OBS closed src before copying across drives.
+                    staged = src.with_name(f".{src.name}.cutcut_moving")
+                    src.replace(staged)
+                    tmp_dest = dest.with_name(f".{dest.name}.part")
+                    try:
+                        shutil.copy2(staged, tmp_dest)
+                        tmp_dest.replace(dest)
+                    except OSError:
+                        with contextlib.suppress(OSError):
+                            tmp_dest.unlink()
+                        with contextlib.suppress(OSError):
+                            staged.replace(src)
+                        raise
+                    staged.unlink()
+                return str(dest)
+            except OSError as exc:
+                last_err = exc
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(max(poll_interval_sec, 0.01), remaining))
+
+        logger.warning(
+            "无法将录屏重命名为 %s（%s），保留原路径: %s",
+            dest,
+            last_err,
+            src,
+        )
+        return str(src)
 
     def _notify(self, index: int, total: int, clip: HighlightClip, stage: str) -> None:
         if self._on_clip_progress is not None:

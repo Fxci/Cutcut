@@ -498,6 +498,9 @@ def test_studio_async_jobs_analyze_record_direct_and_produce_dry_run(
     assert (tmp_path / "video" / "match2" / "recording_dry_run.txt").exists()
     m1_tl = TimelinePlan.load_json(tmp_path / "work" / "match1" / "timeline.json")
     assert all(c.recorded_path for c in m1_tl.selected_clips)
+    assert [Path(c.recorded_path or "").name for c in m1_tl.selected_clips] == [
+        f"clip{i:02d}.mp4" for i in range(1, len(m1_tl.selected_clips) + 1)
+    ]
 
     # 3. Direct saves final director_plan under output/<project>_director_plan.json
     j_dir = client.post(

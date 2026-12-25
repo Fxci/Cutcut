@@ -246,21 +246,63 @@ def test_busy_obs_leaves_cs2_alone(tmp_path: Path) -> None:
     assert obs.recording
 
 
-def test_open_obs_file_keeps_original_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_open_obs_file_retries_lock_and_falls_back_on_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     source = tmp_path / "timestamp.mp4"
     source.write_bytes(b"in progress")
     recorder = CS2OBSRecorder(CS2Config(), OBSConfig())
-    with monkeypatch.context() as mp:
-        mp.setattr(Path, "replace", Mock(side_effect=PermissionError))
-        assert recorder._relocate_recording(str(source), tmp_path, "r05") == str(source)
-    assert not (tmp_path / "r05.mp4").exists()
 
-    # Re-record onto an existing clip_id.mp4 replaces it cleanly on Windows
-    existing = tmp_path / "r05.mp4"
+    # Persistent lock eventually falls back to the original OBS path without losing the file
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "replace", Mock(side_effect=PermissionError("locked")))
+        assert (
+            recorder._relocate_recording(
+                str(source), tmp_path, "clip01", timeout_sec=0.04, poll_interval_sec=0.01
+            )
+            == str(source)
+        )
+    assert not (tmp_path / "clip01.mp4").exists()
+
+    # Transient OBS finalization lock succeeds once the handle closes, overwriting old clip01.mp4
+    existing = tmp_path / "clip01.mp4"
     existing.write_bytes(b"old")
-    assert recorder._relocate_recording(str(source), tmp_path, "r05") == str(existing)
+    real_replace = Path.replace
+    attempts = {"n": 0}
+
+    def flaky_replace(self: Path, target: Path) -> Path:
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise PermissionError("WinError 32")
+        return real_replace(self, target)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "replace", flaky_replace)
+        assert (
+            recorder._relocate_recording(
+                str(source), tmp_path, "clip01", timeout_sec=1.0, poll_interval_sec=0.01
+            )
+            == str(existing)
+        )
+    assert attempts["n"] == 3
     assert existing.read_bytes() == b"in progress"
     assert not source.exists()
+
+
+def test_obs_stop_record_waits_for_output_inactive(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = Mock()
+    client.stop_record.return_value = SimpleNamespace(output_path="D:/video/2026-12-25.mp4")
+    client.get_record_status.side_effect = [
+        SimpleNamespace(output_active=True),
+        SimpleNamespace(output_active=True),
+        SimpleNamespace(output_active=False),
+    ]
+    obs = OBSRecorderClient(OBSConfig(post_stop_settle_sec=0.0))
+    obs._client = client
+    monkeypatch.setattr("cutcut.recorder.obs.time.sleep", lambda _: None)
+
+    assert obs.stop_record() == "D:/video/2026-12-25.mp4"
+    assert client.get_record_status.call_count == 3
 
 
 def test_wait_for_seek_and_tick_forward_demo_name() -> None:
@@ -370,11 +412,11 @@ def test_cs2_obs_recorder_end_to_end_with_mock_netcon(tmp_path: Path) -> None:
     assert not (csgo_dir / "_cutcut_active.dem").exists()
     assert fake_sock.closed is True
 
-    # Verify both clips recorded and relocated
-    for clip in updated.clips:
+    # Verify both clips recorded and relocated as clip01.mp4, clip02.mp4
+    for idx, clip in enumerate(updated.clips, start=1):
         assert clip.recorded_path is not None
         assert Path(clip.recorded_path).exists()
-        assert Path(clip.recorded_path).name == f"{clip.clip_id}.mp4"
+        assert Path(clip.recorded_path).name == f"clip{idx:02d}.mp4"
         assert clip.trim_start_sec >= 0.0
 
     # Verify CS2 setup & Source 2 POV lock command sequence
@@ -457,3 +499,15 @@ def test_cs2_obs_recorder_dry_run_creates_script(tmp_path: Path) -> None:
     recorder.record_plan(plan, out_dir, dry_run=True)
     assert "CS2> quit" not in script.read_text(encoding="utf-8")
     assert all(c.recorded_path is not None for c in updated.selected_clips)
+    assert [Path(c.recorded_path or "").name for c in updated.selected_clips] == [
+        f"clip{i:02d}.mp4" for i in range(1, len(updated.selected_clips) + 1)
+    ]
+
+    # Partial re-record keeps the clip's 1-based slot name so clip01.mp4 is never overwritten
+    plan_partial = detect_highlights(match, players_filter=["Fxci"])
+    plan_partial.clips = plan_partial.clips[:2]
+    plan_partial.clips[0].selected = False
+    plan_partial.clips[1].selected = True
+    partial_updated = recorder.record_plan(plan_partial, out_dir, dry_run=True)
+    assert partial_updated.clips[0].recorded_path is None
+    assert Path(partial_updated.clips[1].recorded_path or "").name == "clip02.mp4"

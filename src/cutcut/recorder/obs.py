@@ -125,6 +125,9 @@ class OBSRecorderClient:
         client = self._require_client()
         resp = client.stop_record()
         output_path = str(getattr(resp, "output_path", ""))
+        deadline = time.monotonic() + max(5.0, self.config.timeout_sec)
+        while time.monotonic() < deadline and self.is_recording():
+            time.sleep(0.2)
         if self.config.post_stop_settle_sec > 0:
             time.sleep(self.config.post_stop_settle_sec)
         return output_path

@@ -396,12 +396,13 @@ class PipelineJobManager:
                 plan = TimelinePlan.load_json(tl_path)
                 if len(plan.source_demos) > 1:
                     for m_idx, src_demo in enumerate(plan.source_demos, start=1):
+                        # Keep unselected clips in sub_plan so clipNN.mp4 slot indices stay stable.
                         sub_clips = [
                             c.model_copy(deep=True)
-                            for c in plan.selected_clips
+                            for c in plan.clips
                             if c.source_match_index == m_idx
                         ]
-                        if not sub_clips:
+                        if not any(c.selected for c in sub_clips):
                             continue
                         sub_map = (
                             plan.source_maps[m_idx - 1]
@@ -430,7 +431,7 @@ class PipelineJobManager:
 
             total_batches = len(batches)
             last_tl = str(Path(timeline_paths[0]).resolve())
-            recorded_by_tl: dict[Path, dict[str, str]] = {}
+            recorded_by_tl: dict[Path, dict[str, tuple[str, float]]] = {}
 
             for b_idx, (sub_plan, raw_dir, parent_tl, _sub_dir) in enumerate(batches, start=1):
 
@@ -461,19 +462,22 @@ class PipelineJobManager:
                     updated.save_json(parent_tl)
                 else:
                     mapping = recorded_by_tl.setdefault(parent_tl, {})
-                    tick_map: dict[tuple[int, int], str] = {}
-                    for c in updated.clips:
+                    tick_map: dict[tuple[int, int], tuple[str, float]] = {}
+                    for c in updated.selected_clips:
                         if c.recorded_path:
-                            mapping[c.clip_id] = c.recorded_path
-                            tick_map[(c.start_tick, c.end_tick)] = c.recorded_path
+                            mapping[c.clip_id] = (c.recorded_path, c.trim_start_sec)
+                            tick_map[(c.start_tick, c.end_tick)] = (
+                                c.recorded_path,
+                                c.trim_start_sec,
+                            )
                     if _sub_dir is not None and tick_map:
                         indiv_tl = _sub_dir / "timeline.json"
                         if indiv_tl.exists():
                             indiv_plan = TimelinePlan.load_json(indiv_tl)
                             for ic in indiv_plan.clips:
-                                rec_p = tick_map.get((ic.start_tick, ic.end_tick))
-                                if rec_p:
-                                    ic.recorded_path = rec_p
+                                rec = tick_map.get((ic.start_tick, ic.end_tick))
+                                if rec is not None:
+                                    ic.recorded_path, ic.trim_start_sec = rec
                             indiv_plan.save_json(indiv_tl)
                 last_tl = str(parent_tl)
 
@@ -481,7 +485,7 @@ class PipelineJobManager:
                 parent_plan = TimelinePlan.load_json(parent_tl)
                 for c in parent_plan.clips:
                     if c.clip_id in mapping:
-                        c.recorded_path = mapping[c.clip_id]
+                        c.recorded_path, c.trim_start_sec = mapping[c.clip_id]
                 parent_plan.save_json(parent_tl)
 
             self._update(
