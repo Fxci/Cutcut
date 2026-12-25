@@ -670,6 +670,33 @@ textarea {
   gap: 10px;
 }
 
+.job-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.btn-danger {
+  background: var(--warn);
+  color: #FFFFFF;
+  border: 1px solid #8F2520;
+  border-radius: 8px;
+  padding: 9px 14px;
+  min-height: 40px;
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.btn-danger:hover {
+  background: #922722;
+}
+
+.btn-danger:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .job-led {
   width: 9px;
   height: 9px;

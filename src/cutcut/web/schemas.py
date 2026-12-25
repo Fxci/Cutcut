@@ -155,6 +155,9 @@ class JobStatusResponse(BaseModel):
     director_plan_path: str | None = None
     final_output_path: str | None = None
     result_data: dict[str, Any] | None = None
+    soft_timed_out: bool = False
+    can_cancel: bool = False
+    latest_output: str = ""
     error: str | None = None
 
 

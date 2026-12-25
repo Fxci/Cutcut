@@ -30,6 +30,8 @@
     beatPreviewTimer: null,
     saveHintTimer: null,
     activeEventSource: null,
+    activeJobId: null,
+    softTimeoutAckJobId: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -977,8 +979,17 @@
       state.activeEventSource = null;
     }
 
+    state.activeJobId = job.job_id;
+    state.softTimeoutAckJobId = null;
+
     const banner = $("jobBanner");
     banner.classList.remove("hidden");
+    const cancelBtn = $("cancelJobBtn");
+    const timeoutModal = $("softTimeoutModal");
+    cancelBtn.classList.add("hidden");
+    cancelBtn.disabled = false;
+    cancelBtn.textContent = "手动终止进程";
+    timeoutModal.classList.remove("open");
 
     const applyStatus = (st) => {
       const pct = Math.round((st.progress || 0) * 100);
@@ -988,6 +999,26 @@
       $("jobProgFill").style.width = `${pct}%`;
       $("jobLogBox").textContent = (st.logs || []).join("\n");
       $("jobLogBox").scrollTop = $("jobLogBox").scrollHeight;
+
+      if (st.status === "running" && st.soft_timed_out) {
+        const tailText =
+          st.latest_output || (st.logs || []).slice(-20).join("\n") || "（进程仍在后台运行）";
+        $("softTimeoutLog").textContent = tailText;
+        $("softTimeoutLog").scrollTop = $("softTimeoutLog").scrollHeight;
+        if (state.softTimeoutAckJobId !== st.job_id) {
+          timeoutModal.classList.add("open");
+        } else if (st.can_cancel) {
+          cancelBtn.classList.remove("hidden");
+        }
+      }
+
+      if (st.status === "completed" || st.status === "failed") {
+        timeoutModal.classList.remove("open");
+        cancelBtn.classList.add("hidden");
+        if (state.activeJobId === st.job_id) {
+          state.activeJobId = null;
+        }
+      }
 
       if (mirrorExport) {
         $("exportPct").textContent = st.status === "completed" ? "完成" : `${pct}%`;
@@ -1473,6 +1504,29 @@
     // Modals & Banner close
     $("closeJobBannerBtn").addEventListener("click", () => {
       $("jobBanner").classList.add("hidden");
+    });
+
+    $("confirmSoftTimeoutBtn").addEventListener("click", () => {
+      state.softTimeoutAckJobId = state.activeJobId;
+      $("softTimeoutModal").classList.remove("open");
+      if (state.activeJobId) {
+        $("cancelJobBtn").classList.remove("hidden");
+      }
+    });
+
+    $("cancelJobBtn").addEventListener("click", async () => {
+      const jid = state.activeJobId;
+      if (!jid) return;
+      const btn = $("cancelJobBtn");
+      btn.disabled = true;
+      btn.textContent = "正在终止...";
+      try {
+        await apiJson(`/api/jobs/${encodeURIComponent(jid)}/cancel`, { method: "POST" });
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = "手动终止进程";
+        showErrorBanner(`手动终止失败：${err.message}`);
+      }
     });
 
     $("openDoctorBtn").addEventListener("click", () => {

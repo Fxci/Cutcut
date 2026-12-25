@@ -348,6 +348,13 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
         return status
 
+    @app.post("/api/jobs/{job_id}/cancel", response_model=JobStatusResponse)
+    def cancel_job(job_id: str) -> JobStatusResponse:
+        status = jobs.cancel_job(job_id)
+        if status is None:
+            raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+        return status
+
     @app.get("/api/jobs/{job_id}/events")
     async def stream_job_events(job_id: str) -> StreamingResponse:
         if jobs.get_job(job_id) is None:

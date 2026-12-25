@@ -1527,3 +1527,48 @@ def test_speed_cap_keep_ratio_floor_and_outro_slowmo(tmp_path: Path) -> None:
     # 6. Updated schemas remain valid under OpenAI strict structured outputs
     strict_plan = to_openai_strict_schema(DirectorPlan.model_json_schema())
     assert "tail_slowmo_sec" in strict_plan["$defs"]["DirectedClipSpec"]["required"]
+
+
+def test_bridge_soft_timeout_keeps_running_and_manual_cancel_stops_process() -> None:
+    import sys
+    import threading
+
+    from cutcut.director.bridge import UserCancelledError, _default_runner
+
+    # 1. Soft timeout fires callback with live stderr tail WITHOUT killing process
+    live_lines: list[str] = []
+    soft_events: list[tuple[float, str]] = []
+    script_ok = (
+        "import sys, time; "
+        "print('progress: scanning clips', file=sys.stderr, flush=True); "
+        "time.sleep(0.8); "
+        "print('{\"ok\": true}', flush=True)"
+    )
+    proc = _default_runner(
+        [sys.executable, "-c", script_ok],
+        timeout=0.3,  # type: ignore[arg-type]
+        soft_timeout=True,
+        on_output_line=live_lines.append,
+        on_soft_timeout=lambda elapsed, tail: soft_events.append((elapsed, tail)),
+    )
+    assert proc.returncode == 0
+    assert '{"ok": true}' in proc.stdout
+    assert any("progress: scanning clips" in line for line in live_lines)
+    assert len(soft_events) == 1
+    assert "progress: scanning clips" in soft_events[0][1]
+
+    # 2. Manual cancel_event terminates a long-running process promptly after soft timeout
+    cancel_ev = threading.Event()
+    script_hang = (
+        "import sys, time; "
+        "print('still thinking...', file=sys.stderr, flush=True); "
+        "time.sleep(30)"
+    )
+    with pytest.raises(UserCancelledError, match="手动终止"):
+        _default_runner(
+            [sys.executable, "-c", script_hang],
+            timeout=0.25,  # type: ignore[arg-type]
+            soft_timeout=True,
+            on_soft_timeout=lambda _e, _t: cancel_ev.set(),
+            cancel_event=cancel_ev,
+        )

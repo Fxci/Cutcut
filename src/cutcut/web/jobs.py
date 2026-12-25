@@ -68,11 +68,24 @@ class PipelineJobManager:
         self._composer_factory = composer_factory
         self._lock = threading.Lock()
         self._jobs: dict[str, JobStatusResponse] = {}
+        self._cancel_events: dict[str, threading.Event] = {}
 
     def get_job(self, job_id: str) -> JobStatusResponse | None:
         with self._lock:
             job = self._jobs.get(job_id)
             return job.model_copy(deep=True) if job is not None else None
+
+    def cancel_job(self, job_id: str) -> JobStatusResponse | None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            ev = self._cancel_events.get(job_id)
+            if ev is not None and job.status in ("queued", "running"):
+                ev.set()
+                job.stage = "正在手动终止进程..."
+                job.logs.append("用户已触发手动终止进程，正在结束子进程树...")
+            return job.model_copy(deep=True)
 
     def _update(
         self,
@@ -86,6 +99,9 @@ class PipelineJobManager:
         director_plan_path: str | None = None,
         final_output_path: str | None = None,
         result_data: dict[str, Any] | None = None,
+        soft_timed_out: bool | None = None,
+        can_cancel: bool | None = None,
+        latest_output: str | None = None,
         error: str | None = None,
     ) -> None:
         with self._lock:
@@ -98,6 +114,8 @@ class PipelineJobManager:
                 job.progress = round(min(1.0, max(0.0, progress)), 3)
             if log is not None:
                 job.logs.append(log)
+                if len(job.logs) > 200:
+                    job.logs = job.logs[-200:]
             if timeline_path is not None:
                 job.timeline_path = timeline_path
             if director_plan_path is not None:
@@ -106,6 +124,12 @@ class PipelineJobManager:
                 job.final_output_path = final_output_path
             if result_data is not None:
                 job.result_data = result_data
+            if soft_timed_out is not None:
+                job.soft_timed_out = soft_timed_out
+            if can_cancel is not None:
+                job.can_cancel = can_cancel
+            if latest_output is not None:
+                job.latest_output = latest_output
             if error is not None:
                 job.error = error
 
@@ -120,6 +144,7 @@ class PipelineJobManager:
         )
         with self._lock:
             self._jobs[job_id] = initial
+            self._cancel_events[job_id] = threading.Event()
         worker = threading.Thread(target=target, args=(job_id, *args), daemon=True)
         worker.start()
         return initial.model_copy(deep=True)
@@ -528,11 +553,38 @@ class PipelineJobManager:
             work_dir.mkdir(parents=True, exist_ok=True)
             tl_path = timeline.save_json(work_dir / "timeline.json") if is_multi else resolved[0]
 
+            cancel_ev = self._cancel_events.get(job_id)
+            live_tail: list[str] = []
+
+            def _on_live_line(line: str) -> None:
+                live_tail.append(line)
+                if len(live_tail) > 40:
+                    del live_tail[:-40]
+                self._update(
+                    job_id,
+                    log=line,
+                    latest_output="\n".join(live_tail[-25:]),
+                )
+
+            def _on_soft_timeout(elapsed: float, tail: str) -> None:
+                self._update(
+                    job_id,
+                    stage=f"已超过 {timeout_sec}s（进程仍在运行，可继续等待或手动终止）",
+                    soft_timed_out=True,
+                    can_cancel=True,
+                    latest_output=tail or "\n".join(live_tail[-25:]),
+                    log=(
+                        f"[提示] {provider} 已运行 {int(elapsed)}s（超过 {timeout_sec}s 提醒线），"
+                        "未强行杀死进程；请在弹窗确认后按需继续等待或手动终止。"
+                    ),
+                )
+
             self._update(
                 job_id,
                 stage=f"AI 导演规划中 ({provider} · {mode} · 风格 {style_ref})",
                 progress=0.35,
                 timeline_path=str(tl_path.resolve()),
+                can_cancel=True,
                 log=(
                     f"已合并 {len(resolved)} 局（{len(timeline.selected_clips)} 段），"
                     f"开始调用 {provider}..."
@@ -548,6 +600,10 @@ class PipelineJobManager:
                 mode=mode,  # type: ignore[arg-type]
                 timeout_sec=timeout_sec,
                 work_dir=work_dir,
+                soft_timeout=True,
+                on_output_line=_on_live_line,
+                on_soft_timeout=_on_soft_timeout,
+                cancel_event=cancel_ev,
             )
             target_plan_path = self.config.director_plan_path(project_name, subdir=output_subdir)
             saved_plan = plan.save_json(target_plan_path)
@@ -558,6 +614,8 @@ class PipelineJobManager:
                 progress=1.0,
                 timeline_path=str(tl_path.resolve()),
                 director_plan_path=str(saved_plan.resolve()),
+                soft_timed_out=False,
+                can_cancel=False,
                 result_data={"manual_kit_dir": str(kit_dir.resolve()) if kit_dir else None},
                 log=f"导演方案已保存：{saved_plan.resolve()}（保留 {len(plan.active_clips)} 段）",
             )
@@ -565,7 +623,9 @@ class PipelineJobManager:
             self._update(
                 job_id,
                 status="failed",
-                stage="导演编排失败",
+                stage="已手动终止" if "手动终止" in str(exc) else "导演编排失败",
+                soft_timed_out=False,
+                can_cancel=False,
                 error=str(exc),
                 log=f"[ERROR] {exc}",
             )

@@ -130,7 +130,12 @@
           <strong id="jobStage">任务运行中</strong>
           <span id="jobPct" class="mono job-pct">0%</span>
         </div>
-        <button id="closeJobBannerBtn" class="btn-secondary btn-compact" type="button">收起</button>
+        <div class="job-banner-actions">
+          <button id="cancelJobBtn" class="btn-danger btn-compact hidden" type="button">
+            手动终止进程
+          </button>
+          <button id="closeJobBannerBtn" class="btn-secondary btn-compact" type="button">收起</button>
+        </div>
       </div>
       <div class="prog-track">
         <div id="jobProgFill" class="prog-fill"></div>
@@ -513,6 +518,31 @@
           <input id="styleUseAfterCheck" class="ctrl-check" type="checkbox" checked />
         </div>
         <button id="submitImportStyleBtn" class="btn-primary" type="button">开始提取风格配方</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Soft Timeout Prompt Modal (does NOT kill running CLI; unlocks manual stop button) -->
+  <div
+    id="softTimeoutModal"
+    class="modal-backdrop"
+    role="dialog"
+    aria-modal="true"
+    aria-label="AI 导演超时提醒"
+  >
+    <div class="modal-box">
+      <div class="module-head">
+        <h3 class="module-title">AI 导演已超过预定时间（进程仍在运行）</h3>
+        <span class="pill-tag warn">未强制终止</span>
+      </div>
+      <div class="module-body">
+        <p class="module-lead">
+          已超过设定的提醒时间，但系统<strong>没有强行杀死进程</strong>。下方为实时捕获的最新进度输出；若仍在推进可继续等待，确认后主界面将显示「手动终止进程」按钮供你随时中止。
+        </p>
+        <pre id="softTimeoutLog" class="job-log-box mono" style="max-height:220px;"></pre>
+        <button id="confirmSoftTimeoutBtn" class="btn-primary" type="button">
+          我知道了，继续观察（显示手动终止按钮）
+        </button>
       </div>
     </div>
   </div>

@@ -706,3 +706,68 @@ def test_desktop_app_launcher_workdir_port_and_build_script(
     cmd_one = build_mod.build_pyinstaller_command(onefile=True, console=True)
     assert "--onefile" in cmd_one
     assert "--console" in cmd_one
+
+
+def test_web_job_soft_timeout_and_manual_cancel_endpoint(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import cutcut.web.jobs as jobs_mod
+    from cutcut.director.bridge import UserCancelledError
+
+    ws_root = tmp_path / "work"
+    tl_path, _ = _seed_studio_project(ws_root)
+
+    def slow_direct(
+        timeline,
+        config,
+        *,
+        on_output_line=None,
+        on_soft_timeout=None,
+        cancel_event=None,
+        **kwargs,
+    ):
+        if on_output_line:
+            on_output_line("codex: inspecting clip frames...")
+        if on_soft_timeout:
+            on_soft_timeout(601.0, "codex: inspecting clip frames...")
+        assert cancel_event is not None
+        assert cancel_event.wait(timeout=5.0), "Expected /cancel endpoint to signal cancel_event"
+        raise UserCancelledError("任务已被用户手动终止。")
+
+    monkeypatch.setattr(jobs_mod, "generate_director_plan", slow_direct)
+
+    cfg = CutcutConfig(workspace_dir=str(ws_root))
+    cfg.director.styles_dir = str(tmp_path / "styles")
+    client = TestClient(create_app(cfg))
+
+    job = client.post(
+        "/api/jobs/direct",
+        json={"timeline_paths": [str(tl_path)], "provider": "codex", "style_ref": "native"},
+    ).json()
+    jid = job["job_id"]
+
+    # Wait until soft timeout flag and latest_output propagate
+    soft_st = None
+    for _ in range(40):
+        st = client.get(f"/api/jobs/{jid}").json()
+        if st["soft_timed_out"]:
+            soft_st = st
+            break
+        time.sleep(0.05)
+
+    assert soft_st is not None
+    assert soft_st["status"] == "running"
+    assert soft_st["can_cancel"] is True
+    assert "inspecting clip frames" in soft_st["latest_output"]
+
+    # Trigger manual termination endpoint
+    cancel_resp = client.post(f"/api/jobs/{jid}/cancel")
+    assert cancel_resp.status_code == 200
+    final_st = _wait_job(client, jid)
+    assert final_st["status"] == "failed"
+    assert final_st["stage"] == "已手动终止"
+    assert final_st["can_cancel"] is False
+    assert final_st["soft_timed_out"] is False
+
+    assert client.post("/api/jobs/nonexistent/cancel").status_code == 404

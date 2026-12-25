@@ -9,12 +9,19 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 from cutcut.config import DirectorConfig
+
+
+class UserCancelledError(RuntimeError):
+    """Raised when a running director CLI process is manually terminated by the user."""
+
 
 RunnerFn = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -150,6 +157,10 @@ def _default_runner(
     input_text: str | None = None,
     timeout: int | None = None,
     cwd: str | None = None,
+    soft_timeout: bool = False,
+    on_output_line: Callable[[str], None] | None = None,
+    on_soft_timeout: Callable[[float, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> subprocess.CompletedProcess[str]:
     proc = subprocess.Popen(
         cmd,
@@ -161,23 +172,123 @@ def _default_runner(
         errors="replace",
         cwd=cwd,
     )
-    try:
-        stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        _terminate_process_tree(proc)
+
+    # Fast synchronous path when no streaming, soft-timeout, or cancel hook is active
+    has_hooks = (
+        soft_timeout
+        or on_output_line is not None
+        or on_soft_timeout is not None
+        or cancel_event is not None
+    )
+    if not has_hooks:
         try:
-            out_tail, err_tail = proc.communicate(timeout=5)
-        except Exception:
-            out_tail, err_tail = "", ""
-        merged_out = _coerce_text(exc.stdout) + _coerce_text(out_tail)
-        merged_err = _coerce_text(exc.stderr) + _coerce_text(err_tail)
-        raise subprocess.TimeoutExpired(
-            cmd,
-            timeout if timeout is not None else exc.timeout,
-            output=merged_out,
-            stderr=merged_err,
-        ) from exc
-    return subprocess.CompletedProcess(cmd, proc.returncode, stdout=stdout, stderr=stderr)
+            stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            _terminate_process_tree(proc)
+            try:
+                out_tail, err_tail = proc.communicate(timeout=5)
+            except Exception:
+                out_tail, err_tail = "", ""
+            merged_out = _coerce_text(exc.stdout) + _coerce_text(out_tail)
+            merged_err = _coerce_text(exc.stderr) + _coerce_text(err_tail)
+            raise subprocess.TimeoutExpired(
+                cmd,
+                timeout if timeout is not None else exc.timeout,
+                output=merged_out,
+                stderr=merged_err,
+            ) from exc
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout=stdout, stderr=stderr)
+
+    # Streaming + soft-timeout + cancellable path (deadlock-free on Windows pipes)
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+    buf_lock = threading.Lock()
+
+    def _feed_stdin() -> None:
+        if proc.stdin is None:
+            return
+        try:
+            if input_text is not None:
+                proc.stdin.write(input_text)
+            proc.stdin.close()
+        except OSError:
+            pass
+
+    def _drain(stream: Any, target: list[str], *, emit: bool) -> None:
+        if stream is None:
+            return
+        try:
+            for line in iter(stream.readline, ""):
+                with buf_lock:
+                    target.append(line)
+                if emit and on_output_line is not None:
+                    stripped = line.rstrip("\r\n")
+                    if stripped:
+                        with contextlib.suppress(Exception):
+                            on_output_line(stripped)
+        finally:
+            with contextlib.suppress(OSError):
+                stream.close()
+
+    t_in = threading.Thread(target=_feed_stdin, daemon=True)
+    t_out = threading.Thread(
+        target=_drain, args=(proc.stdout, stdout_chunks), kwargs={"emit": False}, daemon=True
+    )
+    t_err = threading.Thread(
+        target=_drain, args=(proc.stderr, stderr_chunks), kwargs={"emit": True}, daemon=True
+    )
+    t_in.start()
+    t_out.start()
+    t_err.start()
+
+    start_ts = time.monotonic()
+    soft_fired = False
+
+    while proc.poll() is None:
+        if cancel_event is not None and cancel_event.is_set():
+            _terminate_process_tree(proc)
+            t_out.join(timeout=2.0)
+            t_err.join(timeout=2.0)
+            raise UserCancelledError("任务已被用户手动终止。")
+
+        elapsed = time.monotonic() - start_ts
+        if timeout is not None and elapsed >= timeout:
+            if not soft_timeout:
+                _terminate_process_tree(proc)
+                t_out.join(timeout=2.0)
+                t_err.join(timeout=2.0)
+                with buf_lock:
+                    merged_out = "".join(stdout_chunks)
+                    merged_err = "".join(stderr_chunks)
+                raise subprocess.TimeoutExpired(
+                    cmd,
+                    timeout,
+                    output=merged_out,
+                    stderr=merged_err,
+                )
+            if not soft_fired:
+                soft_fired = True
+                with buf_lock:
+                    err_text = "".join(stderr_chunks).strip()
+                    out_text = "".join(stdout_chunks).strip()
+                src_tail = err_text or out_text
+                tail = src_tail[-1500:] if len(src_tail) > 1500 else src_tail
+                if on_soft_timeout is not None:
+                    with contextlib.suppress(Exception):
+                        on_soft_timeout(elapsed, tail)
+
+        if cancel_event is not None:
+            cancel_event.wait(0.2)
+        else:
+            time.sleep(0.2)
+
+    t_in.join(timeout=1.0)
+    t_out.join(timeout=2.0)
+    t_err.join(timeout=2.0)
+    with buf_lock:
+        stdout_str = "".join(stdout_chunks)
+        stderr_str = "".join(stderr_chunks)
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout=stdout_str, stderr=stderr_str)
 
 
 def win_to_wsl_path(path: str | Path) -> str:
@@ -439,6 +550,10 @@ def run_cli_director_prompt(
     output_schema: dict[str, Any] | None = None,
     which_fn: Callable[[str], str | None] = shutil.which,
     runner: RunnerFn = _default_runner,
+    soft_timeout: bool = False,
+    on_output_line: Callable[[str], None] | None = None,
+    on_soft_timeout: Callable[[float, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Execute a structured JSON prompt via `agy` or `codex` (Windows native or WSL2)."""
     runtime = resolve_cli_runtime(provider, config, which_fn=which_fn, runner=runner)
@@ -499,13 +614,30 @@ def run_cli_director_prompt(
         which_fn=which_fn,
     )
 
-    try:
-        proc = runner(
-            cmd,
-            input_text=stdin_payload,
-            timeout=config.timeout_sec,
-            cwd=str(work_dir) if runtime.mode == "native" else None,
+    run_kwargs: dict[str, Any] = {
+        "input_text": stdin_payload,
+        "timeout": config.timeout_sec,
+        "cwd": str(work_dir) if runtime.mode == "native" else None,
+    }
+    if (
+        soft_timeout
+        or on_output_line is not None
+        or on_soft_timeout is not None
+        or cancel_event is not None
+    ):
+        run_kwargs.update(
+            {
+                "soft_timeout": soft_timeout,
+                "on_output_line": on_output_line,
+                "on_soft_timeout": on_soft_timeout,
+                "cancel_event": cancel_event,
+            }
         )
+
+    try:
+        proc = runner(cmd, **run_kwargs)
+    except UserCancelledError:
+        raise
     except subprocess.TimeoutExpired as exc:
         log_path, tail = _write_cli_log(
             work_dir,

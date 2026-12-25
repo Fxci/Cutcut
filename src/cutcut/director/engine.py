@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -780,6 +781,10 @@ def generate_director_plan(
     which_fn: Callable[[str], str | None] | None = None,
     cli_runner: RunnerFn = _default_runner,
     bgm_analyzer: Callable[[str | Path], AudioAnalysis] | None = None,
+    soft_timeout: bool = False,
+    on_output_line: Callable[[str], None] | None = None,
+    on_soft_timeout: Callable[[float, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[DirectorPlan, Path | None]:
     """Generate a DirectorPlan via `agy`, `codex`, `manual`, or local `rule` engine.
 
@@ -876,6 +881,10 @@ def generate_director_plan(
         "media_files": contact_sheets,
         "output_schema": DirectorPlan.model_json_schema(),
         "runner": cli_runner,
+        "soft_timeout": soft_timeout,
+        "on_output_line": on_output_line,
+        "on_soft_timeout": on_soft_timeout,
+        "cancel_event": cancel_event,
     }
     if which_fn is not None:
         kwargs["which_fn"] = which_fn
