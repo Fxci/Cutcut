@@ -781,7 +781,12 @@ class PipelineJobManager:
                         self._update(job_id, log=f"[提示] 跳过节拍重分析: {exc}")
 
             if snap_beats and bgm_analysis is not None and bgm_analysis.beats_sec:
-                alignments = align_plan_to_beats(plan, bgm_analysis.beats_sec, fps=fps)
+                alignments = align_plan_to_beats(
+                    plan,
+                    bgm_analysis.beats_sec,
+                    fps=fps,
+                    strong_beats_sec=bgm_analysis.strong_beats_sec,
+                )
             else:
                 alignments = compute_clip_beat_alignments(
                     plan,

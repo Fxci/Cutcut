@@ -91,7 +91,8 @@ def test_analyze_waveform_detects_bpm_beats_and_energy_drop() -> None:
     assert 122.0 <= analysis.bpm <= 134.0
     assert len(analysis.beats_sec) >= 35
     assert analysis.drop_sec is not None
-    assert 8.5 <= analysis.drop_sec <= 12.5
+    # Causal pre/post drop window pins onset tightly around t=10.0s (no +1.5s centered-window lag)
+    assert 9.5 <= analysis.drop_sec <= 10.6
 
 
 def test_detect_scene_cuts_parses_ffmpeg_stderr(tmp_path: Path) -> None:
@@ -1288,7 +1289,9 @@ def test_align_plan_to_beats_click_track_and_produce_debug_cli(tmp_path: Path) -
         click_track_path=click_wav,
     )
     assert str(click_wav) in mix_cmd
-    assert "amix=inputs=3:" in mix_cmd[mix_cmd.index("-filter_complex") + 1]
+    fc_mix = mix_cmd[mix_cmd.index("-filter_complex") + 1]
+    assert "amix=inputs=3:" in fc_mix
+    assert "alimiter=limit=0.95" in fc_mix
 
     # CLI `--beat-debug --bgm-shift` prints diagnostics, targets *_beat_debug.mp4,
     # and does NOT overwrite the original director_plan.json offset on disk.
@@ -1572,3 +1575,131 @@ def test_bridge_soft_timeout_keeps_running_and_manual_cancel_stops_process() -> 
             on_soft_timeout=lambda _e, _t: cancel_ev.set(),
             cancel_event=cancel_ev,
         )
+
+
+def test_last_kill_beat_anchor_and_subclip_splitting(tmp_path: Path) -> None:
+    from cutcut.director.engine import _build_rule_director_plan, _reconcile_ai_plan
+    from cutcut.models import HighlightClip, KillMarker, TimelinePlan
+
+    # 1. Multi-kill clip targeting LAST kill aligns cleanly to last kill (not kill_offsets_sec[0])
+    beats = [round(i * 0.5, 3) for i in range(1, 40)]
+    plan_lk = DirectorPlan(
+        demo_path="demo.dem",
+        bgm_path=str(tmp_path / "bgm.mp3"),
+        bgm_start_offset_sec=0.0,
+        bgm_volume=0.72,
+        game_volume=0.65,
+        duck_on_kills=True,
+        intro=IntroCardSpec(enabled=False, duration_sec=0.0, fade_sec=0.0),
+        outro=OutroCardSpec(enabled=False, duration_sec=0.0, fade_sec=0.0),
+        clips=[
+            DirectedClipSpec(
+                clip_id="m06_r17",
+                source_path=str(tmp_path / "clip01.mp4"),
+                order_index=0,
+                trim_start_sec=3.0,
+                duration_sec=7.5,
+                speed=1.0,
+                target_beat_sec=6.0,
+                kill_offsets_sec=[1.8, 3.7, 6.08],  # last kill is +80ms off target_beat=6.0
+                transition_after="hard_cut",
+                transition_duration_sec=0.0,
+            )
+        ],
+    )
+    aligned = align_plan_to_beats(plan_lk, beats, fps=60)
+    assert len(aligned) == 1
+    assert aligned[0].error_ms is not None and abs(aligned[0].error_ms) <= 2.0
+    assert plan_lk.clips[0].trim_start_sec == pytest.approx(3.08, abs=0.01)
+
+    # 2. _reconcile_ai_plan supports sub-clip splitting (`__s1`, `__s2`) & unique IDs
+    tl = TimelinePlan(
+        demo_path="demo.dem",
+        map_name="de_ancient",
+        target_players=["Fxci"],
+        clips=[
+            HighlightClip(
+                clip_id="m01_r16",
+                round_num=16,
+                player_steamid="76561198000000001",
+                player_name="Fxci",
+                start_tick=100,
+                end_tick=1380,
+                duration_sec=20.0,
+                round_kill_count=3,
+                clip_kill_count=3,
+                score=36.5,
+                recorded_path=str(tmp_path / "clip01.mp4"),
+                kill_markers=[
+                    KillMarker(tick=240, offset_sec=2.2, victim_name="A", weapon="ak47"),
+                    KillMarker(tick=720, offset_sec=9.8, victim_name="B", weapon="ak47"),
+                    KillMarker(tick=1310, offset_sec=18.9, victim_name="C", weapon="ak47"),
+                ],
+            ),
+            HighlightClip(
+                clip_id="m01_r17",
+                round_num=17,
+                player_steamid="76561198000000001",
+                player_name="Fxci",
+                start_tick=2000,
+                end_tick=2320,
+                duration_sec=5.0,
+                round_kill_count=2,
+                clip_kill_count=2,
+                score=30.0,
+                recorded_path=str(tmp_path / "clip02.mp4"),
+                kill_markers=[
+                    KillMarker(tick=2160, offset_sec=2.5, victim_name="D", weapon="ak47")
+                ],
+            ),
+        ],
+    )
+    style = StyleBlueprint(name="beat_sync_sub", min_keep_ratio=0.75, outro_slowmo_sec=0.8)
+    baseline = _build_rule_director_plan(tl, style)
+    raw = {
+        "demo_path": "demo.dem",
+        "map_name": "de_ancient",
+        "player_name": "Fxci",
+        "style_name": "beat_sync_sub",
+        "provider": "codex",
+        "bgm_volume": 0.72,
+        "game_volume": 0.65,
+        "duck_on_kills": True,
+        "clips": [
+            {
+                "clip_id": "m01_r16__s1",
+                "source_path": "hallucinated.mp4",
+                "keep": True,
+                "order_index": 0,
+                "trim_start_sec": 1.0,
+                "duration_sec": 2.4,
+                "kill_offsets_sec": [1.2],
+            },
+            {
+                "clip_id": "m01_r16__s2",
+                "source_path": "hallucinated.mp4",
+                "keep": True,
+                "order_index": 1,
+                "trim_start_sec": 8.6,
+                "duration_sec": 2.4,
+                "kill_offsets_sec": [1.2],
+            },
+            {
+                "clip_id": "m01_r17",
+                "source_path": "hallucinated.mp4",
+                "keep": False,
+                "order_index": 2,
+                "trim_start_sec": 0.0,
+                "duration_sec": 5.0,
+                # Must be restored because distinct base kept is 1/2 < 75%
+                "reason": "为了压时长跳过",
+            },
+        ],
+    }
+    reconciled = _reconcile_ai_plan(raw, tl, baseline, style, provider="codex")
+    kept = reconciled.active_clips
+    assert [c.clip_id for c in kept] == ["m01_r16__s1", "m01_r17", "m01_r16__s2"]
+    assert all(c.source_path == str(tmp_path / "clip01.mp4") for c in kept if "r16" in c.clip_id)
+    assert next(c for c in kept if c.clip_id == "m01_r17").source_path == str(
+        tmp_path / "clip02.mp4"
+    )

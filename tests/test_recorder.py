@@ -150,6 +150,8 @@ def test_setup_can_leave_ui_and_crosshair_untouched() -> None:
     cmds = rec.build_setup_commands("sample.dem")
     assert cmds[0] == 'playdemo "sample.dem"'
     assert "snd_mute_losefocus 0" in cmds
+    assert "gameinstructor_enable 0" in cmds
+    assert "cl_autohelp 0" in cmds
     assert not any(c.startswith(("demo", "cl_spec_show_bindings", "crosshair")) for c in cmds)
 
 

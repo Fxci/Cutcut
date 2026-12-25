@@ -100,6 +100,8 @@ class CS2OBSRecorder(RecorderBackend):
         cmds = ["demo_ui_mode 0"] if self.cs2_config.hide_demoui else []
         cmds.append(f'playdemo "{demo_play_arg}"')
         cmds.append("snd_mute_losefocus 0")
+        cmds.append("gameinstructor_enable 0")
+        cmds.append("cl_autohelp 0")
         if self.cs2_config.hide_demoui:
             cmds.append("cl_spec_show_bindings 0")
         if self.cs2_config.disable_autodirector:

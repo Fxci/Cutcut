@@ -222,23 +222,33 @@ def analyze_waveform(
     win_2s = max(3, round(frame_rate * 2.0))
     rms_smooth = np.convolve(energy, np.ones(win_2s, dtype=np.float32) / win_2s, mode="same")
 
+    # Causal pre/post window contrast pins the exact Drop onset instead of a centered-window lag
     drop_sec: float | None = None
-    if num_frames > win_2s * 2:
-        start_idx = int(num_frames * 0.1)
-        end_idx = int(num_frames * 0.85)
-        if end_idx > start_idx + win_2s:
-            after = rms_smooth[start_idx + win_2s : end_idx]
-            before = rms_smooth[start_idx : end_idx - win_2s]
+    pre_len = min(max(3, round(frame_rate * 2.5)), max(3, num_frames // 4))
+    post_len = min(max(3, round(frame_rate * 1.5)), max(3, num_frames // 5))
+    if num_frames > pre_len + post_len + 4:
+        start_idx = max(pre_len, int(num_frames * 0.1))
+        end_idx = min(num_frames - post_len, int(num_frames * 0.85))
+        if end_idx > start_idx:
+            cs = np.concatenate(([0.0], np.cumsum(energy, dtype=np.float64)))
+            idx = np.arange(start_idx, end_idx)
+            before = (cs[idx] - cs[idx - pre_len]) / pre_len
+            after = (cs[idx + post_len] - cs[idx]) / post_len
             delta = after - before
             drop_score = np.maximum(0.0, delta) * after
             if float(drop_score.max()) > 1e-8:
-                drop_frame = start_idx + win_2s + int(np.argmax(drop_score))
-                raw_drop = round(drop_frame / frame_rate, 2)
-                if beats_sec:
+                drop_frame = start_idx + int(np.argmax(drop_score))
+                raw_drop = round(drop_frame / frame_rate, 3)
+                snapped = None
+                if strong_beats_sec:
+                    nearest_strong = min(strong_beats_sec, key=lambda b: abs(b - raw_drop))
+                    if abs(nearest_strong - raw_drop) <= 0.40:
+                        snapped = round(nearest_strong, 3)
+                if snapped is None and beats_sec:
                     nearest = min(beats_sec, key=lambda b: abs(b - raw_drop))
-                    drop_sec = round(nearest, 3) if abs(nearest - raw_drop) <= 0.35 else raw_drop
-                else:
-                    drop_sec = raw_drop
+                    if abs(nearest - raw_drop) <= 0.35:
+                        snapped = round(nearest, 3)
+                drop_sec = snapped if snapped is not None else raw_drop
 
     high_energy_windows: list[tuple[float, float]] = []
     threshold = float(np.percentile(rms_smooth, 70))

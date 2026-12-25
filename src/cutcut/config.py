@@ -35,7 +35,7 @@ class HighlightRulesConfig(BaseModel):
     min_clutch_vs: int = Field(default=2, ge=1, le=5)
     include_fast_2k: bool = False
     fast_2k_window_sec: float = Field(default=2.5, gt=0.0)
-    max_kill_gap_sec: float = Field(default=12.0, gt=0.0)
+    max_kill_gap_sec: float = Field(default=5.0, gt=0.0)
     pre_roll_sec: float = Field(default=3.5, ge=0.0)
     post_roll_sec: float = Field(default=2.5, ge=0.0)
     skip_warmup: bool = True
@@ -231,7 +231,7 @@ min_clutch_vs = 2
 include_fast_2k = false
 fast_2k_window_sec = 2.5
 # 同一回合两次击杀间隔超过多少秒时，拆成两段紧凑镜头跳过跑图时间
-max_kill_gap_sec = 12.0
+max_kill_gap_sec = 5.0
 # 首杀前摇 & 尾杀收尾（秒）
 pre_roll_sec = 3.5
 post_roll_sec = 2.5

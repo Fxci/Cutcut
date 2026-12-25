@@ -77,6 +77,24 @@ def _plan_segment_specs(
     return segs
 
 
+def _select_anchor_kill_offset(
+    clip: DirectedClipSpec,
+    start_sec: float,
+    bgm_offset_sec: float,
+) -> float | None:
+    """Pick the kill closest to `target_beat_sec` (supports first/mid/last-kill anchoring)."""
+    if not clip.kill_offsets_sec:
+        return None
+    if clip.target_beat_sec is not None and len(clip.kill_offsets_sec) > 1:
+        return min(
+            clip.kill_offsets_sec,
+            key=lambda off: abs(
+                bgm_offset_sec + start_sec + off / clip.speed - clip.target_beat_sec
+            ),
+        )
+    return clip.kill_offsets_sec[0]
+
+
 def compute_clip_beat_alignments(
     plan: DirectorPlan,
     *,
@@ -124,8 +142,9 @@ def compute_clip_beat_alignments(
         nearest_beat: float | None = None
         err_ms: float | None = None
 
-        if clip.kill_offsets_sec:
-            kill_video = round(start_sec + clip.kill_offsets_sec[0] / clip.speed, 4)
+        anchor_off = _select_anchor_kill_offset(clip, start_sec, plan.bgm_start_offset_sec)
+        if anchor_off is not None:
+            kill_video = round(start_sec + anchor_off / clip.speed, 4)
             kill_bgm = round(plan.bgm_start_offset_sec + kill_video, 4)
             if beats_sec:
                 nearest_beat = round(min(beats_sec, key=lambda b: abs(b - kill_bgm)), 3)
@@ -158,8 +177,9 @@ def align_plan_to_beats(
     fps: int = 60,
     max_shift_sec: float = 0.25,
     lead_bias_sec: float = 0.0,
+    strong_beats_sec: list[float] | None = None,
 ) -> list[ClipBeatAlignment]:
-    """Deterministically nudge each clip's `trim_start_sec` so primary kills lock to BGM beats.
+    """Deterministically nudge each clip's `trim_start_sec` so anchor kills lock to BGM beats.
 
     Keeping `duration_sec` and `speed` unchanged guarantees zero cascade drift across later clips.
     """
@@ -180,6 +200,10 @@ def align_plan_to_beats(
             near_tgt = min(beats_sec, key=lambda b: abs(b - clip.target_beat_sec))
             if abs(near_tgt - row.kill_bgm_sec) <= max_shift_sec:
                 target_beat = near_tgt
+        if target_beat is None and strong_beats_sec:
+            near_strong = min(strong_beats_sec, key=lambda b: abs(b - row.kill_bgm_sec))
+            if abs(near_strong - row.kill_bgm_sec) <= max_shift_sec:
+                target_beat = near_strong
         if target_beat is None:
             near_kill = min(beats_sec, key=lambda b: abs(b - row.kill_bgm_sec))
             if abs(near_kill - row.kill_bgm_sec) <= max_shift_sec:
@@ -621,16 +645,18 @@ class DirectorProducer:
             filter_complex = (
                 f"{bgm_chain}{click_chain};"
                 f"[0:a]volume={game_volume:.3f},asplit=2[g_sc][g_mix];"
-                f"[bgm][g_sc]sidechaincompress=threshold=0.06:ratio=4:attack=15:release=260[bgm_duck];"
+                f"[bgm][g_sc]sidechaincompress=threshold=0.06:ratio=3.5:attack=10:release=220[bgm_duck];"
                 f"[g_mix][bgm_duck]{click_ref}amix=inputs={mix_inputs}:"
-                f"duration=first:dropout_transition=2:normalize=0[aout]"
+                f"duration=first:dropout_transition=2:normalize=0,"
+                f"alimiter=limit=0.95:attack=5:release=50[aout]"
             )
         else:
             filter_complex = (
                 f"{bgm_chain}{click_chain};"
                 f"[0:a]volume={game_volume:.3f}[g_mix];"
                 f"[g_mix][bgm]{click_ref}amix=inputs={mix_inputs}:"
-                f"duration=first:dropout_transition=2:normalize=0[aout]"
+                f"duration=first:dropout_transition=2:normalize=0,"
+                f"alimiter=limit=0.95:attack=5:release=50[aout]"
             )
 
         cmd = [

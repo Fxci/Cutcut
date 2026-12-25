@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -37,6 +38,7 @@ from cutcut.models import HighlightClip, TimelinePlan
 ProviderName = Literal["agy", "codex", "manual", "rule"]
 DirectorMode = Literal["deep", "fast"]
 _MAX_BRIEF_BEATS = 1500
+_SUBCLIP_SUFFIX_RE = re.compile(r"__s\d+$")
 _HARD_DEFECT_KEYWORDS = (
     "黑屏",
     "加载",
@@ -44,10 +46,20 @@ _HARD_DEFECT_KEYWORDS = (
     "坏片",
     "无画面",
     "损坏",
+    "盲穿",
+    "全白",
+    "闪白遮挡",
+    "烟雾遮挡",
     "black",
     "corrupt",
     "loading",
+    "flashbang",
 )
+
+
+def _base_clip_id(clip_id: str) -> str:
+    """Map optional sub-clip IDs like `m01_r16__s2` back to their source candidate `clip_id`."""
+    return _SUBCLIP_SUFFIX_RE.sub("", clip_id)
 
 
 def _is_hard_defect_reason(reason: str) -> bool:
@@ -87,7 +99,7 @@ def _apply_outro_slowmo(
     safe_start = last_kill + 0.25 if last_clip.kill_offsets_sec else 0.0
 
     # If the source clip has extra recorded tail after the last kill, extend smoothly for slow-mo
-    orig = clips_by_id.get(last_clip.clip_id)
+    orig = clips_by_id.get(_base_clip_id(last_clip.clip_id))
     if orig is not None:
         max_avail_dur = max(last_clip.duration_sec, orig.duration_sec - last_clip.trim_start_sec)
         desired_dur = safe_start + style.outro_slowmo_sec
@@ -519,9 +531,9 @@ def _build_director_prompt(
     slowmo_spd = float(style_bp.get("outro_slowmo_speed", 0.5))
 
     slowmo_rule = (
-        f"6. **结尾慢动作收尾**：请为最后一个保留片段在末杀之后预留约 {slowmo_sec + 0.3:.1f}s "
-        f"切刀/胜利画面，并设置 `tail_slowmo_sec`（约 {slowmo_sec:.1f}s）与 "
-        f"`tail_slowmo_speed`（{slowmo_spd:.2f}），其余常规片段保持 "
+        f"6. **结尾慢动作收尾**：请为最后一个保留片段在末杀之后约 0.2s 衔接约 {slowmo_sec:.1f}s "
+        f"切刀/胜利画面（末杀后总尾声约 {slowmo_sec + 0.25:.1f}s），并设置 `tail_slowmo_sec`"
+        f"（约 {slowmo_sec:.1f}s）与 `tail_slowmo_speed`（{slowmo_spd:.2f}），其余常规片段保持 "
         "`tail_slowmo_sec = 0.0`、`tail_slowmo_speed = 1.0`；\n"
         if slowmo_sec > 0.0
         else (
@@ -557,21 +569,34 @@ def _build_director_prompt(
         "请根据下方候选高光片段的对局数据、参考风格配方（StyleBlueprint）、BGM 节拍与高潮点"
         "（以及附带的关键帧联系表图像，如有），输出完整的剪辑决策方案（DirectorPlan JSON）。\n\n"
         "编排原则与硬性约束：\n"
-        f"1. **高保留率与完整连杀原则（核心）**：本次共 {cand_count} 段候选高光，**请至少保留 "
-        f"{min_keep_count} 段**（比例不低于 {min_keep_ratio:.0%}）。仅淘汰确实存在黑屏、"
-        "加载界面、视角错位或严重闪光遮挡的坏片；不要为了硬压缩成 40~50 秒短片而大面积砍掉"
-        "正常精彩镜头，请充分利用整首 BGM 的长度与多段高能副歌区间。对于包含紧凑连杀（如 3 秒内"
-        "连续 2 杀以上）或全爆头（如 `3K 3HS`）的多杀片段，应优先**完整保留全部击杀**，**严禁"
-        "把精彩的前段连杀（如手枪双爆头）裁掉只剩最后 1 杀**；仅当两杀之间存在超过 8 秒纯跑图"
-        "空窗时，才优先截取击杀数最多的紧凑连杀窗口（保多杀优先于保单杀）；\n"
+        f"1. **紧凑节奏 + 长片拆切 + 高保留率（核心）**：本次共 {cand_count} 段候选高光，"
+        f"**请至少保留 {min_keep_count} 段不同原始高光**（比例不低于 {min_keep_ratio:.0%}），"
+        "但**节奏密度优先于拉满整首 BGM 时长**——绝不要为了凑满 3 分钟歌曲而保留"
+        " 10~20 秒跑图/换弹/盯墙发呆画面！\n"
+        "   - **单杀段时长预算**：常规单杀片段控制在 **`2.0~3.2s`**"
+        "（前摇 `0.9~1.4s`、后摇 `0.5~0.9s`；副歌/Drop 高能段收紧到 "
+        "`0.6~1.0s` 前摇 + `0.4~0.7s` 后摇），不要套用千篇一律的 2.2s+1.6s 模板；\n"
+        "   - **长片段必须拆子切片跳过空窗**：包含紧凑连杀（<=3 秒内连杀或 `3K 3HS`）时"
+        "优先**完整保留全部击杀**；但只要同一段原片内相邻两杀间隔 **超过 `4.0s`**"
+        "（纯跑图、换弹或盯掩体等待），请将该原片拆成多个子切片"
+        "（使用 `<clip_id>__s1`、`<clip_id>__s2` 命名，共享同一原片并分别填写各自的 "
+        "`trim_start_sec`、`duration_sec` 与 `kill_offsets_sec`）跳过中间死寂，"
+        "不要整段硬塞进副歌或高能窗口；\n"
+        "   - **主动淘汰脏镜头**：可淘汰确实存在黑屏、加载界面、视角错位、全屏浓烟盲穿看不到目标或 "
+        "60% 以上闪光发白遮挡的镜头；\n"
         f"2. **严禁明显加速（核心）**：所有实战片段 `speed` 必须严格控制在 "
         f"**[{min_spd:.2f}, {max_spd:.2f}]** 范围内（首选 `1.0` 原速）。多杀片段只需对齐"
         "主击杀/首杀或末杀拍点，**严禁为了凑齐段内两次击杀而把全段加速到 1.1x~1.8x 快进**；\n"
-        "3. **重排顺序**：通过 `order_index` 打造起承转合（高光钩子、高潮压轴踩在 BGM Drop）；\n"
-        "4. **转场设计**：克制地为每段设置 `transition_after`（可选 `hard_cut` / `flash_black` / "
-        "`flash_white` / `zoom_blur` / `whip_left` / `crossfade`），同回合连杀优先 `hard_cut`；\n"
-        "5. **卡点微调与片头片尾**：通过微调 `trim_start_sec` 让关键击杀精准踩在 "
-        "`bgm.strong_beats_sec`（4/4 重拍与底鼓重音）或 `bgm.beats_sec` 上；"
+        "3. **音乐结构与起播偏移**：通过 `order_index` 打造起承转合"
+        "（高光钩子、高潮压轴踩在 `bgm.drop_sec`）；若 BGM 开头存在无鼓点清唱/静谧前奏，"
+        "可设置 `bgm_start_offset_sec` 跳过前奏让首段实战直接踩进鼓点；"
+        "`bgm.high_energy_windows` 与副歌区间内**严禁出现 >3.5s 的跑图/换弹/盯掩体空窗**；\n"
+        "4. **转场设计**：同回合连杀与同原片子切片之间优先 `hard_cut`；在进出副歌、Drop 切换"
+        "或跨地图大段落边界适度使用短促 `flash_white` / `flash_black` / `zoom_blur` / "
+        "`whip_left`（`0.10~0.18s`）增强段落呼吸感；\n"
+        "5. **强拍优先对齐与片头片尾**：微调 `trim_start_sec` 让关键击杀优先精准踩在 "
+        "`bgm.strong_beats_sec`（4/4 重拍与底鼓重音）上，其次才是普通 `bgm.beats_sec`；"
+        "`target_beat_sec` 填你实际锚定的那个击杀（首杀或末杀均可）所对准的鼓点时间戳；"
         "`kill_offsets_sec` 按裁切后的源片时间填写，并设计有冲击力的 `intro` / `outro` 文案；\n"
         f"{slowmo_rule}\n"
         "渲染时序参考：\n"
@@ -581,7 +606,8 @@ def _build_director_prompt(
         "其他转场重叠 `transition_duration_sec`）。\n\n"
         f"{mode_block}"
         "输出格式：\n"
-        "- 每个片段的 `clip_id` 必须严格来自下方 `candidate_clips`；\n"
+        "- 每个片段的 `clip_id` 必须来自下方 `candidate_clips`（对长原片拆分多个非连续切点时，"
+        "使用 `<clip_id>__s1`、`<clip_id>__s2` 后缀，确保每条 `clip_id` 全局唯一）；\n"
         "- 只输出合法的纯 JSON 对象，严格匹配输出 JSON Schema。\n\n"
         f"### 输入素材 Brief\n{brief_str}"
         f"{schema_section}"
@@ -600,18 +626,32 @@ def _reconcile_ai_plan(
     baseline_by_id: dict[str, DirectedClipSpec] = {c.clip_id: c for c in baseline.clips}
 
     sanitized_clips: list[dict[str, Any]] = []
+    used_ids: set[str] = set()
     for idx, item in enumerate(raw_plan.get("clips", [])):
         if not isinstance(item, dict):
             continue
-        cid = str(item.get("clip_id", ""))
-        if cid not in clips_by_id:
+        raw_cid = str(item.get("clip_id", "")).strip()
+        base_cid = _base_clip_id(raw_cid)
+        if base_cid not in clips_by_id:
             continue
-        orig = clips_by_id[cid]
-        base_spec = baseline_by_id.get(cid)
+
+        # Allow splitting one recorded clip into non-contiguous sub-clips (`id__s1`, `__s2`)
+        # while guaranteeing every DirectedClipSpec keeps a unique `clip_id`.
+        final_cid = raw_cid
+        if final_cid in used_ids:
+            seq = 2
+            while f"{base_cid}__s{seq}" in used_ids:
+                seq += 1
+            final_cid = f"{base_cid}__s{seq}"
+        used_ids.add(final_cid)
+
+        orig = clips_by_id[base_cid]
+        base_spec = baseline_by_id.get(base_cid)
         merged = dict(item)
+        merged["clip_id"] = final_cid
         # Always trust local recorded path rather than AI-hallucinated paths
         merged["source_path"] = orig.recorded_path or (
-            base_spec.source_path if base_spec else f"{cid}.mp4"
+            base_spec.source_path if base_spec else f"{base_cid}.mp4"
         )
         merged["source_match_index"] = orig.source_match_index
         merged["source_map_name"] = orig.source_map_name or timeline_plan.map_name
@@ -646,27 +686,34 @@ def _reconcile_ai_plan(
     if not sanitized_clips:
         raise ValueError("AI 返回的 DirectorPlan 未包含任何有效的 candidate clip_id。")
 
-    # Enforce minimum keep ratio (never restoring clips flagged as hard recording defects)
+    # Enforce minimum keep ratio across distinct source clips (never restoring hard defects)
     restored_count = 0
     if style.effects_enabled and style.min_keep_ratio > 0.0:
+        distinct_present = {_base_clip_id(str(c["clip_id"])) for c in sanitized_clips}
         min_keep_target = min(
-            len(sanitized_clips), max(1, math.ceil(len(sanitized_clips) * style.min_keep_ratio))
+            len(distinct_present), max(1, math.ceil(len(distinct_present) * style.min_keep_ratio))
         )
         kept_items = [c for c in sanitized_clips if c.get("keep", True)]
-        if len(kept_items) < min_keep_target:
-            dropped_pool = [
-                c
-                for c in sanitized_clips
-                if not c.get("keep", True)
-                and not _is_hard_defect_reason(str(c.get("reason", "")))
-            ]
+        kept_base_ids = {_base_clip_id(str(c["clip_id"])) for c in kept_items}
+        if len(kept_base_ids) < min_keep_target:
+            dropped_by_base: dict[str, dict[str, Any]] = {}
+            for c in sanitized_clips:
+                bc = _base_clip_id(str(c["clip_id"]))
+                if (
+                    not c.get("keep", True)
+                    and bc not in kept_base_ids
+                    and bc not in dropped_by_base
+                    and not _is_hard_defect_reason(str(c.get("reason", "")))
+                ):
+                    dropped_by_base[bc] = c
+            dropped_pool = list(dropped_by_base.values())
             dropped_pool.sort(
                 key=lambda c: (-float(c.get("score", 0.0)), int(c.get("order_index", 0)))
             )
-            needed = min_keep_target - len(kept_items)
+            needed = min_keep_target - len(kept_base_ids)
             restored = dropped_pool[:needed]
             for item in restored:
-                orig = clips_by_id[str(item["clip_id"])]
+                orig = clips_by_id[_base_clip_id(str(item["clip_id"]))]
                 item["keep"] = True
                 item["speed"] = 1.0
                 item["transition_after"] = "hard_cut"
@@ -705,9 +752,10 @@ def _reconcile_ai_plan(
     if not style.effects_enabled and style.ordering_strategy == "chronological":
         sanitized_clips.sort(
             key=lambda item: (
-                clips_by_id[str(item["clip_id"])].source_match_index,
-                clips_by_id[str(item["clip_id"])].round_num,
-                clips_by_id[str(item["clip_id"])].start_tick,
+                clips_by_id[_base_clip_id(str(item["clip_id"]))].source_match_index,
+                clips_by_id[_base_clip_id(str(item["clip_id"]))].round_num,
+                clips_by_id[_base_clip_id(str(item["clip_id"]))].start_tick,
+                float(item.get("trim_start_sec", 0.0)),
             )
         )
         for idx, item in enumerate(sanitized_clips):
@@ -837,7 +885,12 @@ def generate_director_plan(
         and bool(bgm_analysis.beats_sec)
     )
     if should_snap_beats and bgm_analysis is not None:
-        align_plan_to_beats(baseline, bgm_analysis.beats_sec, fps=fps)
+        align_plan_to_beats(
+            baseline,
+            bgm_analysis.beats_sec,
+            fps=fps,
+            strong_beats_sec=bgm_analysis.strong_beats_sec,
+        )
     brief = _build_director_brief(timeline_plan, style, bgm_analysis)
 
     if active_provider == "rule":
@@ -897,6 +950,11 @@ def generate_director_plan(
     )
     plan = _reconcile_ai_plan(raw_plan, timeline_plan, baseline, style, provider=active_provider)
     if should_snap_beats and bgm_analysis is not None:
-        align_plan_to_beats(plan, bgm_analysis.beats_sec, fps=fps)
+        align_plan_to_beats(
+            plan,
+            bgm_analysis.beats_sec,
+            fps=fps,
+            strong_beats_sec=bgm_analysis.strong_beats_sec,
+        )
     _append_dataset_record(config, provider=active_provider, brief=brief, plan=plan)
     return plan, None

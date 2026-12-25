@@ -88,7 +88,9 @@
         .sort((a, b) => (a.keep === b.keep ? a.order_index - b.order_index : a.keep ? -1 : 1))
         .map((dc) => {
           seen.add(dc.clip_id);
-          const tc = tlById.get(dc.clip_id);
+          const baseId = dc.clip_id.replace(/__s\d+$/, "");
+          seen.add(baseId);
+          const tc = tlById.get(dc.clip_id) || tlById.get(baseId);
           const al = alignById.get(dc.clip_id);
           return {
             clip_id: dc.clip_id,
@@ -105,12 +107,12 @@
             target_beat_sec: dc.target_beat_sec,
             transition_after: dc.transition_after || "hard_cut",
             score: tc?.score ?? 30,
-            kills: tc?.clip_kill_count ?? (dc.kill_offsets_sec?.length || 1),
+            kills: dc.kill_offsets_sec?.length || tc?.clip_kill_count || 1,
             headshots: tc?.headshot_count ?? 0,
             tags: tc?.tags || [],
             reason: dc.reason || "",
             recorded: Boolean(tc?.recorded_path || dc.source_path),
-            thumb_url: thumbUrls[dc.clip_id] || "",
+            thumb_url: thumbUrls[dc.clip_id] || thumbUrls[baseId] || "",
             error_ms: al ? al.error_ms : null,
             start_sec: al ? al.start_sec : null,
             from_plan: true,

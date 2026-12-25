@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import bz2
 import contextlib
+import re
 import shutil
 import socket
 import subprocess
@@ -826,7 +827,11 @@ class MatchTimelineService:
             return cached
 
         tl = TimelinePlan.load_json(tl_file)
-        clip_idx = next((i for i, c in enumerate(tl.clips) if c.clip_id == clip_id), None)
+        lookup_id = re.sub(r"__s\d+$", "", clip_id)
+        clip_idx = next(
+            (i for i, c in enumerate(tl.clips) if c.clip_id in (clip_id, lookup_id)),
+            None,
+        )
         clip = tl.clips[clip_idx] if clip_idx is not None else None
         if clip is None:
             return None

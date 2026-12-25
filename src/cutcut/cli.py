@@ -1266,7 +1266,12 @@ def produce_cmd(
                 console.print(f"[yellow]提示: 无法解码 BGM 生成节拍器音轨 ({exc})[/yellow]")
 
     alignments = (
-        align_plan_to_beats(plan, bgm_analysis.beats_sec, fps=fps)
+        align_plan_to_beats(
+            plan,
+            bgm_analysis.beats_sec,
+            fps=fps,
+            strong_beats_sec=bgm_analysis.strong_beats_sec,
+        )
         if snap_beats and bgm_analysis is not None and bgm_analysis.beats_sec
         else compute_clip_beat_alignments(
             plan,
