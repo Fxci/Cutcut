@@ -63,6 +63,11 @@ class StyleBlueprint(BaseModel):
     bgm_volume: float = Field(default=0.38, ge=0.0, le=1.5)
     game_volume: float = Field(default=1.0, ge=0.0, le=2.0)
     duck_on_kills: bool = True
+    min_clip_speed: float = Field(default=0.95, ge=0.5, le=1.0)
+    max_clip_speed: float = Field(default=1.05, ge=1.0, le=2.0)
+    min_keep_ratio: float = Field(default=0.75, ge=0.0, le=1.0)
+    outro_slowmo_sec: float = Field(default=0.0, ge=0.0, le=6.0)
+    outro_slowmo_speed: float = Field(default=0.5, ge=0.25, le=1.0)
     editing_notes: list[str] = Field(
         default_factory=lambda: [
             "同回合连杀优先硬切保持枪感连贯，不堆砌花哨转场。",
@@ -119,6 +124,8 @@ class DirectedClipSpec(BaseModel):
     trim_start_sec: float = Field(default=0.0, ge=0.0)
     duration_sec: float = Field(gt=0.0)
     speed: float = Field(default=1.0, ge=0.5, le=2.0)
+    tail_slowmo_sec: float = Field(default=0.0, ge=0.0, le=6.0)
+    tail_slowmo_speed: float = Field(default=1.0, ge=0.25, le=1.0)
     target_beat_sec: float | None = None
     transition_after: TransitionType = "hard_cut"
     transition_duration_sec: float = Field(default=0.25, ge=0.0, le=1.5)

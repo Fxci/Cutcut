@@ -9,7 +9,39 @@ from pathlib import Path
 
 from cutcut.composer.ffmpeg import FFmpegComposer, RunnerFn, _default_runner
 from cutcut.config import RenderConfig
-from cutcut.director.models import DirectorPlan, TransitionType
+from cutcut.director.models import DirectedClipSpec, DirectorPlan, TransitionType
+
+
+def _atempo_chain(speed: float) -> str:
+    """Build an FFmpeg `atempo` chain supporting speeds outside [0.5, 2.0]."""
+    rem = max(0.125, float(speed))
+    stages: list[str] = []
+    while rem < 0.5 - 1e-6:
+        stages.append("atempo=0.5")
+        rem /= 0.5
+    while rem > 2.0 + 1e-6:
+        stages.append("atempo=2.0")
+        rem /= 2.0
+    stages.append(f"atempo={rem:.6f}")
+    return ",".join(stages)
+
+
+def _has_tail_slowmo(duration_sec: float, tail_slowmo_sec: float, tail_slowmo_speed: float) -> bool:
+    return (
+        tail_slowmo_sec > 0.05
+        and tail_slowmo_speed < 0.999
+        and tail_slowmo_sec < duration_sec - 0.1
+    )
+
+
+def _clip_output_duration_sec(clip: DirectedClipSpec, *, fps: int = 60) -> float:
+    """Frame-quantized output duration accounting for optional ending tail slow-motion."""
+    if _has_tail_slowmo(clip.duration_sec, clip.tail_slowmo_sec, clip.tail_slowmo_speed):
+        normal_src = clip.duration_sec - clip.tail_slowmo_sec
+        raw_out = normal_src / clip.speed + clip.tail_slowmo_sec / clip.tail_slowmo_speed
+    else:
+        raw_out = clip.duration_sec / clip.speed
+    return max(1, round(raw_out * fps)) / fps
 
 
 @dataclass(frozen=True)
@@ -38,7 +70,7 @@ def _plan_segment_specs(
     if plan.intro.enabled and plan.intro.duration_sec > 0:
         segs.append(("__intro__", plan.intro.duration_sec, "flash_black", 0.25))
     for clip in plan.active_clips:
-        out_dur = max(1, round(clip.duration_sec / clip.speed * fps)) / fps
+        out_dur = _clip_output_duration_sec(clip, fps=fps)
         segs.append((clip.clip_id, out_dur, clip.transition_after, clip.transition_duration_sec))
     if plan.outro.enabled and plan.outro.duration_sec > 0:
         segs.append(("__outro__", plan.outro.duration_sec, "hard_cut", 0.0))
@@ -160,9 +192,14 @@ def align_plan_to_beats(
             continue
 
         desired_src_shift = desired_out_delta * clip.speed
+        normal_limit = (
+            clip.duration_sec - clip.tail_slowmo_sec
+            if _has_tail_slowmo(clip.duration_sec, clip.tail_slowmo_sec, clip.tail_slowmo_speed)
+            else clip.duration_sec
+        )
         min_shift = max(
             -clip.trim_start_sec,
-            clip.kill_offsets_sec[-1] - (clip.duration_sec - 0.15),
+            clip.kill_offsets_sec[-1] - (normal_limit - 0.15),
         )
         max_shift = clip.kill_offsets_sec[0] - 0.20
         if min_shift > max_shift:
@@ -395,19 +432,14 @@ class DirectorProducer:
         duration_sec: float,
         speed: float,
         encoder: str,
+        tail_slowmo_sec: float = 0.0,
+        tail_slowmo_speed: float = 1.0,
     ) -> list[str]:
         fps = self.config.fps or 60
-        vf_parts = [
-            f"scale={self.width}:{self.height}:force_original_aspect_ratio=decrease",
-            f"pad={self.width}:{self.height}:(ow-iw)/2:(oh-ih)/2",
-        ]
-        af_parts: list[str] = []
-
-        if abs(speed - 1.0) > 1e-4:
-            vf_parts.extend(["settb=AVTB", f"setpts=(PTS-STARTPTS)/{speed}"])
-            af_parts.append(f"atempo={speed}")
-
-        vf_parts.extend([f"fps={fps}", "format=yuv420p"])
+        scale_pad = (
+            f"scale={self.width}:{self.height}:force_original_aspect_ratio=decrease,"
+            f"pad={self.width}:{self.height}:(ow-iw)/2:(oh-ih)/2"
+        )
 
         cmd = [
             self.config.ffmpeg_path,
@@ -416,10 +448,60 @@ class DirectorProducer:
             "-loglevel",
             "error",
         ]
-        # The in-point belongs to the source. The output limit is in retimed frames.
         if trim_start_sec > 0:
             cmd.extend(["-ss", f"{trim_start_sec:.3f}"])
         cmd.extend(["-i", str(source_path)])
+
+        if _has_tail_slowmo(duration_sec, tail_slowmo_sec, tail_slowmo_speed):
+            normal_src = duration_sec - tail_slowmo_sec
+            raw_out = normal_src / speed + tail_slowmo_sec / tail_slowmo_speed
+            frames = max(1, round(raw_out * fps))
+            v1_pts = (
+                f"settb=AVTB,setpts=(PTS-STARTPTS)/{speed}"
+                if abs(speed - 1.0) > 1e-4
+                else "setpts=PTS-STARTPTS"
+            )
+            a1_tempo = f",{_atempo_chain(speed)}" if abs(speed - 1.0) > 1e-4 else ""
+            slow_atempo = _atempo_chain(tail_slowmo_speed)
+            filter_complex = (
+                f"[0:v]split=2[vs1][vs2];"
+                f"[0:a]asplit=2[as1][as2];"
+                f"[vs1]trim=start=0:end={normal_src:.6f},{v1_pts}[v1];"
+                f"[as1]atrim=start=0:end={normal_src:.6f},asetpts=PTS-STARTPTS{a1_tempo}[a1];"
+                f"[vs2]trim=start={normal_src:.6f}:end={duration_sec:.6f},"
+                f"settb=AVTB,setpts=(PTS-STARTPTS)/{tail_slowmo_speed}[v2];"
+                f"[as2]atrim=start={normal_src:.6f}:end={duration_sec:.6f},"
+                f"asetpts=PTS-STARTPTS,{slow_atempo}[a2];"
+                f"[v1][a1][v2][a2]concat=n=2:v=1:a=1[vcat][acat];"
+                f"[vcat]{scale_pad},fps={fps},format=yuv420p[vout]"
+            )
+            cmd.extend(
+                [
+                    "-filter_complex",
+                    filter_complex,
+                    "-map",
+                    "[vout]",
+                    "-map",
+                    "[acat]",
+                    "-t",
+                    f"{frames / fps:.6f}",
+                ]
+            )
+            cmd.extend(self._encode_args(encoder))
+            cmd.extend(self._audio_args())
+            cmd.extend(["-movflags", "+faststart", str(output_mp4)])
+            return cmd
+
+        vf_parts = [scale_pad]
+        af_parts: list[str] = []
+
+        if abs(speed - 1.0) > 1e-4:
+            vf_parts.extend(["settb=AVTB", f"setpts=(PTS-STARTPTS)/{speed}"])
+            af_parts.append(_atempo_chain(speed))
+
+        vf_parts.extend([f"fps={fps}", "format=yuv420p"])
+
+        # The in-point belongs to the source. The output limit is in retimed frames.
         if duration_sec > 0:
             frames = max(1, round(duration_sec / speed * fps))
             cmd.extend(["-t", f"{frames / fps:.6f}"])
@@ -675,6 +757,7 @@ class DirectorProducer:
             segments.append((intro_mp4, plan.intro.duration_sec, "flash_black", 0.25))
 
         # 2. Prepared Gameplay Clips
+        fps = self.config.fps or 60
         for idx, clip in enumerate(active, start=1):
             src = Path(clip.source_path)
             if not dry_run and not src.exists():
@@ -687,11 +770,13 @@ class DirectorProducer:
                 duration_sec=clip.duration_sec,
                 speed=clip.speed,
                 encoder=encoder,
+                tail_slowmo_sec=clip.tail_slowmo_sec,
+                tail_slowmo_speed=clip.tail_slowmo_speed,
             )
             commands.append(cmd)
             if not dry_run:
                 self._run_checked(cmd)
-            eff_dur = clip.duration_sec / clip.speed
+            eff_dur = _clip_output_duration_sec(clip, fps=fps)
             segments.append(
                 (prep_mp4, eff_dur, clip.transition_after, clip.transition_duration_sec)
             )

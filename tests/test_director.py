@@ -1317,3 +1317,212 @@ def test_align_plan_to_beats_click_track_and_produce_debug_cli(tmp_path: Path) -
     assert "逐段卡点对齐诊断" in res.stdout
     assert "test_4matches_beat_debug.mp4" in res.stdout
     assert DirectorPlan.load_json(plan_file).bgm_start_offset_sec == 20.0
+
+
+def test_speed_cap_keep_ratio_floor_and_outro_slowmo(tmp_path: Path) -> None:
+    from cutcut.director.engine import _build_director_brief, _build_director_prompt
+    from cutcut.director.producer import _atempo_chain, _clip_output_duration_sec
+    from cutcut.models import HighlightClip, KillMarker, TimelinePlan
+
+    # Build 8 candidate clips across rounds
+    clips: list[HighlightClip] = []
+    for i in range(1, 9):
+        clips.append(
+            HighlightClip(
+                clip_id=f"c{i:02d}",
+                round_num=i,
+                player_steamid="76561198000000001",
+                player_name="Fxci",
+                start_tick=i * 1000,
+                end_tick=i * 1000 + 384,
+                duration_sec=6.0 if i != 5 else 12.0,
+                round_kill_count=3,
+                clip_kill_count=2,
+                headshot_count=1,
+                score=25.0 + i * 5.0,
+                tags=["3K", "1HS"],
+                title=f"R{i:02d} | Fxci | 3K",
+                kill_markers=[
+                    KillMarker(
+                        tick=i * 1000 + 192,
+                        offset_sec=3.0,
+                        victim_name=f"v{i}",
+                        weapon="ak47",
+                        headshot=True,
+                    )
+                ],
+                selected=True,
+                recorded_path=str(tmp_path / f"c{i:02d}.mp4"),
+            )
+        )
+    tl = TimelinePlan(
+        demo_path="demo_multi.dem",
+        map_name="de_mirage",
+        target_players=["Fxci"],
+        clips=clips,
+    )
+
+    style = StyleBlueprint(
+        name="beat_sync_test",
+        effects_enabled=True,
+        min_clip_speed=0.95,
+        max_clip_speed=1.05,
+        min_keep_ratio=0.75,
+        outro_slowmo_sec=1.5,
+        outro_slowmo_speed=0.5,
+        intro_duration_sec=0.5,
+        outro_duration_sec=3.0,
+    )
+    styles_dir = tmp_path / "styles"
+    style.save_json(styles_dir / "beat_sync_test.json")
+
+    cfg = CutcutConfig(workspace_dir=str(tmp_path / "work"))
+    cfg.director.styles_dir = str(styles_dir)
+    cfg.director.save_dataset = False
+
+    # Prompt surfaces explicit speed bounds, keep floor (6/8), and ending slow-mo
+    brief = _build_director_brief(tl, style, None)
+    prompt = _build_director_prompt(brief, mode="deep", include_schema=False)
+    assert "至少保留 6 段" in prompt
+    assert "[0.95, 1.05]" in prompt
+    assert "tail_slowmo_sec" in prompt
+
+    # Simulate an over-aggressive AI that speeds up to 1.77x and drops 5/8 clips (1 black screen)
+    ai_response = {
+        "demo_path": "demo_multi.dem",
+        "map_name": "de_mirage",
+        "player_name": "Fxci",
+        "style_name": "beat_sync_test",
+        "provider": "codex",
+        "bgm_start_offset_sec": 0.0,
+        "bgm_volume": 0.85,
+        "game_volume": 0.35,
+        "duck_on_kills": False,
+        "intro": {"enabled": True, "duration_sec": 0.5, "title": "FXCI", "subtitle": ""},
+        "outro": {"enabled": True, "duration_sec": 3.0, "title": "GG", "subtitle": ""},
+        "clips": [
+            {
+                "clip_id": "c01",
+                "source_path": "x",
+                "keep": True,
+                "order_index": 0,
+                "trim_start_sec": 0.5,
+                "duration_sec": 4.5,
+                "speed": 1.77,  # Must be clamped to 1.05
+                "kill_offsets_sec": [2.5],
+                "transition_after": "hard_cut",
+                "transition_duration_sec": 0.0,
+                "reason": "快进过多",
+            },
+            {
+                "clip_id": "c02",
+                "source_path": "x",
+                "keep": True,
+                "order_index": 1,
+                "trim_start_sec": 0.5,
+                "duration_sec": 4.5,
+                "speed": 0.70,  # Must be clamped to 0.95
+                "kill_offsets_sec": [2.5],
+                "transition_after": "hard_cut",
+                "transition_duration_sec": 0.0,
+                "reason": "过慢",
+            },
+            {
+                "clip_id": "c08",
+                "source_path": "x",
+                "keep": True,
+                "order_index": 2,
+                "trim_start_sec": 0.5,
+                "duration_sec": 4.8,
+                "speed": 1.0,
+                "kill_offsets_sec": [2.5],
+                "transition_after": "hard_cut",
+                "transition_duration_sec": 0.0,
+                "reason": "压轴收尾",
+            },
+            {
+                "clip_id": "c07",
+                "source_path": "x",
+                "keep": False,
+                "order_index": 3,
+                "trim_start_sec": 0.0,
+                "duration_sec": 6.0,
+                "speed": 1.0,
+                "reason": "联系表全黑屏坏片，无法辨识",  # Must NOT be restored
+            },
+            *[
+                {
+                    "clip_id": f"c{idx:02d}",
+                    "source_path": "x",
+                    "keep": False,
+                    "order_index": idx + 2,
+                    "trim_start_sec": 0.0,
+                    "duration_sec": 6.0 if idx != 5 else 12.0,
+                    "speed": 1.0,
+                    "reason": "为了压缩片长暂不选用",
+                }
+                for idx in (3, 4, 5, 6)
+            ],
+        ],
+        "reasoning_summary": "初始精简版",
+    }
+
+    def fake_runner(cmd, **kwargs):
+        if "-o" in cmd:
+            Path(cmd[cmd.index("-o") + 1]).write_text(json.dumps(ai_response), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(ai_response), stderr="")
+
+    plan, _ = generate_director_plan(
+        tl,
+        cfg,
+        style_ref="beat_sync_test",
+        provider="codex",
+        which_fn=lambda n: "codex.cmd" if n == "codex" else None,
+        cli_runner=fake_runner,
+    )
+
+    active = plan.active_clips
+    # 1. Retention floor: ceil(8 * 0.75) = 6 kept, hard-defect c07 stays dropped
+    assert len(active) == 6
+    assert "c07" not in {c.clip_id for c in active}
+    # 2. Original finale c08 remains last and receives ending slow-motion tail
+    assert active[-1].clip_id == "c08"
+    assert active[-1].tail_slowmo_sec == pytest.approx(1.5, abs=0.05)
+    assert active[-1].tail_slowmo_speed == pytest.approx(0.5)
+    assert active[-1].transition_after == "flash_black"
+    assert all(c.tail_slowmo_sec == 0.0 for c in active[:-1])
+    # 3. All clip speeds strictly clamped to [0.95, 1.05]
+    assert all(0.95 <= c.speed <= 1.05 for c in active)
+    c01 = next(c for c in active if c.clip_id == "c01")
+    c02 = next(c for c in active if c.clip_id == "c02")
+    assert c01.speed == 1.05
+    assert c02.speed == 0.95
+    # 4. Restored long clip c05 (12s) was compacted around its kill
+    c05 = next(c for c in active if c.clip_id == "c05")
+    assert c05.duration_sec <= 5.0
+
+    # 5. Producer renders tail slow-motion cleanly in one FFmpeg filtergraph & exact 60fps duration
+    assert _atempo_chain(0.4) == "atempo=0.5,atempo=0.800000"
+    assert _clip_output_duration_sec(active[-1], fps=60) == pytest.approx(
+        (active[-1].duration_sec - 1.5) + 1.5 / 0.5,
+        abs=1 / 60,
+    )
+    prod = DirectorProducer(RenderConfig(encoder="h264_nvenc", fps=60))
+    cmd_slow = prod.build_prepare_clip_command(
+        tmp_path / "c08.mp4",
+        tmp_path / "c08_prep.mp4",
+        trim_start_sec=0.5,
+        duration_sec=active[-1].duration_sec,
+        speed=1.0,
+        encoder="h264_nvenc",
+        tail_slowmo_sec=active[-1].tail_slowmo_sec,
+        tail_slowmo_speed=active[-1].tail_slowmo_speed,
+    )
+    assert "-filter_complex" in cmd_slow
+    fc = cmd_slow[cmd_slow.index("-filter_complex") + 1]
+    assert "concat=n=2:v=1:a=1" in fc
+    assert "atempo=0.500000" in fc
+
+    # 6. Updated schemas remain valid under OpenAI strict structured outputs
+    strict_plan = to_openai_strict_schema(DirectorPlan.model_json_schema())
+    assert "tail_slowmo_sec" in strict_plan["$defs"]["DirectedClipSpec"]["required"]

@@ -97,6 +97,8 @@
             trim_start_sec: dc.trim_start_sec,
             duration_sec: dc.duration_sec,
             speed: dc.speed || 1.0,
+            tail_slowmo_sec: dc.tail_slowmo_sec || 0.0,
+            tail_slowmo_speed: dc.tail_slowmo_speed || 1.0,
             target_beat_sec: dc.target_beat_sec,
             transition_after: dc.transition_after || "hard_cut",
             score: tc?.score ?? 30,
@@ -322,10 +324,16 @@
     const isNative = state.selectedStyle === "native";
 
     $("seqKept").textContent = `${kept.length} 段`;
-    const totalDur = kept.reduce(
-      (sum, c) => sum + Number(c.duration_sec || 0) / Number(c.speed || 1),
-      0
-    );
+    const totalDur = kept.reduce((sum, c) => {
+      const dur = Number(c.duration_sec || 0);
+      const spd = Number(c.speed || 1);
+      const slowSec = Number(c.tail_slowmo_sec || 0);
+      const slowSpd = Number(c.tail_slowmo_speed || 1);
+      if (slowSec > 0.05 && slowSpd < 0.999 && slowSec < dur - 0.1) {
+        return sum + (dur - slowSec) / spd + slowSec / slowSpd;
+      }
+      return sum + dur / spd;
+    }, 0);
     const introDur = !isNative && plan?.intro?.enabled ? Number(plan.intro.duration_sec || 0) : 0;
     const outroDur = !isNative && plan?.outro?.enabled ? Number(plan.outro.duration_sec || 0) : 0;
     const estTotal = totalDur + introDur + outroDur;
@@ -580,9 +588,13 @@
           c.target_beat_sec != null
             ? `${c.target_beat_sec.toFixed(2)}s 拍`
             : `${c.kills} 杀 · 评分 ${Number(c.score || 0).toFixed(0)}`;
+        const slowSuffix =
+          c.tail_slowmo_sec > 0.05 && c.tail_slowmo_speed < 0.999
+            ? ` / 尾慢 ${Number(c.tail_slowmo_speed).toFixed(2)}x`
+            : "";
         const metrics = `${Number(c.duration_sec || 0).toFixed(1)}s / ${beatLabel} / ${Number(
           c.speed || 1
-        ).toFixed(2)}x`;
+        ).toFixed(2)}x${slowSuffix}`;
         const recPill = c.recorded
           ? `<span class="pill-tag ok">已录制</span>`
           : `<span class="pill-tag">待录制</span>`;

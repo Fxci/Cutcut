@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -35,6 +36,81 @@ from cutcut.models import HighlightClip, TimelinePlan
 ProviderName = Literal["agy", "codex", "manual", "rule"]
 DirectorMode = Literal["deep", "fast"]
 _MAX_BRIEF_BEATS = 1500
+_HARD_DEFECT_KEYWORDS = (
+    "黑屏",
+    "加载",
+    "错位",
+    "坏片",
+    "无画面",
+    "损坏",
+    "black",
+    "corrupt",
+    "loading",
+)
+
+
+def _is_hard_defect_reason(reason: str) -> bool:
+    low = reason.lower()
+    return any(kw in low for kw in _HARD_DEFECT_KEYWORDS)
+
+
+def _apply_outro_slowmo(
+    plan: DirectorPlan,
+    style: StyleBlueprint,
+    clips_by_id: dict[str, HighlightClip],
+) -> None:
+    """Apply style-configured ending slow-motion tail to the final kept clip."""
+    for clip in plan.clips:
+        if not style.effects_enabled or style.outro_slowmo_sec <= 0.0:
+            clip.tail_slowmo_sec = 0.0
+            clip.tail_slowmo_speed = 1.0
+
+    if (
+        not style.effects_enabled
+        or style.outro_slowmo_sec <= 0.0
+        or style.outro_slowmo_speed >= 0.999
+    ):
+        return
+
+    active = plan.active_clips
+    if not active:
+        return
+
+    # Keep tail slow-motion strictly on the finale clip to avoid mid-video pacing drops
+    for clip in active[:-1]:
+        clip.tail_slowmo_sec = 0.0
+        clip.tail_slowmo_speed = 1.0
+
+    last_clip = active[-1]
+    last_kill = max(last_clip.kill_offsets_sec) if last_clip.kill_offsets_sec else 0.0
+    safe_start = last_kill + 0.25 if last_clip.kill_offsets_sec else 0.0
+
+    # If the source clip has extra recorded tail after the last kill, extend smoothly for slow-mo
+    orig = clips_by_id.get(last_clip.clip_id)
+    if orig is not None:
+        max_avail_dur = max(last_clip.duration_sec, orig.duration_sec - last_clip.trim_start_sec)
+        desired_dur = safe_start + style.outro_slowmo_sec
+        if last_clip.duration_sec < desired_dur <= max_avail_dur + 0.01:
+            last_clip.duration_sec = round(min(max_avail_dur, desired_dur), 3)
+
+    available_tail = max(0.0, last_clip.duration_sec - safe_start)
+    requested_tail = (
+        last_clip.tail_slowmo_sec if last_clip.tail_slowmo_sec >= 0.3 else style.outro_slowmo_sec
+    )
+    eff_tail = round(min(requested_tail, available_tail, last_clip.duration_sec * 0.6), 3)
+    if eff_tail >= 0.3:
+        last_clip.tail_slowmo_sec = eff_tail
+        last_clip.tail_slowmo_speed = (
+            last_clip.tail_slowmo_speed
+            if 0.25 <= last_clip.tail_slowmo_speed < 0.999
+            else style.outro_slowmo_speed
+        )
+        if plan.outro.enabled and last_clip.transition_after == "hard_cut":
+            last_clip.transition_after = "flash_black"
+            last_clip.transition_duration_sec = 0.35
+    else:
+        last_clip.tail_slowmo_sec = 0.0
+        last_clip.tail_slowmo_speed = 1.0
 
 
 def _build_style_extract_prompt(
@@ -345,7 +421,7 @@ def _build_rule_director_plan(
         )
     )
 
-    return DirectorPlan(
+    plan = DirectorPlan(
         demo_path=timeline_plan.demo_path,
         timeline_path=timeline_path,
         map_name=timeline_plan.map_name,
@@ -362,6 +438,8 @@ def _build_rule_director_plan(
         clips=directed_clips,
         reasoning_summary=summary,
     )
+    _apply_outro_slowmo(plan, style, {c.clip_id: c for c in selected})
+    return plan
 
 
 def _select_brief_beats(beats: list[float], drop_sec: float | None) -> list[float]:
@@ -430,6 +508,27 @@ def _build_director_prompt(
     include_schema: bool = True,
 ) -> str:
     brief_str = json.dumps(brief, indent=2, ensure_ascii=False)
+    style_bp = brief.get("style_blueprint", {}) or {}
+    min_spd = float(style_bp.get("min_clip_speed", 0.95))
+    max_spd = float(style_bp.get("max_clip_speed", 1.05))
+    min_keep_ratio = float(style_bp.get("min_keep_ratio", 0.75))
+    cand_count = len(brief.get("candidate_clips", []))
+    min_keep_count = min(cand_count, max(1, math.ceil(cand_count * min_keep_ratio)))
+    slowmo_sec = float(style_bp.get("outro_slowmo_sec", 0.0))
+    slowmo_spd = float(style_bp.get("outro_slowmo_speed", 0.5))
+
+    slowmo_rule = (
+        f"6. **结尾慢动作收尾**：请为最后一个保留片段在末杀之后预留约 {slowmo_sec + 0.3:.1f}s "
+        f"切刀/胜利画面，并设置 `tail_slowmo_sec`（约 {slowmo_sec:.1f}s）与 "
+        f"`tail_slowmo_speed`（{slowmo_spd:.2f}），其余常规片段保持 "
+        "`tail_slowmo_sec = 0.0`、`tail_slowmo_speed = 1.0`；\n"
+        if slowmo_sec > 0.0
+        else (
+            "6. **常规片段不启用尾段慢放**："
+            "保持 `tail_slowmo_sec = 0.0`、`tail_slowmo_speed = 1.0`；\n"
+        )
+    )
+
     if mode == "fast":
         mode_block = (
             "### 执行模式：FAST（快速纯编排）\n"
@@ -456,22 +555,29 @@ def _build_director_prompt(
         "你是一位专业 CS2 高光集锦剪辑导演（AI Director）。\n"
         "请根据下方候选高光片段的对局数据、参考风格配方（StyleBlueprint）、BGM 节拍与高潮点"
         "（以及附带的关键帧联系表图像，如有），输出完整的剪辑决策方案（DirectorPlan JSON）。\n\n"
-        "你可以：\n"
-        "1. **选片**：淘汰较水、黑屏或重复感强的片段（将 `keep` 设为 `false`），保留最燃镜头；\n"
-        "2. **重排顺序**：通过 `order_index` 打造起承转合（如高光钩子、高潮压轴在 BGM Drop）；\n"
-        "3. **转场设计**：克制地为每段设置 `transition_after`（可选 `hard_cut` / `flash_black` / "
+        "编排原则与硬性约束：\n"
+        f"1. **高保留率选片（核心）**：本次共 {cand_count} 段候选高光，**请至少保留 "
+        f"{min_keep_count} 段**（比例不低于 {min_keep_ratio:.0%}）。仅淘汰确实存在黑屏、"
+        "加载界面、视角错位或严重闪光遮挡的坏片；不要为了硬压缩成 40~50 秒短片而大面积砍掉"
+        "正常精彩镜头，请充分利用整首 BGM 的长度与多段高能副歌区间。若某段多杀跨度过长（如 "
+        "10~20 秒），可裁剪其中最紧凑的一杀或连杀窗口保留上片，不要直接整段淘汰；\n"
+        f"2. **严禁明显加速（核心）**：所有实战片段 `speed` 必须严格控制在 "
+        f"**[{min_spd:.2f}, {max_spd:.2f}]** 范围内（首选 `1.0` 原速）。多杀片段只需对齐"
+        "主击杀/首杀或末杀拍点，**严禁为了凑齐段内两次击杀而把全段加速到 1.1x~1.8x 快进**；\n"
+        "3. **重排顺序**：通过 `order_index` 打造起承转合（高光钩子、高潮压轴踩在 BGM Drop）；\n"
+        "4. **转场设计**：克制地为每段设置 `transition_after`（可选 `hard_cut` / `flash_black` / "
         "`flash_white` / `zoom_blur` / `whip_left` / `crossfade`），同回合连杀优先 `hard_cut`；\n"
-        "4. **片头片尾文案**：设计有冲击力的 `intro` 和 `outro` 标题与副标题；\n"
-        "5. **卡点微调**：在 `trim_start_sec` 允许范围内微调入点或填 `target_beat_sec`，"
-        "优先让关键击杀精准踩在 `bgm.strong_beats_sec`（4/4 重拍与底鼓重音）或 `bgm.beats_sec` 上；"
-        "`kill_offsets_sec` 请按裁切后的源片时间填写。\n\n"
+        "5. **卡点微调与片头片尾**：通过微调 `trim_start_sec` 让关键击杀精准踩在 "
+        "`bgm.strong_beats_sec`（4/4 重拍与底鼓重音）或 `bgm.beats_sec` 上；"
+        "`kill_offsets_sec` 按裁切后的源片时间填写，并设计有冲击力的 `intro` / `outro` 文案；\n"
+        f"{slowmo_rule}\n"
         "渲染时序参考：\n"
         "- 若启用片头，片头与首段之间会自动叠加 "
         "`min(0.25, intro.duration_sec * 0.35)` 秒 `flash_black` 过渡；\n"
         "- 存在片头或任意非硬切转场时，渲染器通过 `xfade` 拼接片段（`hard_cut` 重叠 `0.04s`，"
         "其他转场重叠 `transition_duration_sec`）。\n\n"
         f"{mode_block}"
-        "重要约束：\n"
+        "输出格式：\n"
         "- 每个片段的 `clip_id` 必须严格来自下方 `candidate_clips`；\n"
         "- 只输出合法的纯 JSON 对象，严格匹配输出 JSON Schema。\n\n"
         f"### 输入素材 Brief\n{brief_str}"
@@ -515,18 +621,77 @@ def _reconcile_ai_plan(
         merged.setdefault("score", orig.score)
         merged.setdefault("tags", list(orig.tags))
 
-        # Enforce zero-effect native invariants when style disables effects
+        # Enforce style speed bounds & zero-effect native invariants
         if not style.effects_enabled:
             merged["speed"] = 1.0
+            merged["tail_slowmo_sec"] = 0.0
+            merged["tail_slowmo_speed"] = 1.0
             merged["transition_after"] = "hard_cut"
             merged["transition_duration_sec"] = 0.0
             merged["target_beat_sec"] = None
             merged["trim_start_sec"] = max(0.0, orig.trim_start_sec)
+        else:
+            raw_speed = float(merged.get("speed", 1.0))
+            merged["speed"] = round(
+                max(style.min_clip_speed, min(style.max_clip_speed, raw_speed)), 4
+            )
+            merged.setdefault("tail_slowmo_sec", 0.0)
+            merged.setdefault("tail_slowmo_speed", 1.0)
 
         sanitized_clips.append(merged)
 
     if not sanitized_clips:
         raise ValueError("AI 返回的 DirectorPlan 未包含任何有效的 candidate clip_id。")
+
+    # Enforce minimum keep ratio (never restoring clips flagged as hard recording defects)
+    restored_count = 0
+    if style.effects_enabled and style.min_keep_ratio > 0.0:
+        min_keep_target = min(
+            len(sanitized_clips), max(1, math.ceil(len(sanitized_clips) * style.min_keep_ratio))
+        )
+        kept_items = [c for c in sanitized_clips if c.get("keep", True)]
+        if len(kept_items) < min_keep_target:
+            dropped_pool = [
+                c
+                for c in sanitized_clips
+                if not c.get("keep", True)
+                and not _is_hard_defect_reason(str(c.get("reason", "")))
+            ]
+            dropped_pool.sort(
+                key=lambda c: (-float(c.get("score", 0.0)), int(c.get("order_index", 0)))
+            )
+            needed = min_keep_target - len(kept_items)
+            restored = dropped_pool[:needed]
+            for item in restored:
+                orig = clips_by_id[str(item["clip_id"])]
+                item["keep"] = True
+                item["speed"] = 1.0
+                item["transition_after"] = "hard_cut"
+                item["transition_duration_sec"] = 0.0
+                # Compact overly long (>8s) restored clips cleanly around their primary kill
+                if orig.duration_sec > 8.0 and orig.kill_markers:
+                    first_k = orig.kill_markers[0].offset_sec
+                    trim_s = round(max(0.0, first_k - 2.0), 3)
+                    trim_e = round(min(orig.duration_sec, first_k + 2.2), 3)
+                    item["trim_start_sec"] = trim_s
+                    item["duration_sec"] = round(max(1.5, trim_e - trim_s), 3)
+                    item["kill_offsets_sec"] = [
+                        round(m.offset_sec - trim_s, 3)
+                        for m in orig.kill_markers
+                        if trim_s <= m.offset_sec <= trim_e
+                    ]
+                item["reason"] = f"按风格保底保留率自动补回高光（原说明：{item.get('reason', '')}）"
+            restored_count = len(restored)
+            if restored_count > 0:
+                kept_ordered = sorted(kept_items, key=lambda c: int(c.get("order_index", 0)))
+                # Keep original finale clip at the very end for closing slow-motion
+                if len(kept_ordered) >= 1:
+                    new_kept = [*kept_ordered[:-1], *restored, kept_ordered[-1]]
+                else:
+                    new_kept = restored
+                still_dropped = [c for c in sanitized_clips if not c.get("keep", True)]
+                for idx, item in enumerate([*new_kept, *still_dropped]):
+                    item["order_index"] = idx
 
     if not style.effects_enabled and style.ordering_strategy == "chronological":
         sanitized_clips.sort(
@@ -548,6 +713,13 @@ def _reconcile_ai_plan(
     payload["provider"] = provider
     payload["bgm_path"] = baseline.bgm_path
     payload["clips"] = sanitized_clips
+    if restored_count > 0:
+        prev_note = str(payload.get("reasoning_summary", "")).strip()
+        extra = (
+            f"（已按风格最低保留率 {style.min_keep_ratio:.0%} "
+            f"自动补回 {restored_count} 段有效高光）"
+        )
+        payload["reasoning_summary"] = f"{prev_note} {extra}".strip()
 
     if not style.effects_enabled:
         payload["bgm_path"] = None
@@ -557,7 +729,9 @@ def _reconcile_ai_plan(
         payload["intro"] = baseline.intro.model_dump()
         payload["outro"] = baseline.outro.model_dump()
 
-    return DirectorPlan.model_validate(payload)
+    validated = DirectorPlan.model_validate(payload)
+    _apply_outro_slowmo(validated, style, clips_by_id)
+    return validated
 
 
 def _append_dataset_record(

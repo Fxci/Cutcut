@@ -53,6 +53,11 @@ def build_native_style() -> StyleBlueprint:
         bgm_volume=0.0,
         game_volume=1.0,
         duck_on_kills=False,
+        min_clip_speed=1.0,
+        max_clip_speed=1.0,
+        min_keep_ratio=1.0,
+        outro_slowmo_sec=0.0,
+        outro_slowmo_speed=1.0,
         editing_notes=[
             "严格按比赛回合与时间先后顺序（chronological）依次拼接高光，不打乱叙事顺序。",
             "全程使用原生硬切（hard_cut），各片段内不添加任何画面转场、滤镜特效或变速。",
@@ -83,6 +88,11 @@ def build_imported_style() -> StyleBlueprint:
         bgm_volume=0.38,
         game_volume=1.0,
         duck_on_kills=True,
+        min_clip_speed=0.95,
+        max_clip_speed=1.05,
+        min_keep_ratio=0.75,
+        outro_slowmo_sec=1.2,
+        outro_slowmo_speed=0.5,
         editing_notes=[
             "同回合连杀优先硬切保持枪感连贯，不堆砌花哨转场。",
             "跨回合或大高潮前使用 0.25s 闪黑/推进模糊转场承接。",
