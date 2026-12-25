@@ -173,6 +173,21 @@ def test_bridge_command_building_and_json_extraction(tmp_path: Path) -> None:
     assert stdin_agy is None
     assert "Ubuntu-22.04" in cmd_agy
     assert "--model gemini-4-neon" in cmd_agy[-1]
+    assert "< " in cmd_agy[-1]
+    assert "$(cat " not in cmd_agy[-1]
+
+    # Large prompt on Windows native agy must go over stdin (avoids WinError 206 argv limit)
+    huge_prompt = tmp_path / "huge_prompt.txt"
+    huge_text = "clip_data\n" * 4500  # >45 KB (>32,767 Windows CreateProcess limit)
+    huge_prompt.write_text(huge_text, encoding="utf-8")
+    rt_agy_native = CLIRuntime("agy", "native", r"D:\CLI\agy.EXE")
+    cmd_agy_nat, stdin_agy_nat = build_bridge_command(
+        rt_agy_native, "agy", cfg, cwd=tmp_path, prompt_file=huge_prompt
+    )
+    assert stdin_agy_nat == huge_text
+    assert sum(len(arg) for arg in cmd_agy_nat) < 500
+    assert cmd_agy_nat[0] == r"D:\CLI\agy.EXE"
+    assert "--output-format" in cmd_agy_nat
 
     rt_codex_wsl = CLIRuntime("codex", "wsl", "/usr/local/bin/codex", "Ubuntu-22.04")
     cmd_codex, stdin_codex = build_bridge_command(

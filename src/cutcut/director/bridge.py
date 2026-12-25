@@ -21,6 +21,10 @@ RunnerFn = Callable[..., subprocess.CompletedProcess[str]]
 _DRIVE_RE = re.compile(r"^([A-Za-z]):[\\/](.*)$")
 _FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", re.DOTALL | re.IGNORECASE)
 _IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+_AGY_STDIN_INSTRUCTION = (
+    "Follow all instructions, constraints, and data provided via stdin strictly, "
+    "and return ONLY the required JSON object."
+)
 _STRICT_UNSUPPORTED_KEYS = frozenset(
     {
         "default",
@@ -351,13 +355,20 @@ def build_bridge_command(
     )
     if runtime.mode == "native":
         if provider == "agy":
-            prompt_text = prompt_file.read_text(encoding="utf-8")
-            cmd = [runtime.executable, "-p", prompt_text, "--output-format", "json"]
+            # Pipe full prompt over stdin so large multi-match prompts never hit
+            # Windows CreateProcess 32,767-char argv limit (WinError 206).
+            cmd = [
+                runtime.executable,
+                "-p",
+                _AGY_STDIN_INSTRUCTION,
+                "--output-format",
+                "json",
+            ]
             if config.agy_model:
                 cmd.extend(["--model", config.agy_model])
             if config.agy_effort:
                 cmd.extend(["--effort", config.agy_effort])
-            return cmd, None
+            return cmd, prompt_file.read_text(encoding="utf-8")
 
         # codex exec reads prompt cleanly from stdin `-`
         cmd = [runtime.executable, "exec"]
@@ -385,7 +396,7 @@ def build_bridge_command(
         parts = [
             shlex.quote(runtime.executable),
             "-p",
-            f'"$(cat {wsl_prompt})"',
+            shlex.quote(_AGY_STDIN_INSTRUCTION),
             "--output-format",
             "json",
         ]
@@ -393,7 +404,7 @@ def build_bridge_command(
             parts.extend(["--model", shlex.quote(config.agy_model)])
         if config.agy_effort:
             parts.extend(["--effort", shlex.quote(config.agy_effort)])
-        inner_cmd = f"cd {wsl_cwd} && {' '.join(parts)}"
+        inner_cmd = f"cd {wsl_cwd} && {' '.join(parts)} < {wsl_prompt}"
     else:
         parts = [shlex.quote(runtime.executable), "exec"]
         if config.codex_model:
