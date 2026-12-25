@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator
+import sys
+from collections.abc import AsyncGenerator, Callable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -46,7 +47,18 @@ from cutcut.web.schemas import (
 )
 from cutcut.web.service import MatchTimelineService
 
-STATIC_DIR = Path(__file__).parent / "static"
+
+def _resolve_static_dir() -> Path:
+    """Resolve `web/static` for both editable installs and PyInstaller bundles."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bundled = Path(meipass) / "cutcut" / "web" / "static"
+        if bundled.exists():
+            return bundled
+    return Path(__file__).parent / "static"
+
+
+STATIC_DIR = _resolve_static_dir()
 
 
 def create_app(
@@ -62,7 +74,21 @@ def create_app(
     svc = service or MatchTimelineService(cfg)
     jobs = job_manager or PipelineJobManager(cfg, svc)
 
-    app = FastAPI(title="Cutcut Timeline Editor", version="0.1.0")
+    app = FastAPI(title="Cutcut Studio", version="0.1.0")
+
+    @app.middleware("http")
+    async def _no_cache_ui_assets(
+        request: Request,
+        call_next: Callable[[Request], Any],
+    ) -> Response:
+        response: Response = await call_next(request)
+        path = request.url.path
+        if path == "/" or path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+            response.headers["Pragma"] = "no-cache"
+            response.headers["Expires"] = "0"
+        return response
+
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 

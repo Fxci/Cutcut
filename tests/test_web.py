@@ -47,9 +47,15 @@ def test_web_serves_static_ui_and_bootstrap(tmp_path: Path) -> None:
     resp_index = client.get("/")
     assert resp_index.status_code == 200
     assert "Cutcut" in resp_index.text
+    assert "no-store" in resp_index.headers.get("cache-control", "")
 
-    assert client.get("/static/style.css").status_code == 200
-    assert client.get("/static/app.js").status_code == 200
+    resp_css = client.get("/static/style.css")
+    assert resp_css.status_code == 200
+    assert "no-store" in resp_css.headers.get("cache-control", "")
+
+    resp_js = client.get("/static/app.js")
+    assert resp_js.status_code == 200
+    assert "no-store" in resp_js.headers.get("cache-control", "")
 
     boot = client.get("/api/bootstrap").json()
     assert boot["initial_demo"] == str(demo_file)
@@ -529,3 +535,95 @@ def test_studio_async_jobs_analyze_record_direct_and_produce_dry_run(
     ).json()
     st_native = _wait_job(client, j_native["job_id"])
     assert st_native["status"] == "completed", st_native
+
+
+def test_desktop_app_launcher_workdir_port_and_build_script(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import importlib.util
+    import socket
+    from types import SimpleNamespace
+
+    from typer.testing import CliRunner
+
+    import cutcut.cli as cli_module
+    from cutcut.web.desktop import launch_desktop_app, pick_free_port, resolve_runtime_workdir
+
+    # 1. Frozen exe inside dist/Cutcut/Cutcut.exe walks up to locate repo's cutcut.toml
+    repo = tmp_path / "repo"
+    exe_file = repo / "dist" / "Cutcut" / "Cutcut.exe"
+    exe_file.parent.mkdir(parents=True)
+    exe_file.write_bytes(b"MZ")
+    (repo / "cutcut.toml").write_text("", encoding="utf-8")
+
+    other_cwd = tmp_path / "elsewhere"
+    other_cwd.mkdir()
+    assert (
+        resolve_runtime_workdir(cwd=other_cwd, executable=exe_file, frozen=True) == repo.resolve()
+    )
+    assert (
+        resolve_runtime_workdir(cwd=other_cwd, executable=exe_file, frozen=False)
+        == other_cwd.resolve()
+    )
+
+    # 2. pick_free_port falls back cleanly when preferred port is already occupied
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        busy_port = occupied.getsockname()[1]
+        free_port = pick_free_port("127.0.0.1", preferred=busy_port)
+        assert free_port > 0
+        assert free_port != busy_port
+
+    # 3. launch_desktop_app boots real uvicorn server, passes ready URL to webview, and shuts down
+    captured: dict[str, object] = {}
+
+    def fake_create_window(**kwargs: object) -> None:
+        captured["window"] = kwargs
+
+    def fake_start(**kwargs: object) -> None:
+        captured["start"] = kwargs
+
+    fake_webview = SimpleNamespace(create_window=fake_create_window, start=fake_start)
+    cfg = CutcutConfig(workspace_dir=str(tmp_path / "ws"))
+    launch_desktop_app(cfg, port=0, width=1280, height=800, webview_module=fake_webview)
+
+    win_kwargs = captured["window"]
+    assert isinstance(win_kwargs, dict)
+    assert str(win_kwargs["url"]).startswith("http://127.0.0.1:")
+    assert win_kwargs["width"] == 1280
+    assert win_kwargs["height"] == 800
+
+    # 4. CLI `cutcut app` forwards cleanly and surfaces friendly error on RuntimeError
+    called: dict[str, object] = {}
+
+    def stub_launch(c, **kw):
+        called["ok"] = True
+        called.update(kw)
+
+    monkeypatch.setattr("cutcut.web.desktop.launch_desktop_app", stub_launch)
+    cli_runner = CliRunner()
+    res_ok = cli_runner.invoke(cli_module.app, ["app", "--port", "9001", "--width", "1200"])
+    assert res_ok.exit_code == 0, res_ok.stdout
+    assert called["ok"] is True
+    assert called["port"] == 9001
+    assert called["width"] == 1200
+
+    # 5. PyInstaller packaging script builds expected onedir / onefile commands
+    spec = importlib.util.spec_from_file_location(
+        "build_exe_mod", Path(__file__).resolve().parent.parent / "scripts" / "build_exe.py"
+    )
+    assert spec is not None and spec.loader is not None
+    build_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build_mod)
+
+    cmd_dir = build_mod.build_pyinstaller_command(onefile=False, console=False)
+    assert "--onedir" in cmd_dir
+    assert "--windowed" in cmd_dir
+    assert "webview" in cmd_dir
+    assert "demoparser2" in cmd_dir
+    assert any("cutcut/web/static" in part for part in cmd_dir)
+
+    cmd_one = build_mod.build_pyinstaller_command(onefile=True, console=True)
+    assert "--onefile" in cmd_one
+    assert "--console" in cmd_one

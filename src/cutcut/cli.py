@@ -646,10 +646,10 @@ def ui_cmd(
 
     console.print(
         Panel(
-            f"Cutcut 可视化时间轴已启动：[bold cyan]{url}[/bold cyan]\n"
-            "- 默认展示系统推荐高光，同时标出目标玩家整局所有击杀与死亡时间点\n"
-            "- 按 [bold]Ctrl+C[/bold] 停止服务",
-            title="Cutcut Timeline Studio",
+            f"Cutcut Studio 控台已启动：[bold cyan]{url}[/bold cyan]\n"
+            "- 四步一体化工作台：导入解析 -> 选片录片 -> 风格卡点 -> 压制导出\n"
+            "- 按 [bold]Ctrl+C[/bold] 停止服务（如需独立桌面窗口请使用 `uv run cutcut app`）",
+            title="Cutcut Studio",
             border_style="cyan",
         )
     )
@@ -658,6 +658,62 @@ def ui_cmd(
         threading.Timer(0.8, webbrowser.open, args=[url]).start()
 
     uvicorn.run(web_app, host=host, port=port, log_level="warning")
+
+
+@app.command("app")
+def app_cmd(
+    demo_path: Annotated[
+        Path | None,
+        typer.Argument(help="可选：启动时自动预选的 .dem 或 .dem.bz2 文件路径"),
+    ] = None,
+    player: Annotated[
+        str | None,
+        typer.Option("--player", "-p", help="可选：默认选中的目标玩家昵称或 SteamID"),
+    ] = None,
+    host: Annotated[
+        str,
+        typer.Option("--host", help="内部服务监听地址"),
+    ] = "127.0.0.1",
+    port: Annotated[
+        int,
+        typer.Option("--port", help="内部服务端口（0 表示自动选空闲端口）"),
+    ] = 0,
+    width: Annotated[
+        int,
+        typer.Option("--width", help="窗口初始宽度"),
+    ] = 1440,
+    height: Annotated[
+        int,
+        typer.Option("--height", help="窗口初始高度"),
+    ] = 920,
+    debug: Annotated[
+        bool,
+        typer.Option("--debug", help="开启 WebView 开发者调试工具"),
+    ] = False,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="cutcut.toml 路径"),
+    ] = None,
+) -> None:
+    """以原生桌面窗口模式启动 Cutcut Studio（基于 pywebview / Edge WebView2）。"""
+    from cutcut.web.desktop import launch_desktop_app
+
+    cfg = _load_config(config)
+    initial_demo = str(demo_path.resolve()) if demo_path is not None else None
+    try:
+        launch_desktop_app(
+            cfg,
+            initial_demo=initial_demo,
+            initial_player=player,
+            host=host,
+            port=port,
+            width=width,
+            height=height,
+            debug=debug,
+        )
+    except RuntimeError as exc:
+        console.print(f"[red]桌面窗口启动失败:[/red] {exc}")
+        raise typer.Exit(code=1) from None
 
 
 def _format_ordering(strategy: str) -> str:

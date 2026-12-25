@@ -26,6 +26,13 @@ dev = [
     "pytest>=8.3.0",
     "ruff>=0.6.0",
 ]
+desktop = [
+    "pywebview>=5.3",
+]
+build = [
+    "pywebview>=5.3",
+    "pyinstaller>=6.10",
+]
 
 [project.scripts]
 cutcut = "cutcut.cli:app"
