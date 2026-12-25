@@ -93,6 +93,7 @@ class CS2OBSRecorder(RecorderBackend):
         # The UI reads its initial mode on playdemo. "demoui false" cycles modes.
         cmds = ["demo_ui_mode 0"] if self.cs2_config.hide_demoui else []
         cmds.append(f'playdemo "{demo_play_arg}"')
+        cmds.append("snd_mute_losefocus 0")
         if self.cs2_config.hide_demoui:
             cmds.append("cl_spec_show_bindings 0")
         if self.cs2_config.disable_autodirector:

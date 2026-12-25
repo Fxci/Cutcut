@@ -556,11 +556,13 @@ def _build_director_prompt(
         "请根据下方候选高光片段的对局数据、参考风格配方（StyleBlueprint）、BGM 节拍与高潮点"
         "（以及附带的关键帧联系表图像，如有），输出完整的剪辑决策方案（DirectorPlan JSON）。\n\n"
         "编排原则与硬性约束：\n"
-        f"1. **高保留率选片（核心）**：本次共 {cand_count} 段候选高光，**请至少保留 "
+        f"1. **高保留率与完整连杀原则（核心）**：本次共 {cand_count} 段候选高光，**请至少保留 "
         f"{min_keep_count} 段**（比例不低于 {min_keep_ratio:.0%}）。仅淘汰确实存在黑屏、"
         "加载界面、视角错位或严重闪光遮挡的坏片；不要为了硬压缩成 40~50 秒短片而大面积砍掉"
-        "正常精彩镜头，请充分利用整首 BGM 的长度与多段高能副歌区间。若某段多杀跨度过长（如 "
-        "10~20 秒），可裁剪其中最紧凑的一杀或连杀窗口保留上片，不要直接整段淘汰；\n"
+        "正常精彩镜头，请充分利用整首 BGM 的长度与多段高能副歌区间。对于包含紧凑连杀（如 3 秒内"
+        "连续 2 杀以上）或全爆头（如 `3K 3HS`）的多杀片段，应优先**完整保留全部击杀**，**严禁"
+        "把精彩的前段连杀（如手枪双爆头）裁掉只剩最后 1 杀**；仅当两杀之间存在超过 8 秒纯跑图"
+        "空窗时，才优先截取击杀数最多的紧凑连杀窗口（保多杀优先于保单杀）；\n"
         f"2. **严禁明显加速（核心）**：所有实战片段 `speed` 必须严格控制在 "
         f"**[{min_spd:.2f}, {max_spd:.2f}]** 范围内（首选 `1.0` 原速）。多杀片段只需对齐"
         "主击杀/首杀或末杀拍点，**严禁为了凑齐段内两次击杀而把全段加速到 1.1x~1.8x 快进**；\n"
@@ -668,11 +670,17 @@ def _reconcile_ai_plan(
                 item["speed"] = 1.0
                 item["transition_after"] = "hard_cut"
                 item["transition_duration_sec"] = 0.0
-                # Compact overly long (>8s) restored clips cleanly around their primary kill
+                # Compact overly long (>8s) restored clips around their densest kill burst
                 if orig.duration_sec > 8.0 and orig.kill_markers:
                     first_k = orig.kill_markers[0].offset_sec
+                    burst_end = first_k
+                    for m in orig.kill_markers[1:]:
+                        if m.offset_sec - burst_end <= 4.5:
+                            burst_end = m.offset_sec
+                        else:
+                            break
                     trim_s = round(max(0.0, first_k - 2.0), 3)
-                    trim_e = round(min(orig.duration_sec, first_k + 2.2), 3)
+                    trim_e = round(min(orig.duration_sec, burst_end + 2.2), 3)
                     item["trim_start_sec"] = trim_s
                     item["duration_sec"] = round(max(1.5, trim_e - trim_s), 3)
                     item["kill_offsets_sec"] = [

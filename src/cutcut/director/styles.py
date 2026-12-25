@@ -91,7 +91,7 @@ def build_imported_style() -> StyleBlueprint:
         min_clip_speed=0.95,
         max_clip_speed=1.05,
         min_keep_ratio=0.75,
-        outro_slowmo_sec=1.2,
+        outro_slowmo_sec=0.8,
         outro_slowmo_speed=0.5,
         editing_notes=[
             "同回合连杀优先硬切保持枪感连贯，不堆砌花哨转场。",

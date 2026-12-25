@@ -1380,10 +1380,11 @@ def test_speed_cap_keep_ratio_floor_and_outro_slowmo(tmp_path: Path) -> None:
     cfg.director.styles_dir = str(styles_dir)
     cfg.director.save_dataset = False
 
-    # Prompt surfaces explicit speed bounds, keep floor (6/8), and ending slow-mo
+    # Prompt surfaces explicit speed bounds, keep floor (6/8), burst protection, and ending slow-mo
     brief = _build_director_brief(tl, style, None)
     prompt = _build_director_prompt(brief, mode="deep", include_schema=False)
     assert "至少保留 6 段" in prompt
+    assert "完整保留全部击杀" in prompt
     assert "[0.95, 1.05]" in prompt
     assert "tail_slowmo_sec" in prompt
 

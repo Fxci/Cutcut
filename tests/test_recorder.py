@@ -149,6 +149,7 @@ def test_setup_can_leave_ui_and_crosshair_untouched() -> None:
     rec = CS2OBSRecorder(CS2Config(hide_demoui=False, spec_mode=3), OBSConfig())
     cmds = rec.build_setup_commands("sample.dem")
     assert cmds[0] == 'playdemo "sample.dem"'
+    assert "snd_mute_losefocus 0" in cmds
     assert not any(c.startswith(("demo", "cl_spec_show_bindings", "crosshair")) for c in cmds)
 
 
