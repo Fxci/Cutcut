@@ -207,6 +207,13 @@ def test_failed_seek_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
         recorder._wait_for_seek(client, 25882)
 
 
+def test_seek_accepts_small_source2_tick_quantization_offset() -> None:
+    recorder = CS2OBSRecorder(CS2Config(demo_ready_timeout_sec=1), OBSConfig())
+    client = Mock(spec=CS2NetconClient)
+    client.get_current_tick.return_value = 94113
+    assert recorder._wait_for_seek(client, 94111, demo_name="active.dem") == 94113
+
+
 def test_obs_cursor_stays_disabled_after_close() -> None:
     client = Mock()
     client.get_current_program_scene.return_value.current_program_scene_name = "Scene"

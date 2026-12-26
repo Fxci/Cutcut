@@ -23,6 +23,8 @@ STAGED_DEMO_NAME = "_cutcut_active.dem"
 STEAMID64_BASE = 76561197960265728
 DEFAULT_RELOCATE_TIMEOUT_SEC = 10.0
 DEFAULT_RELOCATE_POLL_SEC = 0.2
+# CS2 Source 2 `demo_gototick` can land a few ticks off the requested tick (packet alignment).
+DEFAULT_SEEK_TOLERANCE_TICKS = 32
 # Third-party platform demos (e.g. 5E) can embed replicated grenade preview/trail convars.
 _GRENADE_CLEANUP_COMMANDS = (
     "sv_grenade_trajectory_time_spectator 0",
@@ -231,14 +233,16 @@ class CS2OBSRecorder(RecorderBackend):
         seek_tick: int,
         *,
         demo_name: str | None = None,
-    ) -> None:
-        """A paused seek may span several full-packet updates."""
+        tolerance_ticks: int = DEFAULT_SEEK_TOLERANCE_TICKS,
+    ) -> int:
+        """A paused seek may span several full-packet updates and land a few ticks off target."""
         deadline = time.monotonic() + self.cs2_config.demo_ready_timeout_sec
+        tol = max(0, tolerance_ticks)
         tick = None
         while time.monotonic() < deadline:
             tick = netcon.get_current_tick(demo_name=demo_name)
-            if tick == seek_tick:
-                return
+            if tick is not None and abs(tick - seek_tick) <= tol:
+                return tick
             time.sleep(self.cs2_config.tick_poll_interval_sec)
         raise TimeoutError(f"CS2 跳转未完成，目标 tick {seek_tick}，实际 {tick}")
 
@@ -321,7 +325,16 @@ class CS2OBSRecorder(RecorderBackend):
                 netcon.send(f"demo_gototick {seek_tick}")
                 if self.cs2_config.seek_wait_sec > 0:
                     time.sleep(self.cs2_config.seek_wait_sec)
-                self._wait_for_seek(netcon, seek_tick, demo_name=demo_play_arg)
+                seek_tol = min(
+                    max(DEFAULT_SEEK_TOLERANCE_TICKS, round(0.5 * plan.tickrate)),
+                    max(0, clip.end_tick - seek_tick - 2),
+                )
+                landed_tick = self._wait_for_seek(
+                    netcon,
+                    seek_tick,
+                    demo_name=demo_play_arg,
+                    tolerance_ticks=seek_tol,
+                )
 
                 # Resume briefly so Source 2 ticks a few frames before locking POV
                 netcon.send("demo_resume")
@@ -342,11 +355,11 @@ class CS2OBSRecorder(RecorderBackend):
                 actual_start_tick = None
                 for attempt in range(4):
                     actual_start_tick = netcon.get_current_tick(demo_name=demo_play_arg)
-                    if actual_start_tick is not None and seek_tick < actual_start_tick:
+                    if actual_start_tick is not None and landed_tick < actual_start_tick:
                         break
                     if attempt < 3:
                         time.sleep(self.cs2_config.tick_poll_interval_sec)
-                if actual_start_tick is None or not seek_tick < actual_start_tick < clip.end_tick:
+                if actual_start_tick is None or not landed_tick < actual_start_tick < clip.end_tick:
                     raise RuntimeError(
                         f"CS2 恢复播放失败，取消录制 {clip.clip_id}，tick={actual_start_tick}"
                     )
