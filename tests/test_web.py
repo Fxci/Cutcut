@@ -384,7 +384,14 @@ def test_studio_bootstrap_doctor_workspace_and_thumb_security(
     assert doc.status_code == 200
     doc_data = doc.json()
     assert doc_data["total_count"] == 4
-    assert {it["key"] for it in doc_data["items"]} == {"ffmpeg", "cs2", "obs", "director"}
+    assert {it["key"] for it in doc_data["items"]} == {"ffmpeg", "cs2", "recorder", "director"}
+
+    # Fallback OBS backend restores the OBS WebSocket diagnostic item
+    obs_cfg = cfg.model_copy(deep=True)
+    obs_cfg.recorder.backend = "obs"
+    obs_client = TestClient(create_app(obs_cfg))
+    obs_doc = obs_client.get("/api/doctor").json()
+    assert {it["key"] for it in obs_doc["items"]} == {"ffmpeg", "cs2", "obs", "director"}
 
     ws = client.post(
         "/api/studio/load-workspace",
@@ -753,6 +760,13 @@ def test_desktop_app_launcher_workdir_port_and_build_script(
     cmd_one = build_mod.build_pyinstaller_command(onefile=True, console=True)
     assert "--onefile" in cmd_one
     assert "--console" in cmd_one
+
+    fake_cap = tmp_path / "cutcut-capture.exe"
+    fake_cap.write_bytes(b"MZ")
+    monkeypatch.setattr(build_mod, "find_capture_binary", lambda: fake_cap)
+    cmd_with_cap = build_mod.build_pyinstaller_command(onefile=False, console=False)
+    assert "--add-binary" in cmd_with_cap
+    assert any("cutcut-capture.exe" in part for part in cmd_with_cap)
 
 
 def test_web_job_soft_timeout_and_manual_cancel_endpoint(

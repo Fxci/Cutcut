@@ -5,23 +5,15 @@ from __future__ import annotations
 import logging
 import time
 from pathlib import Path
-from typing import Any, Protocol, Self
+from typing import Any, Self
 
 from cutcut.config import OBSConfig
+from cutcut.recorder.base import CaptureClientProtocol
 
 logger = logging.getLogger(__name__)
 
-
-class OBSClientProtocol(Protocol):
-    """Minimal protocol implemented by OBSRecorderClient (and test doubles)."""
-
-    def connect(self) -> None: ...
-    def close(self) -> None: ...
-    def prepare_capture(self) -> None: ...
-    def set_record_directory(self, directory: str | Path) -> None: ...
-    def is_recording(self) -> bool: ...
-    def start_record(self) -> None: ...
-    def stop_record(self) -> str: ...
+# Backward-compatible alias retained for callers and tests importing OBSClientProtocol.
+OBSClientProtocol = CaptureClientProtocol
 
 
 class OBSRecorderClient:

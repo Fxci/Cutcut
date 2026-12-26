@@ -17,6 +17,25 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).resolve().parent.parent
 ENTRY_SCRIPT = ROOT_DIR / "src" / "cutcut" / "web" / "desktop.py"
 STATIC_DIR = ROOT_DIR / "src" / "cutcut" / "web" / "static"
+CAPTURE_BIN_CANDIDATES = (
+    ROOT_DIR / "src" / "cutcut" / "recorder" / "bin" / "cutcut-capture.exe",
+    ROOT_DIR
+    / "native"
+    / "cutcut-capture"
+    / "target"
+    / "x86_64-pc-windows-gnu"
+    / "release"
+    / "cutcut-capture.exe",
+    ROOT_DIR / "native" / "cutcut-capture" / "target" / "release" / "cutcut-capture.exe",
+)
+
+
+def find_capture_binary() -> Path | None:
+    """Locate the prebuilt native WGC+WASAPI capture helper binary if present."""
+    for candidate in CAPTURE_BIN_CANDIDATES:
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def build_pyinstaller_command(
@@ -81,6 +100,10 @@ def build_pyinstaller_command(
                 "clr_loader",
             ]
         )
+
+    capture_bin = find_capture_binary()
+    if capture_bin is not None:
+        cmd.extend(["--add-binary", f"{capture_bin}{sep}."])
 
     cmd.append(str(ENTRY_SCRIPT))
     return cmd

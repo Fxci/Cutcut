@@ -100,3 +100,24 @@ def test_timeline_json_roundtrip(tmp_path: Path) -> None:
     assert len(reloaded.clips) == 4
     assert len(reloaded.selected_clips) == 3
     assert reloaded.clips[0].kill_markers[0].offset_sec == 3.5
+
+
+def test_final_round_end_tick_clamped_within_demo_total_ticks() -> None:
+    match = build_sample_match()
+    # Shrink demo total_ticks so Round 5's last kill (378s) sits right near demo EOF
+    last_kill_tick = max(k.tick for k in match.kills if k.round_num == 5)
+    match.total_ticks = last_kill_tick + 20  # < 0.5s after last kill
+    match.rounds[-1].end_tick = match.total_ticks
+    match.rounds[-1].official_end_tick = None
+
+    plan = detect_highlights(match, players_filter=["donk"])
+    assert len(plan.clips) == 1
+    clip = plan.clips[0]
+    assert clip.end_tick <= match.total_ticks
+    assert clip.end_tick > last_kill_tick
+
+    # When >0.5s remains after the last kill, leave a 0.5s safety tail margin before demo EOF
+    match.total_ticks = last_kill_tick + 80
+    match.rounds[-1].end_tick = match.total_ticks
+    plan2 = detect_highlights(match, players_filter=["donk"])
+    assert plan2.clips[0].end_tick == match.total_ticks - 32

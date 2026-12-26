@@ -1,6 +1,6 @@
-# Cutcut Configuration (CS2 .dem -> OBS -> FFmpeg NVENC)
+# Cutcut Configuration (CS2 .dem -> Native WGC/WASAPI or OBS -> FFmpeg NVENC)
 # 三层目录分离：
-# - video_dir:     OBS 录制的原始高光片段 (video/<demo名>/*.mp4)
+# - video_dir:     录制的原始高光片段 (video/<demo名>/*.mp4)
 # - workspace_dir: 中间工作文件 (work/<项目名>/timeline.json、联系表、stage/trimmed)
 # - output_dir:    最终交付物 (output/<项目名>_director_plan.json 与成品 .mp4)
 video_dir = "video"
@@ -57,7 +57,23 @@ demo_ready_timeout_sec = 45.0
 spec_command_template = 'spec_player "{player_name}"'
 extra_console_commands = []
 
+[recorder]
+# 录制后端："native"（默认，Windows 原生 WGC 画面 + WASAPI 进程回环音频直连 FFmpeg，无需 OBS）| "obs"（兼容回退）
+backend = "native"
+# 可选：自定义 cutcut-capture.exe 路径；留空则自动查找内嵌/仓库内置二进制
+capture_exe_path = ""
+# 是否捕获鼠标光标（默认 false 禁用）
+capture_cursor = false
+# 是否隐藏 Windows 11 黄色采集边框（需要 Win11 22000+）
+hide_border = true
+# 窗口模式 (-sw) 下自动裁剪标题栏/边框，仅保留游戏画面客户区
+crop_client_area = true
+# 音频采集模式："process_loopback"（仅录 cs2.exe 进程音频，隔离微信/浏览器/音乐）| "none"
+audio_mode = "process_loopback"
+stop_timeout_sec = 15.0
+
 [obs]
+# 仅当 [recorder].backend = "obs" 时生效（兼容回退）
 host = "127.0.0.1"
 port = 4455
 password = ""

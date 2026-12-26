@@ -32,6 +32,7 @@ from cutcut.models import (
     TimelinePlan,
     merge_timeline_plans,
 )
+from cutcut.recorder import inspect_native_capture
 from cutcut.recorder.obs import OBSRecorderClient
 from cutcut.web.schemas import (
     BgmFileItem,
@@ -968,51 +969,62 @@ class MatchTimelineService:
             )
         )
 
-        obs_open = False
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.settimeout(0.35)
-            obs_open = sock.connect_ex((self.config.obs.host, self.config.obs.port)) == 0
-        if obs_open:
-            obs_client = OBSRecorderClient(self.config.obs)
-            try:
-                obs_client.connect()
-                rec_dir = obs_client.get_record_directory()
-                cursor_warns = obs_client.cursor_sources()
-                extra = (
-                    " · 录制时将自动关闭 cs2.exe 捕获光标"
-                    if any(t for _, _, t in cursor_warns)
-                    else ""
-                )
+        if self.config.recorder.backend == "obs":
+            obs_open = False
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.settimeout(0.35)
+                obs_open = sock.connect_ex((self.config.obs.host, self.config.obs.port)) == 0
+            if obs_open:
+                obs_client = OBSRecorderClient(self.config.obs)
+                try:
+                    obs_client.connect()
+                    rec_dir = obs_client.get_record_directory()
+                    cursor_warns = obs_client.cursor_sources()
+                    extra = (
+                        " · 录制时将自动关闭 cs2.exe 捕获光标"
+                        if any(t for _, _, t in cursor_warns)
+                        else ""
+                    )
+                    items.append(
+                        DoctorCheckItem(
+                            key="obs",
+                            label="OBS Studio WebSocket",
+                            status="ok",
+                            detail=f"已连接 {self.config.obs.host}:{self.config.obs.port} "
+                            f"(目录: {rec_dir}){extra}",
+                        )
+                    )
+                except Exception as exc:
+                    items.append(
+                        DoctorCheckItem(
+                            key="obs",
+                            label="OBS Studio WebSocket",
+                            status="warn",
+                            detail=f"端口开放但连接失败: {exc}",
+                        )
+                    )
+                finally:
+                    obs_client.close()
+            else:
                 items.append(
                     DoctorCheckItem(
                         key="obs",
                         label="OBS Studio WebSocket",
-                        status="ok",
-                        detail=f"已连接 {self.config.obs.host}:{self.config.obs.port} "
-                        f"(目录: {rec_dir}){extra}",
+                        status="offline",
+                        detail=(
+                            f"{self.config.obs.host}:{self.config.obs.port} "
+                            "未监听（请启动 OBS 并开启 WebSocket）"
+                        ),
                     )
                 )
-            except Exception as exc:
-                items.append(
-                    DoctorCheckItem(
-                        key="obs",
-                        label="OBS Studio WebSocket",
-                        status="warn",
-                        detail=f"端口开放但连接失败: {exc}",
-                    )
-                )
-            finally:
-                obs_client.close()
         else:
+            native_diag = inspect_native_capture(self.config.recorder)
             items.append(
                 DoctorCheckItem(
-                    key="obs",
-                    label="OBS Studio WebSocket",
-                    status="offline",
-                    detail=(
-                        f"{self.config.obs.host}:{self.config.obs.port} "
-                        "未监听（请启动 OBS 并开启 WebSocket）"
-                    ),
+                    key="recorder",
+                    label="原生录屏 (WGC + WASAPI)",
+                    status="ok" if native_diag.available else "offline",
+                    detail=native_diag.detail,
                 )
             )
 

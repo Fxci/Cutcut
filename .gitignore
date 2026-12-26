@@ -9,6 +9,9 @@ dist/
 build/
 *.egg-info/
 
+# Native Rust capture build artifacts (prebuilt release exe under src/cutcut/recorder/bin/ is tracked)
+native/cutcut-capture/target/
+
 # Local configs & outputs
 cutcut.toml
 output/

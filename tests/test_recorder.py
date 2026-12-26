@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import io
+import json
 from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,8 +11,14 @@ from unittest.mock import Mock
 
 import pytest
 
-from cutcut.config import CS2Config, OBSConfig
+from cutcut.composer.ffmpeg import FFmpegDiagnostics
+from cutcut.config import CS2Config, CutcutConfig, OBSConfig, RecorderConfig, RenderConfig
 from cutcut.demo.detector import detect_highlights
+from cutcut.recorder import (
+    NativeCaptureClient,
+    create_recorder,
+    inspect_native_capture,
+)
 from cutcut.recorder.cs2_obs import CS2OBSRecorder
 from cutcut.recorder.netcon import CS2NetconClient, parse_tick_from_console
 from cutcut.recorder.obs import OBSRecorderClient
@@ -516,3 +524,334 @@ def test_cs2_obs_recorder_dry_run_creates_script(tmp_path: Path) -> None:
     partial_updated = recorder.record_plan(plan_partial, out_dir, dry_run=True)
     assert partial_updated.clips[0].recorded_path is None
     assert Path(partial_updated.clips[1].recorded_path or "").name == "clip02.mp4"
+
+
+def test_create_recorder_selects_native_by_default_and_obs_fallback(tmp_path: Path) -> None:
+    match = build_sample_match()
+    plan = detect_highlights(match, players_filter=["Fxci"])
+
+    cfg_default = CutcutConfig()
+    assert cfg_default.recorder.backend == "native"
+    rec_native = create_recorder(cfg_default)
+    rec_native.record_plan(plan, tmp_path / "native_dry", dry_run=True)
+    native_script = (tmp_path / "native_dry" / "recording_dry_run.txt").read_text(encoding="utf-8")
+    assert "NATIVE> StartRecord" in native_script
+    assert "OBS> StartRecord" not in native_script
+
+    cfg_obs = CutcutConfig(recorder=RecorderConfig(backend="obs"))
+    rec_obs = create_recorder(cfg_obs)
+    rec_obs.record_plan(plan, tmp_path / "obs_dry", dry_run=True)
+    obs_script = (tmp_path / "obs_dry" / "recording_dry_run.txt").read_text(encoding="utf-8")
+    assert "OBS> StartRecord" in obs_script
+
+
+def test_native_capture_preflight_and_command_building(tmp_path: Path) -> None:
+    fake_exe = tmp_path / "cutcut-capture.exe"
+    fake_exe.write_bytes(b"MZ")
+    ff_nvenc = FFmpegDiagnostics(
+        available=True, ffmpeg_path="C:/ffmpeg/bin/ffmpeg.exe", encoders=["h264_nvenc", "libx264"]
+    )
+    ff_cpu = FFmpegDiagnostics(
+        available=True, ffmpeg_path="C:/ffmpeg/bin/ffmpeg.exe", encoders=["libx264"]
+    )
+
+    # Reject unsupported Windows build (<20348) when process_loopback audio is enabled
+    old_win = NativeCaptureClient(
+        RecorderConfig(capture_exe_path=str(fake_exe), audio_mode="process_loopback"),
+        RenderConfig(),
+        inspect_ffmpeg_fn=lambda _: ff_nvenc,
+        windows_build=19045,
+    )
+    with pytest.raises(RuntimeError, match="20348"):
+        old_win.connect()
+
+    # Copy/auto encoder resolves to h264_nvenc when available, else libx264
+    client = NativeCaptureClient(
+        RecorderConfig(
+            capture_exe_path=str(fake_exe),
+            capture_cursor=False,
+            hide_border=True,
+            crop_client_area=True,
+            audio_mode="process_loopback",
+        ),
+        RenderConfig(encoder="copy", fps=60, nvenc_preset="p6", cq=19, audio_bitrate="256k"),
+        inspect_ffmpeg_fn=lambda _: ff_nvenc,
+        windows_build=26300,
+    )
+    client.connect()
+    client.set_target_process(pid=4242, process_name="cs2.exe")
+    cmd = client.build_record_command(tmp_path / "clip01.mp4")
+    assert cmd[0] == str(fake_exe.resolve())
+    assert cmd[1] == "record"
+    assert "--encoder" in cmd and cmd[cmd.index("--encoder") + 1] == "h264_nvenc"
+    assert "--pid" in cmd and cmd[cmd.index("--pid") + 1] == "4242"
+    assert "--cursor" in cmd and cmd[cmd.index("--cursor") + 1] == "false"
+    assert "--audio-mode" in cmd and cmd[cmd.index("--audio-mode") + 1] == "process_loopback"
+
+    client_cpu = NativeCaptureClient(
+        RecorderConfig(capture_exe_path=str(fake_exe)),
+        RenderConfig(encoder="auto"),
+        inspect_ffmpeg_fn=lambda _: ff_cpu,
+        windows_build=22631,
+    )
+    client_cpu.connect()
+    client_cpu.set_target_process(pid=None, process_name="cs2.exe")
+    cmd_cpu = client_cpu.build_record_command(tmp_path / "clip02.mp4")
+    assert cmd_cpu[cmd_cpu.index("--encoder") + 1] == "libx264"
+    assert "--process-name" in cmd_cpu and cmd_cpu[cmd_cpu.index("--process-name") + 1] == "cs2.exe"
+
+
+def test_native_capture_start_stop_json_protocol(tmp_path: Path) -> None:
+    fake_exe = tmp_path / "cutcut-capture.exe"
+    fake_exe.write_bytes(b"MZ")
+    out_dir = tmp_path / "video"
+    ff_ok = FFmpegDiagnostics(
+        available=True, ffmpeg_path="ffmpeg.exe", encoders=["h264_nvenc"]
+    )
+
+    class FakeCaptureProc:
+        def __init__(self, cmd: list[str], **_: object) -> None:
+            self.cmd = cmd
+            self.output_path = Path(cmd[cmd.index("--output") + 1])
+            self.returncode: int | None = None
+            self.received_stop = False
+            self._r_out, self._w_out = io.StringIO(), None
+            # Use an in-memory blocking queue iterator for realistic ready -> stop -> stopped flow
+            import queue as _q
+
+            self._lines: _q.Queue[str | None] = _q.Queue()
+            self._lines.put(
+                json.dumps(
+                    {
+                        "event": "ready",
+                        "pid": 999,
+                        "hwnd": 1234,
+                        "width": 1920,
+                        "height": 1080,
+                        "audio": "process_loopback",
+                    }
+                )
+                + "\n"
+            )
+            self.stdout = self._iter_lines()
+            self.stderr = io.StringIO("")
+            self.stdin = self._FakeStdin(self)
+
+        def _iter_lines(self):
+            while True:
+                item = self._lines.get()
+                if item is None:
+                    return
+                yield item
+
+        class _FakeStdin:
+            def __init__(self, owner: FakeCaptureProc) -> None:
+                self._owner = owner
+
+            def write(self, text: str) -> int:
+                if "stop" in text:
+                    self._owner.received_stop = True
+                    self._owner.output_path.parent.mkdir(parents=True, exist_ok=True)
+                    self._owner.output_path.write_bytes(b"mp4-bytes")
+                    self._owner.returncode = 0
+                    self._owner._lines.put(
+                        json.dumps(
+                            {
+                                "event": "stopped",
+                                "output": str(self._owner.output_path),
+                                "frames": 120,
+                                "audio_bytes": 384000,
+                                "duration_sec": 2.0,
+                            }
+                        )
+                        + "\n"
+                    )
+                    self._owner._lines.put(None)
+                return len(text)
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0 if self.returncode is None else self.returncode
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    spawned: list[FakeCaptureProc] = []
+
+    def _fake_popen(cmd: list[str], **kwargs: object) -> FakeCaptureProc:
+        proc = FakeCaptureProc(cmd, **kwargs)
+        spawned.append(proc)
+        return proc
+
+    client = NativeCaptureClient(
+        RecorderConfig(capture_exe_path=str(fake_exe)),
+        RenderConfig(),
+        popen_factory=_fake_popen,
+        inspect_ffmpeg_fn=lambda _: ff_ok,
+        windows_build=26300,
+    )
+    client.connect()
+    client.set_record_directory(out_dir)
+    client.set_next_output_stem("clip03")
+    client.start_record()
+    assert client.is_recording() is True
+
+    result_path = client.stop_record()
+    assert client.is_recording() is False
+    assert spawned[0].received_stop is True
+    assert Path(result_path) == (out_dir / "clip03.mp4").resolve()
+    assert Path(result_path).read_bytes() == b"mp4-bytes"
+
+
+def test_inspect_native_capture_parses_check_json(tmp_path: Path) -> None:
+    fake_exe = tmp_path / "cutcut-capture.exe"
+    fake_exe.write_bytes(b"MZ")
+
+    ok_proc = SimpleNamespace(
+        returncode=0,
+        stdout=json.dumps(
+            {
+                "ok": True,
+                "windows_build": 26300,
+                "wgc_supported": True,
+                "cursor_toggle_supported": True,
+                "border_toggle_supported": True,
+                "process_loopback_supported": True,
+            }
+        ),
+        stderr="",
+    )
+    diag = inspect_native_capture(
+        RecorderConfig(capture_exe_path=str(fake_exe)),
+        runner=lambda _: ok_proc,  # type: ignore[arg-type, return-value]
+        windows_build=26300,
+    )
+    assert diag.available is True
+    assert diag.process_loopback_supported is True
+    assert "26300" in diag.detail
+
+    old_proc = SimpleNamespace(
+        returncode=1,
+        stdout=json.dumps(
+            {
+                "ok": False,
+                "windows_build": 19045,
+                "wgc_supported": True,
+                "process_loopback_supported": False,
+            }
+        ),
+        stderr="",
+    )
+    diag_old = inspect_native_capture(
+        RecorderConfig(capture_exe_path=str(fake_exe)),
+        runner=lambda _: old_proc,  # type: ignore[arg-type, return-value]
+        windows_build=19045,
+    )
+    assert diag_old.available is False
+    assert diag_old.process_loopback_supported is False
+
+
+def test_wait_for_tick_exits_early_on_final_round_demo_end_and_stall(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Demo exits back to lobby (valid ticks followed by None beyond demo_end_grace_sec)
+    client = CS2NetconClient()
+    ticks = iter([1000, 1064, None, None, None, None])
+    client.get_current_tick = Mock(side_effect=lambda **_: next(ticks, None))
+    now = {"t": 0.0}
+
+    def fake_monotonic() -> float:
+        return now["t"]
+
+    def fake_sleep(sec: float) -> None:
+        now["t"] += sec
+
+    monkeypatch.setattr("cutcut.recorder.netcon.time.monotonic", fake_monotonic)
+    monkeypatch.setattr("cutcut.recorder.netcon.time.sleep", fake_sleep)
+
+    reached = client.wait_for_tick(
+        5000,
+        fallback_duration_sec=20.0,
+        poll_interval_sec=0.3,
+        demo_end_grace_sec=0.5,
+        demo_name="active.dem",
+    )
+    assert reached == 1064
+    assert now["t"] < 5.0  # Stopped promptly instead of hanging for 30s hard_deadline
+
+    # 2. Demo stalls on the same final tick for stall_timeout_sec
+    client2 = CS2NetconClient()
+    stall_ticks = iter([2000, 2064, 2064, 2064, 2064, 2064, 2064])
+    client2.get_current_tick = Mock(side_effect=lambda **_: next(stall_ticks, 2064))
+    now["t"] = 0.0
+    reached2 = client2.wait_for_tick(
+        5000,
+        fallback_duration_sec=20.0,
+        poll_interval_sec=0.5,
+        stall_timeout_sec=1.0,
+        demo_name="active.dem",
+    )
+    assert reached2 == 2064
+    assert now["t"] < 5.0
+
+
+def test_final_round_demo_exit_reloads_demo_before_next_clip(tmp_path: Path) -> None:
+    demo = tmp_path / "demo.dem"
+    demo.write_bytes(b"HL2DEMO")
+    match = build_sample_match()
+    match.demo_path = str(demo)
+    plan = detect_highlights(match, players_filter=["Fxci"])
+    plan.clips = plan.clips[:2]
+
+    obs = MockOBSClient(tmp_path / "out")
+    c1, c2 = plan.clips[0], plan.clips[1]
+    seek1 = c1.start_tick
+    seek2 = c2.start_tick
+
+    netcon = Mock(spec=CS2NetconClient)
+    # Clip 1: load -> seek1 -> resume -> wait returns early -> tick None (demo exited)
+    # Clip 2: reload demo -> seek2 -> resume -> wait reaches end_tick
+    netcon.get_current_tick.side_effect = [
+        1,
+        2,
+        seek1,
+        seek1 + 10,
+        None,  # demo ended right after clip 1
+        1,
+        2,
+        seek2,
+        seek2 + 10,
+    ]
+    netcon.wait_for_tick.side_effect = [c1.end_tick - 20, c2.end_tick]
+
+    recorder = CS2OBSRecorder(
+        CS2Config(
+            csgo_dir=str(tmp_path),
+            auto_launch=False,
+            hide_demoui=False,
+            demo_load_wait_sec=0,
+            seek_wait_sec=0,
+            seek_buffer_sec=0,
+        ),
+        OBSConfig(post_stop_settle_sec=0.0),
+        netcon_factory=lambda: netcon,
+        obs_factory=lambda: obs,
+    )
+
+    updated = recorder.record_plan(plan, tmp_path / "recorded")
+    playdemo_calls = [
+        call.args[0] for call in netcon.send.call_args_list if call.args[0].startswith("playdemo ")
+    ]
+    assert len(playdemo_calls) == 2
+    assert all(c.recorded_path and Path(c.recorded_path).exists() for c in updated.clips)

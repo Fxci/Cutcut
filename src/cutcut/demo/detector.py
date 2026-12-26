@@ -308,11 +308,26 @@ def detect_highlights(
             if match.total_ticks > 0:
                 round_ceil = min(round_ceil, match.total_ticks)
 
+            # Final-round guard: stop slightly before the demo's final tick so CS2 doesn't
+            # disconnect to the main menu while recording the tail of the last highlight.
+            tail_margin_ticks = round(0.5 * tickrate)
+            demo_safe_ceil = (
+                match.total_ticks - tail_margin_ticks
+                if match.total_ticks > tail_margin_ticks
+                else match.total_ticks
+            )
+
             merged_segments: list[tuple[int, int, list[KillEvent]]] = []
             for cluster in raw_clusters:
                 start_t = max(round_floor, cluster[0].tick - pre_roll_ticks)
                 end_t = min(round_ceil, cluster[-1].tick + post_roll_ticks)
                 end_t = max(end_t, cluster[-1].tick + round(0.5 * tickrate))
+                if match.total_ticks > 0:
+                    max_allowed = (
+                        demo_safe_ceil if demo_safe_ceil > cluster[-1].tick else match.total_ticks
+                    )
+                    end_t = min(end_t, max_allowed)
+                    end_t = max(end_t, min(cluster[-1].tick + 1, match.total_ticks))
 
                 if (
                     merged_segments

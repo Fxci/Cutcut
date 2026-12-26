@@ -21,8 +21,8 @@ from cutcut.director.producer import (
 )
 from cutcut.director.styles import set_default_style_in_config
 from cutcut.models import HighlightClip, TimelinePlan, merge_timeline_plans
+from cutcut.recorder import create_recorder
 from cutcut.recorder.base import RecorderBackend
-from cutcut.recorder.cs2_obs import CS2OBSRecorder
 from cutcut.web.schemas import JobStatusResponse
 from cutcut.web.service import MatchTimelineService
 
@@ -44,7 +44,7 @@ def _default_recorder_factory(
     cfg: CutcutConfig,
     on_progress: Callable[[int, int, HighlightClip, str], None],
 ) -> RecorderBackend:
-    return CS2OBSRecorder(cfg.cs2, cfg.obs, on_clip_progress=on_progress)
+    return create_recorder(cfg, on_clip_progress=on_progress)
 
 
 def _default_composer_factory(cfg: CutcutConfig) -> FFmpegComposer:
@@ -223,7 +223,12 @@ class PipelineJobManager:
                     log=f"[{idx}/{total}] {clip.title} -> {stage_name}",
                 )
 
-            stage_label = "生成离线演练录制脚本" if dry_run else "启动 CS2 与 OBS 录制"
+            record_label = (
+                "启动 CS2 + OBS 录制"
+                if self.config.recorder.backend == "obs"
+                else "启动 CS2 原生录制"
+            )
+            stage_label = "生成离线演练录制脚本" if dry_run else record_label
             stage_log = (
                 "阶段 2/3：生成离线演练脚本..."
                 if dry_run
@@ -363,8 +368,13 @@ class PipelineJobManager:
         quit_after_record: bool | None = None,
         dry_run: bool = False,
     ) -> JobStatusResponse:
+        rec_title = (
+            "CS2+OBS 自动录制"
+            if self.config.recorder.backend == "obs"
+            else "CS2 原生自动录制"
+        )
         return self._spawn(
-            "离线演练录制" if dry_run else "CS2+OBS 自动录制",
+            "离线演练录制" if dry_run else rec_title,
             self._run_record_worker,
             timeline_paths,
             quit_after_record,

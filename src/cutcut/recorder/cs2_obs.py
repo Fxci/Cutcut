@@ -13,9 +13,9 @@ from pathlib import Path
 
 from cutcut.config import CS2Config, OBSConfig
 from cutcut.models import HighlightClip, TimelinePlan
-from cutcut.recorder.base import RecorderBackend
+from cutcut.recorder.base import CaptureClientProtocol, RecorderBackend
 from cutcut.recorder.netcon import CS2NetconClient
-from cutcut.recorder.obs import OBSClientProtocol, OBSRecorderClient
+from cutcut.recorder.obs import OBSRecorderClient
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +56,7 @@ def _steamid64_to_accountid(steamid: str) -> str:
 
 
 class CS2OBSRecorder(RecorderBackend):
-    """Controls CS2 demo playback via TCP netcon and records clips with OBS."""
+    """Controls CS2 demo playback via TCP netcon and records clips with a capture backend."""
 
     def __init__(
         self,
@@ -64,8 +64,10 @@ class CS2OBSRecorder(RecorderBackend):
         obs_config: OBSConfig,
         *,
         netcon_factory: Callable[[], CS2NetconClient] | None = None,
-        obs_factory: Callable[[], OBSClientProtocol] | None = None,
+        obs_factory: Callable[[], CaptureClientProtocol] | None = None,
         on_clip_progress: Callable[[int, int, HighlightClip, str], None] | None = None,
+        backend_label: str = "OBS",
+        use_obs_recording_dir: bool = True,
     ) -> None:
         self.cs2_config = cs2_config
         self.obs_config = obs_config
@@ -77,6 +79,8 @@ class CS2OBSRecorder(RecorderBackend):
         )
         self._obs_factory = obs_factory or (lambda: OBSRecorderClient(obs_config))
         self._on_clip_progress = on_clip_progress
+        self._backend_label = backend_label
+        self._use_obs_recording_dir = use_obs_recording_dir
         self._cs2_proc: subprocess.Popen[bytes] | None = None
 
     def build_launch_command(self, exe_path: str | Path | None = None) -> list[str]:
@@ -269,28 +273,45 @@ class CS2OBSRecorder(RecorderBackend):
         try:
             obs.connect()
             if obs.is_recording():
-                raise RuntimeError("OBS 正在录制，请先结束当前录制。")
+                busy_name = "OBS" if self._backend_label == "OBS" else "原生录屏"
+                raise RuntimeError(f"{busy_name} 正在录制，请先结束当前录制。")
             obs.prepare_capture()
 
             target_rec_dir = (
                 Path(self.obs_config.recording_dir)
-                if self.obs_config.recording_dir
+                if self._use_obs_recording_dir and self.obs_config.recording_dir
                 else out_dir
             )
             obs.set_record_directory(target_rec_dir)
 
             demo_play_arg, staged_cleanup = self._stage_demo_if_needed(demo_path)
             self._ensure_cs2_running()
+            set_target = getattr(obs, "set_target_process", None)
+            if callable(set_target):
+                set_target(
+                    pid=self._cs2_proc.pid if self._cs2_proc is not None else None,
+                    process_name="cs2.exe",
+                )
             netcon.connect(retry_timeout_sec=self.cs2_config.netcon_connect_timeout_sec)
-            for cmd in self.build_setup_commands(demo_play_arg):
-                netcon.send(cmd)
-                if cmd.startswith("playdemo "):
-                    demo_requested = True
-                    self._wait_for_demo_loaded(netcon, demo_play_arg)
-                time.sleep(0.05)
+
+            def _load_demo() -> None:
+                nonlocal demo_requested
+                for cmd in self.build_setup_commands(demo_play_arg):
+                    netcon.send(cmd)
+                    if cmd.startswith("playdemo "):
+                        demo_requested = True
+                        self._wait_for_demo_loaded(netcon, demo_play_arg)
+                    time.sleep(0.05)
+
+            _load_demo()
+            demo_active = True
 
             total = len(indexed_selected)
             for idx, (clip_pos, clip) in enumerate(indexed_selected, start=1):
+                if not demo_active:
+                    _load_demo()
+                    demo_active = True
+
                 self._notify(idx, total, clip, "seeking")
                 seek_tick, _ = self.build_clip_commands(clip, plan.tickrate)
                 pov_cmds = self.build_pov_commands(clip)
@@ -330,6 +351,11 @@ class CS2OBSRecorder(RecorderBackend):
                         f"CS2 恢复播放失败，取消录制 {clip.clip_id}，tick={actual_start_tick}"
                     )
 
+                clip_stem = _clip_filename_stem(clip_pos)
+                set_stem = getattr(obs, "set_next_output_stem", None)
+                if callable(set_stem):
+                    set_stem(clip_stem)
+
                 self._notify(idx, total, clip, "recording")
                 obs.start_record()
 
@@ -337,20 +363,26 @@ class CS2OBSRecorder(RecorderBackend):
                     0.5,
                     (clip.end_tick - actual_start_tick) / max(plan.tickrate, 1.0),
                 )
+                reached_tick: int | None = None
                 try:
-                    netcon.wait_for_tick(
+                    reached_tick = netcon.wait_for_tick(
                         clip.end_tick,
                         fallback_duration_sec=expected_sec,
                         poll_interval_sec=self.cs2_config.tick_poll_interval_sec,
                         demo_name=demo_play_arg,
                     )
-                    netcon.send("demo_pause")
+                    if reached_tick is not None and reached_tick < clip.end_tick:
+                        # Final-round guard: demo may have already finished back to lobby.
+                        if netcon.get_current_tick(demo_name=demo_play_arg) is None:
+                            demo_active = False
+                        else:
+                            netcon.send("demo_pause")
+                    else:
+                        netcon.send("demo_pause")
                 finally:
                     raw_path = obs.stop_record()
 
-                clip.recorded_path = self._relocate_recording(
-                    raw_path, out_dir, _clip_filename_stem(clip_pos)
-                )
+                clip.recorded_path = self._relocate_recording(raw_path, out_dir, clip_stem)
                 clip.trim_start_sec = round(
                     max(0.0, (clip.start_tick - actual_start_tick) / max(plan.tickrate, 1.0)),
                     3,
@@ -407,11 +439,11 @@ class CS2OBSRecorder(RecorderBackend):
             )
             for cmd in clip_cmds:
                 lines.append(f"CS2> {cmd}")
-            lines.append("OBS> StartRecord")
+            lines.append(f"{self._backend_label}> StartRecord")
             est_sec = clip.duration_sec + trim_sec
             lines.append(f"WAIT> until tick >= {clip.end_tick} (~{est_sec:.2f}s)")
             lines.append("CS2> demo_pause")
-            lines.append("OBS> StopRecord")
+            lines.append(f"{self._backend_label}> StopRecord")
             lines.append("")
 
             clip.recorded_path = str(out_dir / f"{_clip_filename_stem(clip_pos)}.mp4")

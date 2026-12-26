@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import socket
 import time
 from pathlib import PureWindowsPath
 from typing import Self
+
+logger = logging.getLogger(__name__)
 
 _MARKED_TICK = re.compile(r"Marked tick (\d+) in '([^'\r\n]+)'", re.IGNORECASE)
 
@@ -150,12 +153,16 @@ class CS2NetconClient:
         poll_interval_sec: float = 0.15,
         timeout_margin_sec: float = 10.0,
         demo_name: str | None = None,
+        demo_end_grace_sec: float = 0.75,
+        stall_timeout_sec: float = 2.5,
     ) -> int | None:
         """Wait until demo reaches `target_tick`, falling back to wall-clock duration.
 
         If CS2 replies to `demo_marktick` with parseable tick numbers, we stop as soon
-        as `current_tick >= target_tick`. Otherwise we sleep for `fallback_duration_sec`
-        so recording stays robust across CS2 console output changes.
+        as `current_tick >= target_tick`. On the final round of a demo, CS2 may finish
+        playback and exit back to the menu (or freeze on the last tick) before reaching
+        `target_tick`; detecting consecutive missing ticks or a prolonged tick stall lets
+        us stop cleanly instead of recording 10s of lobby/frozen tail.
         """
         start = time.monotonic()
         hard_deadline = start + max(fallback_duration_sec, 1.0) + timeout_margin_sec
@@ -163,6 +170,8 @@ class CS2NetconClient:
 
         observed_valid_tick = False
         last_tick: int | None = None
+        missing_since: float | None = None
+        stalled_since: float | None = None
 
         while True:
             now = time.monotonic()
@@ -174,11 +183,34 @@ class CS2NetconClient:
                 demo_name=demo_name,
             )
             if tick is not None:
+                missing_since = None
+                if last_tick is not None and tick <= last_tick:
+                    if stalled_since is None:
+                        stalled_since = now
+                    elif stall_timeout_sec > 0 and (now - stalled_since) >= stall_timeout_sec:
+                        logger.warning(
+                            "CS2 demo tick 在 %s 处停滞超过 %.1fs（疑似末回合结束），提前收尾停录",
+                            tick,
+                            stall_timeout_sec,
+                        )
+                        return last_tick
+                else:
+                    stalled_since = None
                 observed_valid_tick = True
                 last_tick = tick
                 if tick >= target_tick:
                     return tick
-            elif not observed_valid_tick and now >= fallback_deadline:
+            elif observed_valid_tick:
+                if missing_since is None:
+                    missing_since = now
+                elif demo_end_grace_sec > 0 and (now - missing_since) >= demo_end_grace_sec:
+                    logger.warning(
+                        "CS2 demo 疑似已播放结束返回大厅 (last_tick=%s, target=%s)，提前收尾停录",
+                        last_tick,
+                        target_tick,
+                    )
+                    return last_tick
+            elif now >= fallback_deadline:
                 return None
 
             sleep_for = min(poll_interval_sec, max(0.0, hard_deadline - time.monotonic()))

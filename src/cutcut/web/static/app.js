@@ -312,7 +312,7 @@
         fallbackEl.classList.remove("hidden");
         $("monFallbackText").textContent = active.recorded
           ? "该片段尚未生成缩略图（本地无 FFmpeg 时可在台式机查看）"
-          : "片段尚未录制，完成 CS2 + OBS 录片后显示实机画面";
+          : "片段尚未录制，完成 CS2 自动录片后显示实机画面";
       };
       if (imgEl.dataset.src !== active.thumb_url) {
         imgEl.dataset.src = active.thumb_url;

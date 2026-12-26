@@ -37,7 +37,7 @@ from cutcut.director.styles import (
     set_default_style_in_config,
 )
 from cutcut.models import HighlightClip, TimelinePlan, merge_timeline_plans
-from cutcut.recorder.cs2_obs import CS2OBSRecorder
+from cutcut.recorder import create_recorder, inspect_native_capture
 from cutcut.recorder.obs import OBSRecorderClient
 
 app = typer.Typer(
@@ -202,39 +202,47 @@ def doctor_cmd(
             f"{cfg.cs2.netcon_host}:{cfg.cs2.netcon_port} 未启动（运行 record 时会自动拉起 CS2）",
         )
 
-    # 5. OBS WebSocket v5
-    obs_ok = False
-    obs_detail = ""
-    if _check_tcp(cfg.obs.host, cfg.obs.port):
-        obs_client = OBSRecorderClient(cfg.obs)
-        try:
-            obs_client.connect()
-            rec_dir = obs_client.get_record_directory()
-            obs_ok = True
-            obs_detail = f"已连接 {cfg.obs.host}:{cfg.obs.port} (录制目录: {rec_dir})"
-            for name, _, targets_cs2 in obs_client.cursor_sources():
-                if targets_cs2:
-                    obs_detail += f"\n{name} 已开启捕获光标，非直播时 record 将关闭并保存。"
+    # 5. Recorder backend (Native WGC+WASAPI by default, or legacy OBS WebSocket)
+    if cfg.recorder.backend == "obs":
+        obs_ok = False
+        obs_detail = ""
+        if _check_tcp(cfg.obs.host, cfg.obs.port):
+            obs_client = OBSRecorderClient(cfg.obs)
+            try:
+                obs_client.connect()
+                rec_dir = obs_client.get_record_directory()
+                obs_ok = True
+                obs_detail = f"已连接 {cfg.obs.host}:{cfg.obs.port} (录制目录: {rec_dir})"
+                for name, _, targets_cs2 in obs_client.cursor_sources():
+                    if targets_cs2:
+                        obs_detail += f"\n{name} 已开启捕获光标，非直播时 record 将关闭并保存。"
+                    else:
+                        obs_detail += f"\n请在 OBS 源「{name}」属性中取消勾选「捕获光标」。"
+            except Exception as exc:
+                if obs_ok:
+                    obs_detail += f"\n无法检查采集源的光标设置: {exc}"
                 else:
-                    obs_detail += f"\n请在 OBS 源「{name}」属性中取消勾选「捕获光标」。"
-        except Exception as exc:
-            if obs_ok:
-                obs_detail += f"\n无法检查采集源的光标设置: {exc}"
-            else:
-                obs_detail = f"端口已开放但鉴权/握手失败: {exc}"
-        finally:
-            obs_client.close()
-    else:
-        obs_detail = (
-            f"未检测到 OBS WebSocket ({cfg.obs.host}:{cfg.obs.port})。"
-            "打开 OBS -> 工具 -> WebSocket 服务器设置 -> 勾选开启。"
-        )
+                    obs_detail = f"端口已开放但鉴权/握手失败: {exc}"
+            finally:
+                obs_client.close()
+        else:
+            obs_detail = (
+                f"未检测到 OBS WebSocket ({cfg.obs.host}:{cfg.obs.port})。"
+                "打开 OBS -> 工具 -> WebSocket 服务器设置 -> 勾选开启。"
+            )
 
-    table.add_row(
-        "OBS WebSocket",
-        "[green]ONLINE[/green]" if obs_ok else "[yellow]OFFLINE[/yellow]",
-        obs_detail,
-    )
+        table.add_row(
+            "OBS WebSocket",
+            "[green]ONLINE[/green]" if obs_ok else "[yellow]OFFLINE[/yellow]",
+            obs_detail,
+        )
+    else:
+        native_diag = inspect_native_capture(cfg.recorder)
+        table.add_row(
+            "原生录屏 (WGC+WASAPI)",
+            "[green]OK[/green]" if native_diag.available else "[yellow]MISSING[/yellow]",
+            native_diag.detail,
+        )
 
     # 6. AI Director CLIs (Windows Native or WSL2 bridge)
     runtimes = probe_director_runtimes(cfg.director)
@@ -404,7 +412,7 @@ def record_cmd(
     def _on_progress(idx: int, total: int, clip: HighlightClip, stage: str) -> None:
         console.print(f"  [{idx}/{total}] [cyan]{clip.title}[/cyan] -> [bold]{stage}[/bold]")
 
-    recorder = CS2OBSRecorder(cfg.cs2, cfg.obs, on_clip_progress=_on_progress)
+    recorder = create_recorder(cfg, on_clip_progress=_on_progress)
     try:
         updated_plan = recorder.record_plan(plan, raw_dir, dry_run=dry_run)
     except Exception as exc:

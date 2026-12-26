@@ -1,11 +1,24 @@
-"""Abstract interface for Cutcut recording backends (OBS, future HLAE, etc.)."""
+"""Abstract interfaces for Cutcut recording and capture backends (native WGC/WASAPI, OBS)."""
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from pathlib import Path
+from typing import Protocol
 
 from cutcut.models import TimelinePlan
+
+
+class CaptureClientProtocol(Protocol):
+    """Minimal capture lifecycle protocol shared by native and OBS capture clients."""
+
+    def connect(self) -> None: ...
+    def close(self) -> None: ...
+    def prepare_capture(self) -> None: ...
+    def set_record_directory(self, directory: str | Path) -> None: ...
+    def is_recording(self) -> bool: ...
+    def start_record(self) -> None: ...
+    def stop_record(self) -> str: ...
 
 
 class RecorderBackend(ABC):
