@@ -335,13 +335,9 @@ class PipelineJobManager:
                     log=f"已保存 {tl_path.name}（{len(plan.selected_clips)} 段高光）",
                 )
 
+            # Keep per-match timelines under work/<demo>/ without spawning work/compilation_*
+            # directories until the user explicitly starts a multi-match direct or render job.
             primary_tl = saved_timelines[0]
-            if len(saved_timelines) > 1:
-                merged, _ = merge_timeline_plans(saved_timelines)
-                comp_dir = (
-                    Path(self.config.workspace_dir) / f"compilation_{len(saved_timelines)}matches"
-                )
-                primary_tl = str(merged.save_json(comp_dir / "timeline.json").resolve())
             self._update(
                 job_id,
                 status="completed",
@@ -544,11 +540,7 @@ class PipelineJobManager:
             self._update(job_id, status="running", stage="合并对局时间轴", progress=0.1)
             timeline, resolved = merge_timeline_plans(timeline_paths)
             is_multi = len(resolved) > 1
-            project_name = (
-                f"compilation_{len(resolved)}matches"
-                if is_multi
-                else Path(timeline.demo_path).stem
-            )
+            project_name = timeline.demo_path if is_multi else Path(timeline.demo_path).stem
             work_dir = (
                 self.config.project_work_dir(project_name).resolve()
                 if is_multi
@@ -697,11 +689,7 @@ class PipelineJobManager:
             if not director_plan_path:
                 timeline, resolved = merge_timeline_plans(timeline_paths)
                 is_multi = len(resolved) > 1
-                project_name = (
-                    f"compilation_{len(resolved)}matches"
-                    if is_multi
-                    else Path(timeline.demo_path).stem
-                )
+                project_name = timeline.demo_path if is_multi else Path(timeline.demo_path).stem
                 stage_base = (
                     self.config.project_work_dir(project_name).resolve()
                     if is_multi

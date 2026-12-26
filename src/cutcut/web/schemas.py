@@ -226,6 +226,7 @@ class StudioWorkspaceResponse(BaseModel):
 
     project_dir: str
     timeline_path: str
+    source_timeline_paths: list[str] = Field(default_factory=list)
     director_plan_path: str | None = None
     output_subdir: str | None = None
     timeline: TimelinePlan
@@ -242,6 +243,7 @@ class LoadWorkspaceRequest(BaseModel):
 
 class SaveStudioPlanRequest(BaseModel):
     timeline_path: str
+    source_timeline_paths: list[str] = Field(default_factory=list)
     director_plan_path: str | None = None
     timeline_selected: dict[str, bool] = Field(default_factory=dict)
     plan: DirectorPlan | None = None

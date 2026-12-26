@@ -476,24 +476,60 @@ def test_studio_async_jobs_analyze_record_direct_and_produce_dry_run(
     svc = MatchTimelineService(cfg, parser_fn=fake_parser)
     client = TestClient(create_app(cfg, service=svc))
 
-    # 1. Batch analyze 2 demos -> creates merged work/compilation_2matches/timeline.json
+    # 1. Batch analyze 2 demos -> saves per-match work/<demo>/timeline.json WITHOUT creating
+    #    a work/compilation_* folder yet (avoids polluting or colliding during pure analyze/record)
     j_analyze = client.post(
         "/api/jobs/analyze-batch",
         json={"demo_paths": [str(demo1), str(demo2)], "player": "Fxci"},
     ).json()
     st_analyze = _wait_job(client, j_analyze["job_id"])
     assert st_analyze["status"] == "completed", st_analyze
-    comp_tl = Path(st_analyze["timeline_path"])
-    assert comp_tl.exists()
-    assert comp_tl.parent == (tmp_path / "work" / "compilation_2matches").resolve()
+    tl_paths = st_analyze["result_data"]["timeline_paths"]
+    assert len(tl_paths) == 2
+    assert not list((tmp_path / "work").glob("compilation_*"))
 
-    # 2. Dry-run record writes OBS raw outputs under video/<demo>/ and syncs individual timelines
+    # Loading both matches into Studio workspace previews in memory without creating compilation_*
+    ws_preview = client.post(
+        "/api/studio/load-workspace",
+        json={"timeline_paths": tl_paths},
+    )
+    assert ws_preview.status_code == 200, ws_preview.text
+    ws_p = ws_preview.json()
+    assert len(ws_p["source_timeline_paths"]) == 2
+    assert not list((tmp_path / "work").glob("compilation_*"))
+
+    # Toggling a clip in an in-memory multi-match workspace persists straight to work/<demo>/
+    first_merged_id = ws_p["timeline"]["clips"][0]["clip_id"]
+    save_inmem = client.post(
+        "/api/studio/plan/save",
+        json={
+            "timeline_path": ws_p["timeline_path"],
+            "source_timeline_paths": ws_p["source_timeline_paths"],
+            "timeline_selected": {first_merged_id: False},
+        },
+    )
+    assert save_inmem.status_code == 200
+    assert not list((tmp_path / "work").glob("compilation_*"))
+    m1_after = TimelinePlan.load_json(tmp_path / "work" / "match1" / "timeline.json")
+    assert m1_after.clips[0].selected is False
+    # Restore selection before dry-run record check
+    client.post(
+        "/api/studio/plan/save",
+        json={
+            "timeline_path": ws_p["timeline_path"],
+            "source_timeline_paths": ws_p["source_timeline_paths"],
+            "timeline_selected": {first_merged_id: True},
+        },
+    )
+
+    # 2. Dry-run record writes OBS raw outputs under video/<demo>/ & still creates no compilation_*
     j_rec = client.post(
         "/api/jobs/record",
-        json={"timeline_paths": [str(comp_tl)], "quit_after_record": True, "dry_run": True},
+        json={"timeline_paths": tl_paths, "quit_after_record": True, "dry_run": True},
     ).json()
     st_rec = _wait_job(client, j_rec["job_id"])
     assert st_rec["status"] == "completed", st_rec
+    assert not list((tmp_path / "work").glob("compilation_*"))
     assert (tmp_path / "video" / "match1" / "recording_dry_run.txt").exists()
     assert (tmp_path / "video" / "match2" / "recording_dry_run.txt").exists()
     m1_tl = TimelinePlan.load_json(tmp_path / "work" / "match1" / "timeline.json")
@@ -502,11 +538,17 @@ def test_studio_async_jobs_analyze_record_direct_and_produce_dry_run(
         f"clip{i:02d}.mp4" for i in range(1, len(m1_tl.selected_clips) + 1)
     ]
 
-    # 3. Direct saves final director_plan under output/<project>_director_plan.json
+    # 3. Direct materializes a hash-isolated work/compilation_2matches_<hash>/ and final plan
+    from cutcut.models import compilation_project_name
+
+    expected_comp = compilation_project_name([demo1, demo2])
+    assert expected_comp.startswith("compilation_2matches_")
+    assert expected_comp != compilation_project_name(["other1.dem", "other2.dem"])
+
     j_dir = client.post(
         "/api/jobs/direct",
         json={
-            "timeline_paths": [str(comp_tl)],
+            "timeline_paths": tl_paths,
             "style_ref": "native",
             "provider": "rule",
             "mode": "fast",
@@ -514,9 +556,11 @@ def test_studio_async_jobs_analyze_record_direct_and_produce_dry_run(
     ).json()
     st_dir = _wait_job(client, j_dir["job_id"])
     assert st_dir["status"] == "completed", st_dir
+    comp_tl = Path(st_dir["timeline_path"])
+    assert comp_tl.parent == (tmp_path / "work" / expected_comp).resolve()
     plan_path = Path(st_dir["director_plan_path"])
     assert plan_path.exists()
-    assert plan_path == (tmp_path / "output" / "compilation_2matches_director_plan.json").resolve()
+    assert plan_path == (tmp_path / "output" / f"{expected_comp}_director_plan.json").resolve()
 
     # 4. Dry-run produce targets output/<project>_fragmovie.mp4 and keeps staging out of output/
     j_prod = client.post(
@@ -533,7 +577,7 @@ def test_studio_async_jobs_analyze_record_direct_and_produce_dry_run(
     st_prod = _wait_job(client, j_prod["job_id"])
     assert st_prod["status"] == "completed", st_prod
     assert st_prod["final_output_path"] == str(
-        (tmp_path / "output" / "compilation_2matches_fragmovie.mp4").resolve()
+        (tmp_path / "output" / f"{expected_comp}_fragmovie.mp4").resolve()
     )
     assert not (tmp_path / "output" / "director_stage").exists()
 
@@ -550,7 +594,7 @@ def test_studio_async_jobs_analyze_record_direct_and_produce_dry_run(
     st_native = _wait_job(client, j_native["job_id"])
     assert st_native["status"] == "completed", st_native
     assert st_native["final_output_path"] == str(
-        (tmp_path / "output" / "compilation_2matches_highlights.mp4").resolve()
+        (tmp_path / "output" / f"{expected_comp}_highlights.mp4").resolve()
     )
 
     # 6. Output subdirectories isolate multiple BGM director plans & renders without overwriting
@@ -604,7 +648,7 @@ def test_studio_async_jobs_analyze_record_direct_and_produce_dry_run(
     st_m1_prod = _wait_job(client, j_m1_prod["job_id"])
     assert st_m1_prod["status"] == "completed", st_m1_prod
     assert st_m1_prod["final_output_path"] == str(
-        (tmp_path / "output" / "movie01" / "compilation_2matches_fragmovie.mp4").resolve()
+        (tmp_path / "output" / "movie01" / f"{expected_comp}_fragmovie.mp4").resolve()
     )
 
     # Path traversal in output_subdir must be rejected with HTTP 400

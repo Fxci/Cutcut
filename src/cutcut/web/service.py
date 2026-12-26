@@ -718,6 +718,7 @@ class MatchTimelineService:
         plan: DirectorPlan | None = None
         plan_file: Path | None = None
 
+        source_timeline_paths: list[str] = []
         if director_plan_path:
             plan_file = Path(director_plan_path).resolve()
             if not plan_file.exists():
@@ -735,25 +736,30 @@ class MatchTimelineService:
                 raise FileNotFoundError(f"未找到关联的 timeline.json（参考路径: {ref}）")
             timeline = TimelinePlan.load_json(timeline_file)
             project_dir = timeline_file.parent
+            source_timeline_paths = [str(timeline_file)]
+            resolved_sources: list[Path] = [timeline_file]
         else:
             inputs = timeline_paths or []
             if not inputs:
                 raise ValueError("请至少选择 1 个对局 timeline.json 或目录。")
-            timeline, resolved = merge_timeline_plans(inputs)
-            if len(resolved) > 1:
-                project_dir = self.config.project_work_dir(
-                    f"compilation_{len(resolved)}matches"
-                ).resolve()
-                project_dir.mkdir(parents=True, exist_ok=True)
-                timeline_file = timeline.save_json(project_dir / "timeline.json")
+            timeline, resolved_sources = merge_timeline_plans(inputs)
+            source_timeline_paths = [str(p.resolve()) for p in resolved_sources]
+            if len(resolved_sources) > 1:
+                # Merge in memory for Step 1/2 preview & recording without creating
+                # work/compilation_* on disk before an actual multi-match direct/render.
+                project_dir = self.config.project_work_dir(timeline.demo_path).resolve()
+                timeline_file = project_dir / "timeline.json"
             else:
-                timeline_file = resolved[0]
+                timeline_file = resolved_sources[0]
                 project_dir = timeline_file.parent
-            candidate_plan = self._find_director_plan_for_project(project_dir.name, project_dir)
-            if candidate_plan is not None:
-                with contextlib.suppress(Exception):
-                    plan = DirectorPlan.load_json(candidate_plan)
-                    plan_file = candidate_plan
+            if project_dir.exists():
+                candidate_plan = self._find_director_plan_for_project(
+                    project_dir.name, project_dir
+                )
+                if candidate_plan is not None:
+                    with contextlib.suppress(Exception):
+                        plan = DirectorPlan.load_json(candidate_plan)
+                        plan_file = candidate_plan
 
         fps = self.config.render.fps or 60
         alignments = (
@@ -765,22 +771,35 @@ class MatchTimelineService:
             else []
         )
 
-        # Build safe relative thumbnail URLs scoped by project directory name
-        rel_dir = project_dir.name
-        for root_raw in (self.config.workspace_dir, self.config.output_dir):
-            root_path = Path(root_raw).resolve()
-            try:
-                rel_dir = project_dir.resolve().relative_to(root_path).as_posix()
-                break
-            except ValueError:
-                continue
+        def _rel_project_name(pdir: Path) -> str:
+            for root_raw in (self.config.workspace_dir, self.config.output_dir):
+                root_path = Path(root_raw).resolve()
+                try:
+                    return pdir.resolve().relative_to(root_path).as_posix()
+                except ValueError:
+                    continue
+            return pdir.name
 
-        thumb_urls = {
-            c.clip_id: (
-                f"/api/studio/thumb?project={quote(rel_dir)}&clip_id={quote(c.clip_id)}"
-            )
-            for c in timeline.clips
-        }
+        # Use compilation thumbs if materialized on disk; else resolve from each source match dir
+        if len(resolved_sources) > 1 and not timeline_file.exists():
+            src_rels = [_rel_project_name(p.parent) for p in resolved_sources]
+            thumb_urls = {}
+            for c in timeline.clips:
+                m_idx = c.source_match_index
+                if 1 <= m_idx <= len(src_rels):
+                    orig_cid = re.sub(rf"^m{m_idx:02d}_", "", c.clip_id)
+                    thumb_urls[c.clip_id] = (
+                        f"/api/studio/thumb?project={quote(src_rels[m_idx - 1])}"
+                        f"&clip_id={quote(orig_cid)}"
+                    )
+        else:
+            rel_dir = _rel_project_name(project_dir)
+            thumb_urls = {
+                c.clip_id: (
+                    f"/api/studio/thumb?project={quote(rel_dir)}&clip_id={quote(c.clip_id)}"
+                )
+                for c in timeline.clips
+            }
 
         output_subdir: str | None = None
         if plan_file is not None:
@@ -792,6 +811,7 @@ class MatchTimelineService:
         return StudioWorkspaceResponse(
             project_dir=str(project_dir.resolve()),
             timeline_path=str(timeline_file.resolve()),
+            source_timeline_paths=source_timeline_paths,
             director_plan_path=str(plan_file.resolve()) if plan_file is not None else None,
             output_subdir=output_subdir,
             timeline=timeline,

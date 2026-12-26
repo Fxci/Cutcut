@@ -449,7 +449,7 @@ def merge_cmd(
     target = (
         out
         if out is not None
-        else cfg.project_work_dir(f"compilation_{len(resolved)}matches") / "timeline.json"
+        else cfg.project_work_dir(merged.demo_path) / "timeline.json"
     )
     saved = merged.save_json(target)
     _render_timeline_table(merged)
@@ -506,9 +506,7 @@ def render_cmd(
         raise typer.Exit(code=1) from exc
 
     is_multi = len(resolved) > 1
-    project_name = (
-        f"compilation_{len(resolved)}matches" if is_multi else Path(plan.demo_path).stem
-    )
+    project_name = plan.demo_path if is_multi else Path(plan.demo_path).stem
     work_dir = cfg.project_work_dir(project_name) if is_multi else resolved[0].parent
     final_mp4 = (
         out
@@ -1090,9 +1088,7 @@ def direct_cmd(
         raise typer.Exit(code=1) from exc
 
     is_multi = len(resolved) > 1
-    project_name = (
-        f"compilation_{len(resolved)}matches" if is_multi else Path(timeline.demo_path).stem
-    )
+    project_name = timeline.demo_path if is_multi else Path(timeline.demo_path).stem
     work_dir = (
         out.parent
         if out is not None

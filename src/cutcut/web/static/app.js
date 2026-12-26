@@ -200,6 +200,9 @@
     if (state.selectedProjectPaths.size > 0) {
       return Array.from(state.selectedProjectPaths);
     }
+    if (state.workspace?.source_timeline_paths?.length) {
+      return state.workspace.source_timeline_paths;
+    }
     if (state.workspace?.timeline_path) {
       return [state.workspace.timeline_path];
     }
@@ -680,6 +683,7 @@
         method: "POST",
         body: JSON.stringify({
           timeline_path: ws.timeline_path,
+          source_timeline_paths: ws.source_timeline_paths || [],
           director_plan_path: ws.director_plan_path,
           timeline_selected: tlSelected,
           plan: ws.plan || null,
@@ -1259,9 +1263,15 @@
         watchJob(job, {
           onComplete: async (st) => {
             await refreshBootstrap();
-            if (st.timeline_path) {
-              state.selectedProjectPaths = new Set([st.timeline_path]);
-              await loadWorkspace({ timelinePaths: [st.timeline_path] });
+            const tls =
+              st.result_data?.timeline_paths?.length > 0
+                ? st.result_data.timeline_paths
+                : st.timeline_path
+                  ? [st.timeline_path]
+                  : [];
+            if (tls.length > 0) {
+              state.selectedProjectPaths = new Set(tls);
+              await loadWorkspace({ timelinePaths: tls });
               setStep(2);
             }
           },
@@ -1298,9 +1308,14 @@
         });
         watchJob(job, {
           onComplete: async () => {
+            await refreshBootstrap();
             if (state.workspace) {
+              const reloadPaths =
+                state.workspace.source_timeline_paths?.length > 0
+                  ? state.workspace.source_timeline_paths
+                  : [state.workspace.timeline_path];
               await loadWorkspace({
-                timelinePaths: [state.workspace.timeline_path],
+                timelinePaths: reloadPaths,
                 directorPlanPath: state.workspace.director_plan_path,
               });
             }

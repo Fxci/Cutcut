@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import asdict
@@ -154,6 +155,27 @@ def create_app(
                     if c.clip_id in req.timeline_selected:
                         c.selected = bool(req.timeline_selected[c.clip_id])
                 tl.save_json(tl_path)
+
+            # Persist per-clip selection back to source match timelines when previewing
+            # multiple matches in memory without a materialized work/compilation_* folder.
+            if req.timeline_selected and len(req.source_timeline_paths) > 1:
+                updates_by_tl: dict[Path, dict[str, bool]] = {}
+                for merged_cid, sel_val in req.timeline_selected.items():
+                    match = re.match(r"^m(\d+)_(.+)$", merged_cid)
+                    if not match:
+                        continue
+                    m_idx = int(match.group(1))
+                    orig_cid = match.group(2)
+                    if 1 <= m_idx <= len(req.source_timeline_paths):
+                        src_tl = Path(req.source_timeline_paths[m_idx - 1]).resolve()
+                        updates_by_tl.setdefault(src_tl, {})[orig_cid] = bool(sel_val)
+                for src_tl, cid_map in updates_by_tl.items():
+                    if src_tl.exists() and src_tl != tl_path:
+                        src_plan = TimelinePlan.load_json(src_tl)
+                        for c in src_plan.clips:
+                            if c.clip_id in cid_map:
+                                c.selected = cid_map[c.clip_id]
+                        src_plan.save_json(src_tl)
             saved_plan = None
             if req.plan is not None and req.director_plan_path:
                 saved_plan = str(req.plan.save_json(Path(req.director_plan_path)).resolve())

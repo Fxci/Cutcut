@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import glob
+import hashlib
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
@@ -168,6 +169,13 @@ class TimelinePlan(BaseModel):
         return cls.model_validate_json(Path(path).read_text(encoding="utf-8"))
 
 
+def compilation_project_name(source_demos: Sequence[str | Path]) -> str:
+    """Build a deterministic, collision-free folder name for a set of merged demos."""
+    stems = sorted(Path(d).stem.lower() for d in source_demos)
+    digest = hashlib.sha1("|".join(stems).encode("utf-8")).hexdigest()[:6]
+    return f"compilation_{len(source_demos)}matches_{digest}"
+
+
 def collect_timeline_paths(inputs: Sequence[str | Path]) -> list[Path]:
     """Resolve one or more timeline.json files from files, match dirs, or globs."""
     if not inputs:
@@ -307,7 +315,7 @@ def merge_timeline_plans(timeline_paths: Sequence[str | Path]) -> tuple[Timeline
         merged_map_name = "compilation"
 
     merged_plan = TimelinePlan(
-        demo_path=f"compilation_{len(source_demos)}matches",
+        demo_path=compilation_project_name(source_demos),
         map_name=merged_map_name,
         tickrate=tickrate,
         target_players=target_players,
