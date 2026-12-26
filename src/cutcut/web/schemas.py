@@ -272,7 +272,7 @@ class DirectWorkspaceRequest(BaseModel):
     timeline_paths: list[str]
     bgm_path: str | None = None
     style_ref: str = "native"
-    provider: Literal["agy", "codex", "manual", "rule"] = "codex"
+    provider: Literal["local", "agy", "codex", "manual", "rule"] = "local"
     mode: Literal["deep", "fast"] = "deep"
     timeout_sec: int = Field(default=600, ge=15)
     output_subdir: str | None = None
@@ -283,6 +283,8 @@ class ProduceWorkspaceRequest(BaseModel):
     timeline_paths: list[str] = Field(default_factory=list)
     quality_preset: Literal["light", "share", "archive"] = "share"
     encoder: Literal["auto", "h264_nvenc", "hevc_nvenc", "av1_nvenc", "libx264"] = "h264_nvenc"
+    aspect_ratio: Literal["16:9", "9:16", "both"] = "16:9"
+    vertical_layout: Literal["blur_pad", "crop"] = "blur_pad"
     snap_beats: bool = True
     bgm_shift_sec: float = 0.0
     beat_debug: bool = False
@@ -298,5 +300,5 @@ class StyleUseRequest(BaseModel):
 class StyleImportRequest(BaseModel):
     video_paths: list[str]
     style_name: str
-    provider: Literal["agy", "codex", "manual"] = "codex"
+    provider: Literal["local", "agy", "codex", "manual"] = "local"
     use_after: bool = False

@@ -126,6 +126,8 @@ class RenderConfig(BaseModel):
     audio_codec: str = "aac"
     audio_bitrate: str = "256k"
     fps: int | None = Field(default=60, ge=1)
+    aspect_ratio: Literal["16:9", "9:16", "both"] = "16:9"
+    vertical_layout: Literal["blur_pad", "crop"] = "blur_pad"
     crossfade_sec: float = Field(default=0.0, ge=0.0, le=2.0)
     trim_head_sec: float = Field(default=0.0, ge=0.0)
     normalize_audio: bool = False
@@ -133,10 +135,16 @@ class RenderConfig(BaseModel):
 
 
 class DirectorConfig(BaseModel):
-    """Settings for the pluggable AI Director (Windows native or WSL2 agy/codex CLI)."""
+    """Settings for the pluggable AI Director (local LLM, agy/codex CLI, manual, or rule)."""
 
-    provider: Literal["agy", "codex", "manual", "rule"] = "agy"
+    provider: Literal["local", "agy", "codex", "manual", "rule"] = "local"
     mode: Literal["deep", "fast"] = "deep"
+    local_base_url: str = "http://127.0.0.1:11434/v1"
+    local_model: str = "qwen3:8b"
+    local_api_key: str = ""
+    local_vision: bool = False
+    local_temperature: float = Field(default=0.2, ge=0.0, le=2.0)
+    local_server_cmd: list[str] = Field(default_factory=list)
     execution_env: Literal["auto", "native", "wsl"] = "auto"
     wsl_distro: str = "Ubuntu-22.04"
     agy_model: str = "gemini-4-neon"
@@ -321,6 +329,10 @@ crf = 18
 audio_codec = "aac"
 audio_bitrate = "256k"
 fps = 60
+# 导出画面比例："16:9"（横屏）| "9:16"（竖屏短视频）| "both"（一键双格式导出）
+aspect_ratio = "16:9"
+# 9:16 竖屏构图："blur_pad"（完整 16:9 画面居中 + 高斯模糊背景，保留右上角击杀栏）| "crop"（准星居中全屏竖裁）
+vertical_layout = "blur_pad"
 # 片段间转场秒数，0.0 表示原生硬切；可设 0.25 做轻微音画交叉淡化
 crossfade_sec = 0.0
 trim_head_sec = 0.0
@@ -328,11 +340,21 @@ normalize_audio = false
 keep_raw_clips = true
 
 [director]
-# AI 导演后端："agy"（Antigravity CLI）| "codex"（Codex CLI）| "manual"（导出 Prompt 手动贴 App）| "rule"（纯本地规则卡点）
-provider = "agy"
-# AI 导演工作模式："deep"（默认，深度精剪：允许核对原片关键帧与毫秒级微调入点）| "fast"（快速纯编排：仅基于 Brief 与联系表秒出方案）
+# AI 导演后端："local"（默认，本地小模型 Ollama/llama-server/LM Studio，无需 agy/codex）| "agy" | "codex" | "manual" | "rule"
+provider = "local"
+# AI 导演工作模式："deep"（默认，深度精剪）| "fast"（快速纯编排）
 mode = "deep"
-# 执行环境："auto"（优先本机 Windows 原生 CLI，找不到则自动桥接 WSL2）| "native" | "wsl"
+# 本地 OpenAI 兼容服务地址（Ollama 默认 11434，LM Studio 1234，llama-server 8080）
+local_base_url = "http://127.0.0.1:11434/v1"
+# 推荐：RTX 5060 8GB 用 "qwen3:8b" / "qwen2.5:7b"；RTX 5070 12GB 可用 "qwen3:14b" / "gemma3:12b"
+local_model = "qwen3:8b"
+local_api_key = ""
+# 选用多模态本地模型（如 qwen2.5vl:7b / gemma3:12b）时设为 true，自动附带关键帧联系表
+local_vision = false
+local_temperature = 0.2
+# 可选：若本地未常驻服务，可配置自动按需拉起的 llama-server 命令（用完自动退出）
+local_server_cmd = []
+# 以下仅当 provider = "agy" 或 "codex" 时生效（兼容回退）
 execution_env = "auto"
 # 当桥接 WSL2 时优先使用的发行版名称（留空则使用默认 WSL 发行版）
 wsl_distro = "Ubuntu-22.04"

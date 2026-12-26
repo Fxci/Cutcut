@@ -14,6 +14,12 @@ from typing import Any, Literal
 from cutcut.config import CutcutConfig
 from cutcut.director.audio import analyze_audio, build_contact_sheets, detect_scene_cuts
 from cutcut.director.bridge import RunnerFn, _default_runner, run_cli_director_prompt
+from cutcut.director.local_llm import (
+    HttpRequesterFn,
+    _default_http_requester,
+    build_local_director_schema,
+    run_local_llm_prompt,
+)
 from cutcut.director.models import (
     AudioAnalysis,
     DirectedClipSpec,
@@ -35,9 +41,13 @@ from cutcut.director.styles import (
 )
 from cutcut.models import HighlightClip, TimelinePlan
 
-ProviderName = Literal["agy", "codex", "manual", "rule"]
+ProviderName = Literal["local", "agy", "codex", "manual", "rule"]
 DirectorMode = Literal["deep", "fast"]
 _MAX_BRIEF_BEATS = 1500
+_MAX_LOCAL_BRIEF_BEATS = 200
+_VALID_TRANSITIONS: frozenset[str] = frozenset(
+    {"hard_cut", "flash_black", "flash_white", "zoom_blur", "whip_left", "crossfade"}
+)
 _SUBCLIP_SUFFIX_RE = re.compile(r"__s\d+$")
 _HARD_DEFECT_KEYWORDS = (
     "黑屏",
@@ -175,10 +185,11 @@ def extract_style_blueprint(
     style_name: str,
     config: CutcutConfig,
     *,
-    provider: Literal["agy", "codex", "manual"] | None = None,
+    provider: Literal["local", "agy", "codex", "manual"] | None = None,
     output_path: str | Path | None = None,
     which_fn: Callable[[str], str | None] | None = None,
     cli_runner: RunnerFn = _default_runner,
+    local_http_requester: HttpRequesterFn = _default_http_requester,
     analyze_video_fn: Callable[[str | Path], ShotCutSummary] | None = None,
 ) -> tuple[StyleBlueprint, Path, Path | None]:
     """Extract a reusable StyleBlueprint from 1..N reference CS2 fragmovie MP4s.
@@ -214,14 +225,14 @@ def extract_style_blueprint(
 
     active_provider = provider or (
         config.director.provider
-        if config.director.provider in ("agy", "codex", "manual")
+        if config.director.provider in ("local", "agy", "codex", "manual")
         else "manual"
     )
 
     prompt = _build_style_extract_prompt(
         clean_name,
         summaries,
-        include_schema=active_provider != "codex",
+        include_schema=active_provider not in ("codex", "local"),
     )
 
     if active_provider == "manual":
@@ -247,6 +258,30 @@ def extract_style_blueprint(
         )
         saved = starter.save_json(target_json)
         return starter, saved, kit_dir
+
+    if active_provider == "local":
+
+        def _validate_style(raw: dict[str, Any]) -> StyleBlueprint:
+            merged = dict(raw)
+            merged["name"] = clean_name
+            merged["builtin"] = False
+            merged["status"] = "ready"
+            merged.setdefault("effects_enabled", True)
+            merged["source_videos"] = [str(vp) for vp in resolved_videos]
+            return StyleBlueprint.model_validate(merged)
+
+        _, validated_bp = run_local_llm_prompt(
+            prompt,
+            config.director,
+            work_dir=styles_root / f"_{clean_name}_work",
+            output_schema=StyleBlueprint.model_json_schema(),
+            schema_name="style_blueprint",
+            validate_fn=_validate_style,
+            http_requester=local_http_requester,
+        )
+        assert validated_bp is not None
+        saved = validated_bp.save_json(target_json)
+        return validated_bp, saved, None
 
     kwargs: dict[str, Any] = {
         "work_dir": styles_root / f"_{clean_name}_work",
@@ -508,21 +543,28 @@ def _build_rule_director_plan(
     return plan
 
 
-def _select_brief_beats(beats: list[float], drop_sec: float | None) -> list[float]:
-    # shortcut: caps beat list at 1500 (~12min@120BPM), window around drop_sec if longer
-    if len(beats) <= _MAX_BRIEF_BEATS:
+def _select_brief_beats(
+    beats: list[float],
+    drop_sec: float | None,
+    *,
+    limit: int = _MAX_BRIEF_BEATS,
+) -> list[float]:
+    # shortcut: caps beat list at limit, windowing around drop_sec if longer
+    if len(beats) <= limit:
         return list(beats)
     if drop_sec is not None:
         drop_idx = min(range(len(beats)), key=lambda i: abs(beats[i] - drop_sec))
-        start = max(0, min(drop_idx - _MAX_BRIEF_BEATS // 2, len(beats) - _MAX_BRIEF_BEATS))
-        return list(beats[start : start + _MAX_BRIEF_BEATS])
-    return list(beats[:_MAX_BRIEF_BEATS])
+        start = max(0, min(drop_idx - limit // 2, len(beats) - limit))
+        return list(beats[start : start + limit])
+    return list(beats[:limit])
 
 
 def _build_director_brief(
     timeline_plan: TimelinePlan,
     style: StyleBlueprint,
     bgm_analysis: AudioAnalysis | None,
+    *,
+    compact_beats: bool = False,
 ) -> dict[str, Any]:
     candidates = [
         {
@@ -546,14 +588,17 @@ def _build_director_brief(
     ]
     bgm_info = None
     if bgm_analysis is not None:
+        beat_limit = _MAX_LOCAL_BRIEF_BEATS if compact_beats else _MAX_BRIEF_BEATS
         bgm_info = {
             "duration_sec": bgm_analysis.duration_sec,
             "bpm": bgm_analysis.bpm,
             "drop_sec": bgm_analysis.drop_sec,
             "high_energy_windows": bgm_analysis.high_energy_windows,
-            "beats_sec": _select_brief_beats(bgm_analysis.beats_sec, bgm_analysis.drop_sec),
+            "beats_sec": _select_brief_beats(
+                bgm_analysis.beats_sec, bgm_analysis.drop_sec, limit=beat_limit
+            ),
             "strong_beats_sec": _select_brief_beats(
-                bgm_analysis.strong_beats_sec, bgm_analysis.drop_sec
+                bgm_analysis.strong_beats_sec, bgm_analysis.drop_sec, limit=beat_limit
             ),
         }
     return {
@@ -754,10 +799,24 @@ def _reconcile_ai_plan(
         merged.setdefault("title", orig.title)
         merged.setdefault("order_index", idx)
         merged.setdefault("trim_start_sec", max(0.0, orig.trim_start_sec))
+        merged["trim_start_sec"] = max(0.0, float(merged["trim_start_sec"] or 0.0))
         merged.setdefault("duration_sec", orig.duration_sec)
+        merged["duration_sec"] = max(0.5, float(merged["duration_sec"] or orig.duration_sec))
         merged.setdefault("kill_offsets_sec", [m.offset_sec for m in orig.kill_markers])
         merged.setdefault("score", orig.score)
         merged.setdefault("tags", list(orig.tags))
+
+        # Coerce non-canonical transition names sometimes emitted by smaller local models
+        raw_trans = str(merged.get("transition_after") or "hard_cut").strip().lower()
+        if raw_trans not in _VALID_TRANSITIONS:
+            merged["transition_after"] = (
+                "hard_cut" if raw_trans in ("cut", "none", "") else "flash_black"
+            )
+        else:
+            merged["transition_after"] = raw_trans
+        default_tdur = 0.0 if merged["transition_after"] == "hard_cut" else 0.25
+        raw_tdur = merged.get("transition_duration_sec", default_tdur)
+        merged["transition_duration_sec"] = round(max(0.0, min(1.5, float(raw_tdur or 0.0))), 3)
 
         # Enforce style speed bounds & zero-effect native invariants
         if not style.effects_enabled:
@@ -880,6 +939,17 @@ def _reconcile_ai_plan(
     payload["style_name"] = baseline.style_name
     payload["provider"] = provider
     payload["bgm_path"] = baseline.bgm_path
+    payload.setdefault("bgm_start_offset_sec", baseline.bgm_start_offset_sec)
+    payload["bgm_start_offset_sec"] = max(0.0, float(payload["bgm_start_offset_sec"] or 0.0))
+    payload.setdefault("bgm_volume", baseline.bgm_volume)
+    payload.setdefault("game_volume", baseline.game_volume)
+    payload.setdefault("duck_on_kills", baseline.duck_on_kills)
+    for card_key, base_card in (("intro", baseline.intro), ("outro", baseline.outro)):
+        raw_card = payload.get(card_key)
+        merged_card = base_card.model_dump()
+        if isinstance(raw_card, dict):
+            merged_card.update({k: v for k, v in raw_card.items() if v is not None})
+        payload[card_key] = merged_card
     payload["clips"] = sanitized_clips
     if restored_count > 0:
         prev_note = str(payload.get("reasoning_summary", "")).strip()
@@ -939,13 +1009,14 @@ def generate_director_plan(
     work_dir: str | Path | None = None,
     which_fn: Callable[[str], str | None] | None = None,
     cli_runner: RunnerFn = _default_runner,
+    local_http_requester: HttpRequesterFn = _default_http_requester,
     bgm_analyzer: Callable[[str | Path], AudioAnalysis] | None = None,
     soft_timeout: bool = False,
     on_output_line: Callable[[str], None] | None = None,
     on_soft_timeout: Callable[[float, str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> tuple[DirectorPlan, Path | None]:
-    """Generate a DirectorPlan via `agy`, `codex`, `manual`, or local `rule` engine.
+    """Generate a DirectorPlan via `local` LLM, `agy`, `codex`, `manual`, or `rule` engine.
 
     Returns:
         (director_plan, optional_manual_kit_dir)
@@ -1002,27 +1073,34 @@ def generate_director_plan(
             fps=fps,
             strong_beats_sec=bgm_analysis.strong_beats_sec,
         )
-    brief = _build_director_brief(timeline_plan, style, bgm_analysis)
+    brief = _build_director_brief(
+        timeline_plan,
+        style,
+        bgm_analysis,
+        compact_beats=active_provider == "local",
+    )
 
     if active_provider == "rule":
         _append_dataset_record(config, provider="rule", brief=brief, plan=baseline)
         return baseline, None
 
-    # Best-effort paginated contact sheets covering all recorded selected clips
+    # Best-effort paginated contact sheets covering all recorded selected clips.
+    # Skip frame extraction for text-only local models (`local_vision=False`) to stay fast.
     contact_sheets: list[Path] = []
-    try:
-        contact_sheets = build_contact_sheets(
-            timeline_plan.selected_clips,
-            out_work / "director_contact_sheet.jpg",
-            ffmpeg_path=config.render.ffmpeg_path,
-        )
-    except Exception:
-        contact_sheets = []
+    if active_provider != "local" or director_cfg.local_vision:
+        try:
+            contact_sheets = build_contact_sheets(
+                timeline_plan.selected_clips,
+                out_work / "director_contact_sheet.jpg",
+                ffmpeg_path=config.render.ffmpeg_path,
+            )
+        except Exception:
+            contact_sheets = []
 
     prompt = _build_director_prompt(
         brief,
-        mode=director_cfg.mode,
-        include_schema=active_provider != "codex",
+        mode="fast" if active_provider == "local" else director_cfg.mode,
+        include_schema=active_provider not in ("codex", "local"),
     )
 
     if active_provider == "manual":
@@ -1040,26 +1118,48 @@ def generate_director_plan(
         baseline.provider = "manual"
         return baseline, kit_dir
 
-    kwargs: dict[str, Any] = {
-        "work_dir": out_work,
-        "media_files": contact_sheets,
-        "output_schema": DirectorPlan.model_json_schema(),
-        "runner": cli_runner,
-        "soft_timeout": soft_timeout,
-        "on_output_line": on_output_line,
-        "on_soft_timeout": on_soft_timeout,
-        "cancel_event": cancel_event,
-    }
-    if which_fn is not None:
-        kwargs["which_fn"] = which_fn
+    if active_provider == "local":
+        _, plan_obj = run_local_llm_prompt(
+            prompt,
+            director_cfg,
+            work_dir=out_work,
+            image_files=contact_sheets or None,
+            output_schema=build_local_director_schema(),
+            schema_name="director_plan",
+            validate_fn=lambda raw: _reconcile_ai_plan(
+                raw, timeline_plan, baseline, style, provider="local"
+            ),
+            http_requester=local_http_requester,
+            soft_timeout=soft_timeout,
+            on_output_line=on_output_line,
+            on_soft_timeout=on_soft_timeout,
+            cancel_event=cancel_event,
+        )
+        assert plan_obj is not None
+        plan = plan_obj
+    else:
+        kwargs: dict[str, Any] = {
+            "work_dir": out_work,
+            "media_files": contact_sheets,
+            "output_schema": DirectorPlan.model_json_schema(),
+            "runner": cli_runner,
+            "soft_timeout": soft_timeout,
+            "on_output_line": on_output_line,
+            "on_soft_timeout": on_soft_timeout,
+            "cancel_event": cancel_event,
+        }
+        if which_fn is not None:
+            kwargs["which_fn"] = which_fn
 
-    raw_plan = run_cli_director_prompt(
-        active_provider,
-        prompt,
-        director_cfg,
-        **kwargs,
-    )
-    plan = _reconcile_ai_plan(raw_plan, timeline_plan, baseline, style, provider=active_provider)
+        raw_plan = run_cli_director_prompt(
+            active_provider,
+            prompt,
+            director_cfg,
+            **kwargs,
+        )
+        plan = _reconcile_ai_plan(
+            raw_plan, timeline_plan, baseline, style, provider=active_provider
+        )
     if should_snap_beats and bgm_analysis is not None:
         align_plan_to_beats(
             plan,

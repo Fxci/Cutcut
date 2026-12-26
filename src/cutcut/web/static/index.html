@@ -293,7 +293,7 @@
       <div class="module">
         <div class="module-head">
           <h3 class="module-title">BGM 与 AI 导演参数</h3>
-          <span id="providerPill" class="pill-tag mono">codex / deep</span>
+          <span id="providerPill" class="pill-tag mono">local · qwen3:8b</span>
         </div>
         <div class="module-body">
           <div class="field-row field-row-stack">
@@ -312,10 +312,11 @@
           <div class="field-row">
             <div>
               <strong>导演后端</strong>
-              <div class="field-desc">免额外 API，复用本地 CLI</div>
+              <div class="field-desc">优先本地小模型（Ollama / llama-server），免外部 CLI</div>
             </div>
             <div class="switch-pill" id="providerSwitch">
-              <button class="switch-opt active" data-val="codex" type="button">Codex</button>
+              <button class="switch-opt active" data-val="local" type="button">本地模型</button>
+              <button class="switch-opt" data-val="codex" type="button">Codex</button>
               <button class="switch-opt" data-val="agy" type="button">AGY</button>
               <button class="switch-opt" data-val="rule" type="button">本地规则</button>
             </div>
@@ -405,6 +406,29 @@
               <span class="mono preset-spec">1080p60 / cq=19</span>
               <span id="estArchive" class="preset-est">约 240 MB（近无损）</span>
             </button>
+          </div>
+
+          <div class="field-row">
+            <div>
+              <strong>导出画面比例</strong>
+              <div class="field-desc">支持 16:9 横屏、9:16 短视频竖屏或一键双格式导出</div>
+            </div>
+            <div class="switch-pill" id="aspectSwitch">
+              <button class="switch-opt active" data-val="16:9" type="button">16:9 横屏</button>
+              <button class="switch-opt" data-val="9:16" type="button">9:16 竖屏</button>
+              <button class="switch-opt" data-val="both" type="button">双格式导出</button>
+            </div>
+          </div>
+
+          <div id="verticalLayoutRow" class="field-row hidden">
+            <div>
+              <strong>9:16 竖屏构图</strong>
+              <div class="field-desc">模糊背景保留完整右上角击杀栏；居中竖裁准星冲击更强</div>
+            </div>
+            <div class="switch-pill" id="verticalLayoutSwitch">
+              <button class="switch-opt active" data-val="blur_pad" type="button">模糊背景 (推荐)</button>
+              <button class="switch-opt" data-val="crop" type="button">准星全屏竖裁</button>
+            </div>
           </div>
 
           <div class="field-row">
@@ -502,10 +526,11 @@
         <div class="field-row">
           <div>
             <strong>提取引擎</strong>
-            <div class="field-desc">Codex 配合 rea-video 可精准读取参考节奏</div>
+            <div class="field-desc">支持本地小模型或 Codex / AGY 提炼参考剪辑节奏</div>
           </div>
           <select id="styleImportProvider" class="select-ctrl mono">
-            <option value="codex" selected>codex</option>
+            <option value="local" selected>local (本地模型)</option>
+            <option value="codex">codex</option>
             <option value="agy">agy</option>
             <option value="manual">manual</option>
           </select>

@@ -244,6 +244,8 @@ def create_app(
                 timeline_paths=req.timeline_paths,
                 quality_preset=req.quality_preset,
                 encoder=req.encoder,
+                aspect_ratio=req.aspect_ratio,
+                vertical_layout=req.vertical_layout,
                 snap_beats=req.snap_beats,
                 bgm_shift_sec=req.bgm_shift_sec,
                 beat_debug=req.beat_debug,

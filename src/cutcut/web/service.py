@@ -20,6 +20,7 @@ from cutcut.config import CutcutConfig, HighlightRulesConfig
 from cutcut.demo.detector import detect_highlights
 from cutcut.demo.parser import parse_demo
 from cutcut.director.bridge import probe_director_runtimes
+from cutcut.director.local_llm import probe_local_llm
 from cutcut.director.models import DirectorPlan
 from cutcut.director.producer import compute_clip_beat_alignments
 from cutcut.director.styles import list_styles
@@ -1028,20 +1029,37 @@ class MatchTimelineService:
                 )
             )
 
-        runtimes = probe_director_runtimes(self.config.director)
-        avail = [f"{name} ({rt.mode})" for name, rt in runtimes.items() if rt is not None]
-        items.append(
-            DoctorCheckItem(
-                key="director",
-                label="AI 导演 CLI (Codex / AGY)",
-                status="ok" if avail else "warn",
-                detail=(
-                    f"已检测到: {', '.join(avail)} · 默认模式 {self.config.director.mode}"
-                    if avail
-                    else "未检测到 agy/codex CLI，可使用本地 rule 规则卡点或 manual 模式"
-                ),
+        if self.config.director.provider == "local":
+            local_st = probe_local_llm(self.config.director)
+            if local_st.online and local_st.model_found:
+                dir_status = "ok"
+            elif local_st.online or self.config.director.local_server_cmd:
+                dir_status = "warn"
+            else:
+                dir_status = "offline"
+            items.append(
+                DoctorCheckItem(
+                    key="director",
+                    label=f"本地小模型导演 ({local_st.model})",
+                    status=dir_status,
+                    detail=local_st.detail,
+                )
             )
-        )
+        else:
+            runtimes = probe_director_runtimes(self.config.director)
+            avail = [f"{name} ({rt.mode})" for name, rt in runtimes.items() if rt is not None]
+            items.append(
+                DoctorCheckItem(
+                    key="director",
+                    label="AI 导演 CLI (Codex / AGY)",
+                    status="ok" if avail else "warn",
+                    detail=(
+                        f"已检测到: {', '.join(avail)} · 默认模式 {self.config.director.mode}"
+                        if avail
+                        else "未检测到 agy/codex CLI，可切换本地小模型或使用本地 rule 规则卡点"
+                    ),
+                )
+            )
 
         ok_count = sum(1 for it in items if it.status == "ok")
         return DoctorReportResponse(ok_count=ok_count, total_count=len(items), items=items)

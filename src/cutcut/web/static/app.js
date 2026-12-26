@@ -18,10 +18,12 @@
     defaultStyle: "native",
     bgmPath: "",
     outputSubdir: "",
-    provider: "codex",
+    provider: "local",
     mode: "deep",
     timeoutSec: 600,
     preset: "share",
+    aspectRatio: "16:9",
+    verticalLayout: "blur_pad",
     encoder: "h264_nvenc",
     bgmShiftMs: 0,
     snapBeats: true,
@@ -826,7 +828,11 @@
     const plan = ws?.plan;
     const clips = getUnifiedClips();
     const kept = clips.filter((c) => c.keep);
-    $("providerPill").textContent = `${state.provider} / ${state.mode}`;
+    const localModel = state.bootstrap?.director_defaults?.local_model || "qwen3:8b";
+    $("providerPill").textContent =
+      state.provider === "local"
+        ? `local · ${localModel}`
+        : `${state.provider} / ${state.mode}`;
 
     if (state.selectedStyle === "native") {
       $("planReadyPill").textContent = "原生模式";
@@ -881,15 +887,22 @@
     const planPath =
       state.workspace?.director_plan_path ||
       (outSub ? `output\\${outSub}\\director_plan.json` : "output\\<项目>_director_plan.json");
+    const aspectFlag = state.aspectRatio !== "16:9" ? ` --aspect ${state.aspectRatio}` : "";
+    const vLayoutFlag =
+      state.aspectRatio !== "16:9" && state.verticalLayout !== "blur_pad"
+        ? ` --vertical-layout ${state.verticalLayout}`
+        : "";
     if (state.selectedStyle === "native" || !state.workspace?.director_plan_path) {
-      $("cliPreview4").textContent = `uv run cutcut render ${tlArg} --encoder ${state.encoder}`;
+      $("cliPreview4").textContent =
+        `uv run cutcut render ${tlArg} --encoder ${state.encoder}${aspectFlag}${vLayoutFlag}`;
     } else {
       const snap = state.snapBeats ? " --snap-beats" : "";
       const shift =
         state.bgmShiftMs !== 0 ? ` --bgm-shift ${(state.bgmShiftMs / 1000).toFixed(2)}` : "";
       const dbg = state.beatDebug ? " --beat-debug" : "";
       const dry = $("produceDryRunCheck").checked ? " --dry-run" : "";
-      $("cliPreview4").textContent = `uv run cutcut produce "${planPath}"${snap}${shift}${dbg}${dry}`;
+      $("cliPreview4").textContent =
+        `uv run cutcut produce "${planPath}"${snap}${shift}${dbg}${aspectFlag}${vLayoutFlag}${dry}`;
     }
   }
 
@@ -1114,7 +1127,7 @@
       state.bgmPath = state.bootstrap.bgm_files[0].path;
     }
 
-    if (ws.plan?.provider && ["codex", "agy", "rule"].includes(ws.plan.provider)) {
+    if (ws.plan?.provider && ["local", "codex", "agy", "rule"].includes(ws.plan.provider)) {
       state.provider = ws.plan.provider;
       syncSwitch("providerSwitch", state.provider);
     }
@@ -1145,12 +1158,18 @@
     state.bootstrap = boot;
     state.defaultStyle = boot.director_defaults?.default_style || "native";
     state.selectedStyle = state.defaultStyle;
-    state.provider = ["codex", "agy", "rule"].includes(boot.director_defaults?.provider)
+    state.provider = ["local", "codex", "agy", "rule"].includes(boot.director_defaults?.provider)
       ? boot.director_defaults.provider
-      : "codex";
+      : "local";
     state.mode = boot.director_defaults?.mode === "fast" ? "fast" : "deep";
     state.timeoutSec = boot.director_defaults?.timeout_sec || 600;
     state.encoder = boot.render_defaults?.encoder || "h264_nvenc";
+    state.aspectRatio = ["16:9", "9:16", "both"].includes(boot.render_defaults?.aspect_ratio)
+      ? boot.render_defaults.aspect_ratio
+      : "16:9";
+    state.verticalLayout = ["blur_pad", "crop"].includes(boot.render_defaults?.vertical_layout)
+      ? boot.render_defaults.vertical_layout
+      : "blur_pad";
 
     if (boot.initial_player) $("playerInput").value = boot.initial_player;
     $("minKillsSelect").value = String(boot.default_rules?.min_kills_per_round ?? 3);
@@ -1166,6 +1185,9 @@
     encSel.value = state.encoder;
     syncSwitch("providerSwitch", state.provider);
     syncSwitch("modeSwitch", state.mode);
+    syncSwitch("aspectSwitch", state.aspectRatio);
+    syncSwitch("verticalLayoutSwitch", state.verticalLayout);
+    $("verticalLayoutRow").classList.toggle("hidden", state.aspectRatio === "16:9");
 
     if (boot.bgm_files?.length && !state.bgmPath) {
       state.bgmPath = boot.bgm_files[0].path;
@@ -1481,6 +1503,27 @@
         });
       });
 
+    $("aspectSwitch")
+      .querySelectorAll(".switch-opt")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.aspectRatio = btn.dataset.val;
+          syncSwitch("aspectSwitch", state.aspectRatio);
+          $("verticalLayoutRow").classList.toggle("hidden", state.aspectRatio === "16:9");
+          updateCliPreviews();
+        });
+      });
+
+    $("verticalLayoutSwitch")
+      .querySelectorAll(".switch-opt")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.verticalLayout = btn.dataset.val;
+          syncSwitch("verticalLayoutSwitch", state.verticalLayout);
+          updateCliPreviews();
+        });
+      });
+
     $("encoderSelect").addEventListener("change", (ev) => {
       state.encoder = ev.target.value;
       updateCliPreviews();
@@ -1505,6 +1548,8 @@
             timeline_paths: tlPaths,
             quality_preset: state.preset,
             encoder: state.encoder,
+            aspect_ratio: state.aspectRatio,
+            vertical_layout: state.verticalLayout,
             snap_beats: state.snapBeats,
             bgm_shift_sec: state.bgmShiftMs / 1000,
             beat_debug: state.beatDebug,

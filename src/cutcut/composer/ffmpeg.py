@@ -8,11 +8,89 @@ import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from cutcut.config import RenderConfig
 from cutcut.models import HighlightClip, TimelinePlan
 
 RunnerFn = Callable[[list[str]], subprocess.CompletedProcess[str]]
+AspectTarget = Literal["16:9", "9:16"]
+AspectChoice = Literal["16:9", "9:16", "both"]
+VerticalLayout = Literal["blur_pad", "crop"]
+
+
+def resolve_aspect_targets(aspect_ratio: str) -> list[AspectTarget]:
+    """Expand `"16:9" | "9:16" | "both"` into concrete render targets."""
+    cleaned = aspect_ratio.strip().lower()
+    if cleaned == "16:9":
+        return ["16:9"]
+    if cleaned == "9:16":
+        return ["9:16"]
+    if cleaned == "both":
+        return ["16:9", "9:16"]
+    raise ValueError(f"不支持的画面比例 `{aspect_ratio}`，仅支持 16:9 / 9:16 / both。")
+
+
+def resolve_aspect_dimensions(
+    aspect: AspectTarget,
+    *,
+    base_width: int = 1920,
+    base_height: int = 1080,
+) -> tuple[int, int]:
+    """Return `(width, height)` for landscape 16:9 or portrait 9:16."""
+    long_side = max(base_width, base_height)
+    short_side = min(base_width, base_height)
+    if aspect == "9:16":
+        return short_side, long_side
+    return long_side, short_side
+
+
+def aspect_output_path(base_output: Path, aspect: AspectTarget) -> Path:
+    """Keep 16:9 output path unchanged and append `_9x16` stem suffix for vertical exports."""
+    if aspect == "16:9":
+        return base_output
+    if base_output.stem.endswith("_9x16"):
+        return base_output
+    return base_output.with_stem(f"{base_output.stem}_9x16")
+
+
+def build_framing_filter(
+    *,
+    width: int,
+    height: int,
+    aspect_ratio: AspectTarget = "16:9",
+    vertical_layout: VerticalLayout = "blur_pad",
+    in_label: str = "0:v",
+    out_label: str = "vframe",
+) -> tuple[str, bool]:
+    """Return `(filter_expr, is_complex)` for landscape or vertical CS2 framing.
+
+    - `16:9`: standard aspect-preserving scale + letterbox pad.
+    - `9:16` + `crop`: center-crop full-bleed keeping crosshair centered.
+    - `9:16` + `blur_pad`: full 16:9 frame centered over blurred dimmed background,
+      preserving top-right killfeed and top-left radar.
+    """
+    if aspect_ratio == "16:9":
+        return (
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2",
+            False,
+        )
+    if vertical_layout == "crop":
+        return (
+            f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height}:(iw-{width})/2:(ih-{height})/2",
+            False,
+        )
+    complex_expr = (
+        f"[{in_label}]split=2[_bg][_fg];"
+        f"[_bg]scale={width}:{height}:force_original_aspect_ratio=increase,"
+        f"crop={width}:{height}:(iw-{width})/2:(ih-{height})/2,"
+        f"gblur=sigma=24,eq=brightness=-0.16:saturation=0.85[_bg_b];"
+        f"[_fg]scale={width}:{height}:force_original_aspect_ratio=decrease[_fg_s];"
+        f"[_bg_b][_fg_s]overlay=(W-w)/2:(H-h)/2:shortest=1[{out_label}]"
+    )
+    return complex_expr, True
 
 
 @dataclass
@@ -144,8 +222,13 @@ class FFmpegComposer:
         input_path: str | Path,
         output_path: str | Path,
         encoder: str,
+        *,
+        aspect_ratio: AspectTarget = "16:9",
+        vertical_layout: VerticalLayout | None = None,
+        width: int | None = None,
+        height: int | None = None,
     ) -> list[str]:
-        """Build the FFmpeg command to trim a single raw capture cleanly."""
+        """Build the FFmpeg command to trim (and optionally reframe to 9:16) a single clip."""
         trim_start = round(max(0.0, clip.trim_start_sec + self.config.trim_head_sec), 3)
         cmd = [
             self.config.ffmpeg_path,
@@ -161,8 +244,41 @@ class FFmpegComposer:
         if clip.duration_sec > 0:
             cmd.extend(["-t", f"{clip.duration_sec:.3f}"])
 
-        cmd.extend(self._video_codec_args(encoder))
-        cmd.extend(self._audio_codec_args(encoder))
+        eff_encoder = encoder
+        if aspect_ratio == "9:16":
+            if eff_encoder == "copy":
+                diag = inspect_ffmpeg(self.config.ffmpeg_path, runner=self._runner)
+                eff_encoder = "h264_nvenc" if "h264_nvenc" in diag.encoders else "libx264"
+            out_w, out_h = (
+                (width, height)
+                if width is not None and height is not None
+                else resolve_aspect_dimensions("9:16")
+            )
+            layout = vertical_layout or self.config.vertical_layout
+            expr, is_complex = build_framing_filter(
+                width=out_w,
+                height=out_h,
+                aspect_ratio="9:16",
+                vertical_layout=layout,
+                in_label="0:v",
+                out_label="vframe",
+            )
+            if is_complex:
+                cmd.extend(
+                    [
+                        "-filter_complex",
+                        f"{expr};[vframe]format=yuv420p[vout]",
+                        "-map",
+                        "[vout]",
+                        "-map",
+                        "0:a?",
+                    ]
+                )
+            else:
+                cmd.extend(["-vf", f"{expr},format=yuv420p"])
+
+        cmd.extend(self._video_codec_args(eff_encoder))
+        cmd.extend(self._audio_codec_args(eff_encoder))
         cmd.extend(["-movflags", "+faststart", str(output_path)])
         return cmd
 
@@ -264,6 +380,10 @@ class FFmpegComposer:
         work_dir: str | Path | None = None,
         *,
         dry_run: bool = False,
+        aspect_ratio: AspectTarget = "16:9",
+        vertical_layout: VerticalLayout | None = None,
+        width: int | None = None,
+        height: int | None = None,
     ) -> tuple[Path, list[list[str]]]:
         """Trim each selected clip and stitch them into the final highlight MP4.
 
@@ -292,7 +412,16 @@ class FFmpegComposer:
                 raise FileNotFoundError(f"Recorded clip not found: {raw_path}")
 
             trimmed_path = staging_dir / f"{clip.clip_id}_trimmed.mp4"
-            trim_cmd = self.build_trim_command(clip, raw_path, trimmed_path, encoder)
+            trim_cmd = self.build_trim_command(
+                clip,
+                raw_path,
+                trimmed_path,
+                encoder,
+                aspect_ratio=aspect_ratio,
+                vertical_layout=vertical_layout,
+                width=width,
+                height=height,
+            )
             commands.append(trim_cmd)
             if not dry_run:
                 self._run_checked(trim_cmd)

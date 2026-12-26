@@ -6,8 +6,17 @@ import json
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-from cutcut.composer.ffmpeg import FFmpegComposer, RunnerFn, _default_runner
+from cutcut.composer.ffmpeg import (
+    AspectTarget,
+    FFmpegComposer,
+    RunnerFn,
+    VerticalLayout,
+    _default_runner,
+    build_framing_filter,
+    resolve_aspect_dimensions,
+)
 from cutcut.config import RenderConfig
 from cutcut.director.models import DirectedClipSpec, DirectorPlan, TransitionType
 
@@ -306,26 +315,40 @@ def render_title_card_png(
     draw = ImageDraw.Draw(img)
     accent = _hex_to_rgb(accent_color)
 
-    # Subtle geometric framing lines + accent bar
-    margin = round(min(width, height) * 0.06)
+    # Subtle geometric framing lines + accent bar (responsive to both 16:9 and 9:16)
+    min_dim = min(width, height)
+    margin = round(min_dim * 0.06)
     draw.rectangle(
         [margin, margin, width - margin, height - margin],
         outline=(34, 45, 68),
         width=2,
     )
-    bar_w = round(width * 0.14)
+    bar_w = round(width * (0.22 if height > width else 0.14))
     bar_h = 6
     cx, cy = width // 2, height // 2
-    draw.rectangle(
-        [cx - bar_w // 2, cy - 92, cx + bar_w // 2, cy - 92 + bar_h],
-        fill=accent,
-    )
+    max_text_w = max(80, width - margin * 2 - 48)
 
-    title_font = _load_font(max(36, round(height * 0.08)))
-    sub_font = _load_font(max(20, round(height * 0.032)))
+    def _fit_font(text: str, start_size: int, min_size: int) -> Any:
+        size = start_size
+        font = _load_font(size)
+        while size > min_size:
+            box = draw.textbbox((0, 0), text, font=font)
+            if (box[2] - box[0]) <= max_text_w:
+                return font
+            size = max(min_size, size - 4)
+            font = _load_font(size)
+        return font
+
+    title_font = _fit_font(title, max(36, round(min_dim * 0.08)), 22)
+    sub_font = _fit_font(subtitle, max(20, round(min_dim * 0.032)), 14)
 
     t_box = draw.textbbox((0, 0), title, font=title_font)
     t_w, t_h = t_box[2] - t_box[0], t_box[3] - t_box[1]
+    bar_y = cy - t_h // 2 - 44
+    draw.rectangle(
+        [cx - bar_w // 2, bar_y, cx + bar_w // 2, bar_y + bar_h],
+        fill=accent,
+    )
     draw.text((cx - t_w // 2, cy - t_h // 2 - 16), title, font=title_font, fill=(241, 245, 249))
 
     if subtitle:
@@ -348,11 +371,20 @@ class DirectorProducer:
         *,
         width: int = 1920,
         height: int = 1080,
+        aspect_ratio: AspectTarget = "16:9",
+        vertical_layout: VerticalLayout | None = None,
         runner: RunnerFn = _default_runner,
     ) -> None:
         self.config = render_config
-        self.width = width
-        self.height = height
+        self.aspect_ratio: AspectTarget = aspect_ratio
+        self.vertical_layout: VerticalLayout = vertical_layout or render_config.vertical_layout
+        if aspect_ratio == "9:16" and width > height:
+            self.width, self.height = resolve_aspect_dimensions(
+                "9:16", base_width=width, base_height=height
+            )
+        else:
+            self.width = width
+            self.height = height
         self._runner = runner
         self._composer = FFmpegComposer(render_config, runner=runner)
 
@@ -460,9 +492,13 @@ class DirectorProducer:
         tail_slowmo_speed: float = 1.0,
     ) -> list[str]:
         fps = self.config.fps or 60
-        scale_pad = (
-            f"scale={self.width}:{self.height}:force_original_aspect_ratio=decrease,"
-            f"pad={self.width}:{self.height}:(ow-iw)/2:(oh-ih)/2"
+        frame_expr, is_complex_frame = build_framing_filter(
+            width=self.width,
+            height=self.height,
+            aspect_ratio=self.aspect_ratio,
+            vertical_layout=self.vertical_layout,
+            in_label="vpre",
+            out_label="vframe",
         )
 
         cmd = [
@@ -487,6 +523,12 @@ class DirectorProducer:
             )
             a1_tempo = f",{_atempo_chain(speed)}" if abs(speed - 1.0) > 1e-4 else ""
             slow_atempo = _atempo_chain(tail_slowmo_speed)
+            if is_complex_frame:
+                v_tail = f"{frame_expr};[vframe]fps={fps},format=yuv420p[vout]"
+                concat_v = "[vpre]"
+            else:
+                v_tail = f"[vpre]{frame_expr},fps={fps},format=yuv420p[vout]"
+                concat_v = "[vpre]"
             filter_complex = (
                 f"[0:v]split=2[vs1][vs2];"
                 f"[0:a]asplit=2[as1][as2];"
@@ -496,8 +538,8 @@ class DirectorProducer:
                 f"settb=AVTB,setpts=(PTS-STARTPTS)/{tail_slowmo_speed}[v2];"
                 f"[as2]atrim=start={normal_src:.6f}:end={duration_sec:.6f},"
                 f"asetpts=PTS-STARTPTS,{slow_atempo}[a2];"
-                f"[v1][a1][v2][a2]concat=n=2:v=1:a=1[vcat][acat];"
-                f"[vcat]{scale_pad},fps={fps},format=yuv420p[vout]"
+                f"[v1][a1][v2][a2]concat=n=2:v=1:a=1{concat_v}[acat];"
+                f"{v_tail}"
             )
             cmd.extend(
                 [
@@ -516,7 +558,41 @@ class DirectorProducer:
             cmd.extend(["-movflags", "+faststart", str(output_mp4)])
             return cmd
 
-        vf_parts = [scale_pad]
+        if is_complex_frame:
+            fc_parts: list[str] = []
+            if abs(speed - 1.0) > 1e-4:
+                fc_parts.append(f"[0:v]settb=AVTB,setpts=(PTS-STARTPTS)/{speed}[vpre]")
+                fc_parts.append(frame_expr)
+            else:
+                # Feed [0:v] directly into the framing graph when speed == 1.0
+                fc_parts.append(frame_expr.replace("[vpre]", "[0:v]", 1))
+            fc_parts.append(f"[vframe]fps={fps},format=yuv420p[vout]")
+
+            audio_map = "0:a"
+            if abs(speed - 1.0) > 1e-4:
+                fc_parts.append(f"[0:a]{_atempo_chain(speed)}[aout]")
+                audio_map = "[aout]"
+
+            if duration_sec > 0:
+                frames = max(1, round(duration_sec / speed * fps))
+                cmd.extend(["-t", f"{frames / fps:.6f}"])
+
+            cmd.extend(
+                [
+                    "-filter_complex",
+                    ";".join(fc_parts),
+                    "-map",
+                    "[vout]",
+                    "-map",
+                    audio_map,
+                ]
+            )
+            cmd.extend(self._encode_args(encoder))
+            cmd.extend(self._audio_args())
+            cmd.extend(["-movflags", "+faststart", str(output_mp4)])
+            return cmd
+
+        vf_parts = [frame_expr]
         af_parts: list[str] = []
 
         if abs(speed - 1.0) > 1e-4:

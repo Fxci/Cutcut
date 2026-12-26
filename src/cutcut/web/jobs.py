@@ -8,7 +8,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from cutcut.composer.ffmpeg import FFmpegComposer
+from cutcut.composer.ffmpeg import (
+    FFmpegComposer,
+    aspect_output_path,
+    resolve_aspect_dimensions,
+    resolve_aspect_targets,
+)
 from cutcut.config import CutcutConfig, HighlightRulesConfig, normalize_output_subdir
 from cutcut.demo.detector import detect_highlights
 from cutcut.director.audio import analyze_audio, synthesize_click_track_wav
@@ -517,7 +522,7 @@ class PipelineJobManager:
         timeline_paths: list[str],
         bgm_path: str | None = None,
         style_ref: str = "native",
-        provider: str = "codex",
+        provider: str = "local",
         mode: str = "deep",
         timeout_sec: int = 600,
         output_subdir: str | None = None,
@@ -643,6 +648,8 @@ class PipelineJobManager:
         timeline_paths: list[str] | None = None,
         quality_preset: str = "share",
         encoder: str = "h264_nvenc",
+        aspect_ratio: str = "16:9",
+        vertical_layout: str = "blur_pad",
         snap_beats: bool = True,
         bgm_shift_sec: float = 0.0,
         beat_debug: bool = False,
@@ -651,6 +658,9 @@ class PipelineJobManager:
         output_subdir: str | None = None,
     ) -> JobStatusResponse:
         clean_subdir = normalize_output_subdir(output_subdir)
+        resolve_aspect_targets(aspect_ratio)
+        if vertical_layout not in ("blur_pad", "crop"):
+            raise ValueError(f"无效的竖屏构图模式: {vertical_layout}")
         return self._spawn(
             "演练导出" if dry_run else ("节拍核验渲染" if beat_debug else "压制导出"),
             self._run_produce_worker,
@@ -658,6 +668,8 @@ class PipelineJobManager:
             timeline_paths or [],
             quality_preset,
             encoder,
+            aspect_ratio,
+            vertical_layout,
             snap_beats,
             bgm_shift_sec,
             beat_debug,
@@ -673,6 +685,8 @@ class PipelineJobManager:
         timeline_paths: list[str],
         quality_preset: str,
         encoder: str,
+        aspect_ratio: str,
+        vertical_layout: str,
         snap_beats: bool,
         bgm_shift_sec: float,
         beat_debug: bool,
@@ -684,15 +698,27 @@ class PipelineJobManager:
             width, height, cq, crf, audio_br = _QUALITY_PRESETS.get(
                 quality_preset, _QUALITY_PRESETS["share"]
             )
+            aspect_targets = resolve_aspect_targets(aspect_ratio)
             render_cfg = self.config.render.model_copy(
-                update={"encoder": encoder, "cq": cq, "crf": crf, "audio_bitrate": audio_br}
+                update={
+                    "encoder": encoder,
+                    "cq": cq,
+                    "crf": crf,
+                    "audio_bitrate": audio_br,
+                    "aspect_ratio": aspect_ratio,
+                    "vertical_layout": vertical_layout,
+                }
             )
+            aspect_desc = "16:9 + 9:16 双格式" if aspect_ratio == "both" else aspect_ratio
             self._update(
                 job_id,
                 status="running",
                 stage="准备渲染任务",
                 progress=0.1,
-                log=f"编码参数: {encoder} · {width}x{height} · cq={cq} · 音频 {audio_br}",
+                log=(
+                    f"编码参数: {encoder} · {aspect_desc} "
+                    f"(竖屏={vertical_layout}) · cq={cq} · 音频 {audio_br}"
+                ),
             )
 
             # Native timeline direct render when no director_plan_path is given
@@ -705,7 +731,7 @@ class PipelineJobManager:
                     if is_multi
                     else resolved[0].parent
                 )
-                target = (
+                base_target = (
                     Path(output_mp4)
                     if output_mp4
                     else self.config.final_video_path(
@@ -713,18 +739,45 @@ class PipelineJobManager:
                     )
                 )
                 composer = FFmpegComposer(render_cfg)
-                out_file, cmds = composer.compose(
-                    timeline, target, work_dir=stage_base / "trimmed", dry_run=dry_run
-                )
+                out_files: list[Path] = []
+                all_cmds: list[list[str]] = []
+                for idx_a, target_aspect in enumerate(aspect_targets, start=1):
+                    out_w, out_h = resolve_aspect_dimensions(
+                        target_aspect, base_width=width, base_height=height
+                    )
+                    target = aspect_output_path(base_target, target_aspect)
+                    trim_dir = stage_base / (
+                        "trimmed_9x16" if target_aspect == "9:16" else "trimmed"
+                    )
+                    self._update(
+                        job_id,
+                        stage=f"原生导出 {target_aspect} ({out_w}x{out_h})",
+                        progress=0.2 + 0.7 * ((idx_a - 1) / len(aspect_targets)),
+                    )
+                    out_file, cmds = composer.compose(
+                        timeline,
+                        target,
+                        work_dir=trim_dir,
+                        dry_run=dry_run,
+                        aspect_ratio=target_aspect,
+                        vertical_layout=vertical_layout,  # type: ignore[arg-type]
+                        width=out_w,
+                        height=out_h,
+                    )
+                    out_files.append(out_file)
+                    all_cmds.extend(cmds)
+
+                out_strs = [str(p.resolve()) for p in out_files]
                 self._update(
                     job_id,
                     status="completed",
                     stage="原生导出完成",
                     progress=1.0,
-                    final_output_path=str(out_file.resolve()),
+                    final_output_path=out_strs[0],
+                    result_data={"output_paths": out_strs, "aspect_ratio": aspect_ratio},
                     log=(
                         f"{'演练完成' if dry_run else '导出完成'}"
-                        f"（{len(cmds)} 条命令）: {out_file}"
+                        f"（{len(all_cmds)} 条命令）: {' | '.join(out_strs)}"
                     ),
                 )
                 return
@@ -810,37 +863,65 @@ class PipelineJobManager:
                 )
 
             suffix = "_beat_debug.mp4" if beat_debug else "_fragmovie.mp4"
-            final_mp4 = (
+            base_mp4 = (
                 Path(output_mp4)
                 if output_mp4
                 else self.config.final_video_path(project_name, suffix, subdir=inferred_subdir)
             )
-            self._update(
-                job_id,
-                stage="FFmpeg 渲染成片中" if not dry_run else "生成渲染演练命令",
-                progress=0.55,
-                director_plan_path=str(plan_path),
-            )
-            producer = DirectorProducer(render_cfg, width=width, height=height)
-            out_file, cmds = producer.produce(
-                plan,
-                final_mp4,
-                work_dir=work_dir,
-                dry_run=dry_run,
-                click_track_path=click_wav,
-            )
+            out_files: list[Path] = []
+            all_cmds: list[list[str]] = []
+            for idx_a, target_aspect in enumerate(aspect_targets, start=1):
+                out_w, out_h = resolve_aspect_dimensions(
+                    target_aspect, base_width=width, base_height=height
+                )
+                target_mp4 = aspect_output_path(base_mp4, target_aspect)
+                stage_dir = (
+                    work_dir.with_name(f"{work_dir.name}_9x16")
+                    if target_aspect == "9:16"
+                    else work_dir
+                )
+                self._update(
+                    job_id,
+                    stage=(
+                        f"FFmpeg 渲染 {target_aspect} ({out_w}x{out_h})"
+                        if not dry_run
+                        else f"生成 {target_aspect} 渲染演练命令"
+                    ),
+                    progress=0.45 + 0.5 * ((idx_a - 1) / len(aspect_targets)),
+                    director_plan_path=str(plan_path),
+                    log=f"开始渲染 {target_aspect} ({out_w}x{out_h}) -> {target_mp4}",
+                )
+                producer = DirectorProducer(
+                    render_cfg,
+                    width=out_w,
+                    height=out_h,
+                    aspect_ratio=target_aspect,
+                    vertical_layout=vertical_layout,  # type: ignore[arg-type]
+                )
+                out_file, cmds = producer.produce(
+                    plan,
+                    target_mp4,
+                    work_dir=stage_dir,
+                    dry_run=dry_run,
+                    click_track_path=click_wav,
+                )
+                out_files.append(out_file)
+                all_cmds.extend(cmds)
+
             if not beat_debug and bgm_shift_sec == 0.0:
                 plan.save_json(plan_path)
+            out_strs = [str(p.resolve()) for p in out_files]
             self._update(
                 job_id,
                 status="completed",
                 stage="导出完成" if not dry_run else "演练完成",
                 progress=1.0,
                 director_plan_path=str(plan_path),
-                final_output_path=str(out_file.resolve()),
+                final_output_path=out_strs[0],
+                result_data={"output_paths": out_strs, "aspect_ratio": aspect_ratio},
                 log=(
                     f"{'演练规划' if dry_run else '成品已导出'}"
-                    f"（共 {len(cmds)} 条 FFmpeg 命令）: {out_file}"
+                    f"（共 {len(all_cmds)} 条 FFmpeg 命令）: {' | '.join(out_strs)}"
                 ),
             )
         except Exception as exc:
@@ -857,7 +938,7 @@ class PipelineJobManager:
         *,
         video_paths: list[str],
         style_name: str,
-        provider: str = "codex",
+        provider: str = "local",
         use_after: bool = False,
     ) -> JobStatusResponse:
         return self._spawn(

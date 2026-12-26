@@ -14,13 +14,19 @@ from rich.panel import Panel
 from rich.table import Table
 
 from cutcut import __version__
-from cutcut.composer.ffmpeg import FFmpegComposer, inspect_ffmpeg
+from cutcut.composer.ffmpeg import (
+    FFmpegComposer,
+    aspect_output_path,
+    inspect_ffmpeg,
+    resolve_aspect_targets,
+)
 from cutcut.config import EXAMPLE_TOML, CutcutConfig
 from cutcut.demo.detector import detect_highlights
 from cutcut.demo.parser import parse_demo
 from cutcut.director.audio import analyze_audio, synthesize_click_track_wav
 from cutcut.director.bridge import probe_director_runtimes
 from cutcut.director.engine import extract_style_blueprint, generate_director_plan
+from cutcut.director.local_llm import probe_local_llm
 from cutcut.director.models import DirectorPlan, StyleBlueprint
 from cutcut.director.producer import (
     DirectorProducer,
@@ -244,7 +250,20 @@ def doctor_cmd(
             native_diag.detail,
         )
 
-    # 6. AI Director CLIs (Windows Native or WSL2 bridge)
+    # 6. Local small-model Director + optional fallback CLIs (agy / codex)
+    local_status = probe_local_llm(cfg.director)
+    if local_status.online and local_status.model_found:
+        local_badge = "[green]OK[/green]"
+    elif local_status.online or cfg.director.local_server_cmd:
+        local_badge = "[yellow]WARN[/yellow]"
+    else:
+        local_badge = "[dim]OFFLINE[/dim]"
+    table.add_row(
+        f"Director (local · {local_status.model})",
+        local_badge,
+        local_status.detail,
+    )
+
     runtimes = probe_director_runtimes(cfg.director)
     for cli_name in ("agy", "codex"):
         rt = runtimes.get(cli_name)
@@ -254,7 +273,7 @@ def doctor_cmd(
             table.add_row(
                 f"Director ({cli_name})",
                 "[dim]NOT FOUND[/dim]",
-                f"未在 {cfg.director.execution_env} / WSL2({cfg.director.wsl_distro}) "
+                f"可选回退：未在 {cfg.director.execution_env} / WSL2({cfg.director.wsl_distro}) "
                 f"中检测到 `{cli_name}`",
             )
 
@@ -489,6 +508,17 @@ def render_cmd(
         float | None,
         typer.Option("--crossfade", help="片段间交叉淡化秒数（默认 0.0 原生硬切）"),
     ] = None,
+    aspect: Annotated[
+        str | None,
+        typer.Option("--aspect", help="导出画面比例: 16:9 / 9:16 / both（一键双格式导出）"),
+    ] = None,
+    vertical_layout: Annotated[
+        str | None,
+        typer.Option(
+            "--vertical-layout",
+            help="9:16 竖屏构图: blur_pad（完整画面+模糊背景保留击杀栏）/ crop（准星全屏竖裁）",
+        ),
+    ] = None,
     dry_run: Annotated[
         bool,
         typer.Option("--dry-run", help="仅打印计划执行的 FFmpeg 命令，不实际渲染"),
@@ -498,7 +528,7 @@ def render_cmd(
         typer.Option("--config", "-c", help="cutcut.toml 路径"),
     ] = None,
 ) -> None:
-    """阶段 3：使用 FFmpeg (NVENC) 精确裁剪并拼接最终原生高光集锦（支持多局合并）。"""
+    """阶段 3：使用 FFmpeg (NVENC) 精确裁剪并拼接最终原生高光集锦（支持多局合并与双比例导出）。"""
     cfg = _load_config(config)
     render_cfg = cfg.render.model_copy()
 
@@ -506,6 +536,17 @@ def render_cmd(
         render_cfg.encoder = encoder  # type: ignore[assignment]
     if crossfade is not None:
         render_cfg.crossfade_sec = crossfade
+    if vertical_layout is not None:
+        if vertical_layout not in ("blur_pad", "crop"):
+            console.print("[red]--vertical-layout 仅支持 blur_pad / crop[/red]")
+            raise typer.Exit(code=1)
+        render_cfg.vertical_layout = vertical_layout  # type: ignore[assignment]
+
+    try:
+        aspect_targets = resolve_aspect_targets(aspect or render_cfg.aspect_ratio)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
 
     try:
         plan, resolved = merge_timeline_plans(timeline_paths)
@@ -516,21 +557,29 @@ def render_cmd(
     is_multi = len(resolved) > 1
     project_name = plan.demo_path if is_multi else Path(plan.demo_path).stem
     work_dir = cfg.project_work_dir(project_name) if is_multi else resolved[0].parent
-    final_mp4 = (
+    base_mp4 = (
         out
         if out is not None
         else cfg.final_video_path(project_name, "_highlights.mp4")
     )
-    trim_dir = work_dir / "trimmed"
 
     composer = FFmpegComposer(render_cfg)
+    all_outputs: list[Path] = []
+    all_commands: list[list[str]] = []
     try:
-        output_file, commands = composer.compose(
-            plan,
-            final_mp4,
-            work_dir=trim_dir,
-            dry_run=dry_run,
-        )
+        for target_aspect in aspect_targets:
+            target_mp4 = aspect_output_path(base_mp4, target_aspect)
+            trim_dir = work_dir / ("trimmed_9x16" if target_aspect == "9:16" else "trimmed")
+            output_file, commands = composer.compose(
+                plan,
+                target_mp4,
+                work_dir=trim_dir,
+                dry_run=dry_run,
+                aspect_ratio=target_aspect,
+                vertical_layout=render_cfg.vertical_layout,
+            )
+            all_outputs.append(output_file)
+            all_commands.extend(commands)
     except Exception as exc:
         console.print(f"[red]合成导出失败:[/red] {exc}")
         raise typer.Exit(code=1) from exc
@@ -539,11 +588,12 @@ def render_cmd(
         plan.save_json(resolved[0])
 
     if dry_run:
-        console.print(f"[cyan]FFmpeg 演练模式（共 {len(commands)} 条命令）:[/cyan]")
-        for i, cmd in enumerate(commands, start=1):
+        console.print(f"[cyan]FFmpeg 演练模式（共 {len(all_commands)} 条命令）:[/cyan]")
+        for i, cmd in enumerate(all_commands, start=1):
             console.print(f"  [dim]{i}.[/dim] {' '.join(cmd)}")
     else:
-        console.print(f"[green]高光集锦导出成功:[/green] {output_file.resolve()}")
+        for output_file in all_outputs:
+            console.print(f"[green]高光集锦导出成功:[/green] {output_file.resolve()}")
 
 
 @app.command("run")
@@ -777,8 +827,8 @@ def _run_style_import(
     config: Path | None,
 ) -> None:
     cfg = _load_config(config)
-    if provider is not None and provider not in ("agy", "codex", "manual"):
-        console.print("[red]--provider 仅支持 agy / codex / manual[/red]")
+    if provider is not None and provider not in ("local", "agy", "codex", "manual"):
+        console.print("[red]--provider 仅支持 local / agy / codex / manual[/red]")
         raise typer.Exit(code=1)
 
     with console.status(f"正在分析参考视频并写入风格 `{name}` ..."):
@@ -890,7 +940,7 @@ def style_import_cmd(
     ] = IMPORTED_STYLE_NAME,
     provider: Annotated[
         str | None,
-        typer.Option("--provider", "-P", help="AI 后端: agy / codex / manual"),
+        typer.Option("--provider", "-P", help="AI 后端: local / agy / codex / manual"),
     ] = None,
     use: Annotated[
         bool,
@@ -1019,7 +1069,7 @@ def style_extract_cmd(
     ] = IMPORTED_STYLE_NAME,
     provider: Annotated[
         str | None,
-        typer.Option("--provider", "-P", help="AI 后端: agy / codex / manual"),
+        typer.Option("--provider", "-P", help="AI 后端: local / agy / codex / manual"),
     ] = None,
     use: Annotated[
         bool,
@@ -1058,7 +1108,7 @@ def direct_cmd(
     ] = None,
     provider: Annotated[
         str | None,
-        typer.Option("--provider", "-P", help="导演后端: agy / codex / manual / rule"),
+        typer.Option("--provider", "-P", help="导演后端: local / agy / codex / manual / rule"),
     ] = None,
     mode: Annotated[
         str | None,
@@ -1082,8 +1132,8 @@ def direct_cmd(
 ) -> None:
     """v2A：由 AI Director 规划单局或多局合辑的选片、排序、转场与 BGM 卡点。"""
     cfg = _load_config(config)
-    if provider is not None and provider not in ("agy", "codex", "manual", "rule"):
-        console.print("[red]--provider 仅支持 agy / codex / manual / rule[/red]")
+    if provider is not None and provider not in ("local", "agy", "codex", "manual", "rule"):
+        console.print("[red]--provider 仅支持 local / agy / codex / manual / rule[/red]")
         raise typer.Exit(code=1)
     if mode is not None and mode not in ("deep", "fast"):
         console.print("[red]--mode 仅支持 deep / fast[/red]")
@@ -1217,6 +1267,17 @@ def produce_cmd(
             help="打印逐段踩拍误差表，并在预览成片中混入节拍器滴答声以核验鼓点与击杀对齐",
         ),
     ] = False,
+    aspect: Annotated[
+        str | None,
+        typer.Option("--aspect", help="导出画面比例: 16:9 / 9:16 / both（一键双格式导出）"),
+    ] = None,
+    vertical_layout: Annotated[
+        str | None,
+        typer.Option(
+            "--vertical-layout",
+            help="9:16 竖屏构图: blur_pad（完整画面+模糊背景保留击杀栏）/ crop（准星全屏竖裁）",
+        ),
+    ] = None,
     dry_run: Annotated[
         bool,
         typer.Option("--dry-run", help="仅生成片头片尾卡片并预览 FFmpeg 命令，不实际压制"),
@@ -1226,11 +1287,22 @@ def produce_cmd(
         typer.Option("--config", "-c", help="cutcut.toml 路径"),
     ] = None,
 ) -> None:
-    """v2A：按 director_plan.json 渲染带片头片尾、转场与 BGM 混音的最终集锦大片。"""
+    """v2A/v2C：按 director_plan.json 渲染 16:9 / 9:16 或双格式最终集锦大片。"""
     cfg = _load_config(config)
     render_cfg = cfg.render.model_copy()
     if encoder is not None:
         render_cfg.encoder = encoder  # type: ignore[assignment]
+    if vertical_layout is not None:
+        if vertical_layout not in ("blur_pad", "crop"):
+            console.print("[red]--vertical-layout 仅支持 blur_pad / crop[/red]")
+            raise typer.Exit(code=1)
+        render_cfg.vertical_layout = vertical_layout  # type: ignore[assignment]
+
+    try:
+        aspect_targets = resolve_aspect_targets(aspect or render_cfg.aspect_ratio)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
 
     if not director_plan_path.exists():
         console.print(f"[red]未找到导演方案文件:[/red] {director_plan_path}")
@@ -1335,21 +1407,36 @@ def produce_cmd(
         )
 
     suffix = "_beat_debug.mp4" if beat_debug else "_fragmovie.mp4"
-    final_mp4 = (
+    base_mp4 = (
         out
         if out is not None
         else cfg.final_video_path(project_name, suffix, subdir=inferred_subdir)
     )
 
-    producer = DirectorProducer(render_cfg)
+    all_outputs: list[Path] = []
+    all_commands: list[list[str]] = []
     try:
-        output_file, commands = producer.produce(
-            plan,
-            final_mp4,
-            work_dir=work_dir,
-            dry_run=dry_run,
-            click_track_path=click_wav,
-        )
+        for target_aspect in aspect_targets:
+            target_mp4 = aspect_output_path(base_mp4, target_aspect)
+            stage_dir = (
+                work_dir.with_name(f"{work_dir.name}_9x16")
+                if target_aspect == "9:16"
+                else work_dir
+            )
+            producer = DirectorProducer(
+                render_cfg,
+                aspect_ratio=target_aspect,
+                vertical_layout=render_cfg.vertical_layout,
+            )
+            output_file, commands = producer.produce(
+                plan,
+                target_mp4,
+                work_dir=stage_dir,
+                dry_run=dry_run,
+                click_track_path=click_wav,
+            )
+            all_outputs.append(output_file)
+            all_commands.extend(commands)
     except Exception as exc:
         console.print(f"[red]大片渲染失败:[/red] {exc}")
         raise typer.Exit(code=1) from exc
@@ -1358,11 +1445,12 @@ def produce_cmd(
     if not beat_debug and bgm_shift == 0.0:
         plan.save_json(director_plan_path)
     if dry_run:
-        console.print(f"[cyan]大片渲染演练（共 {len(commands)} 条 FFmpeg 命令）:[/cyan]")
-        for i, cmd in enumerate(commands, start=1):
+        console.print(f"[cyan]大片渲染演练（共 {len(all_commands)} 条 FFmpeg 命令）:[/cyan]")
+        for i, cmd in enumerate(all_commands, start=1):
             console.print(f"  [dim]{i}.[/dim] {' '.join(cmd)}")
     else:
-        console.print(f"[green]大片渲染完成:[/green] {output_file.resolve()}")
+        for output_file in all_outputs:
+            console.print(f"[green]大片渲染完成:[/green] {output_file.resolve()}")
 
 
 if __name__ == "__main__":

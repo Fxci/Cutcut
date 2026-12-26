@@ -27,6 +27,7 @@ RunnerFn = Callable[..., subprocess.CompletedProcess[str]]
 
 _DRIVE_RE = re.compile(r"^([A-Za-z]):[\\/](.*)$")
 _FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", re.DOTALL | re.IGNORECASE)
+_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 _AGY_STDIN_INSTRUCTION = (
     "Follow all instructions, constraints, and data provided via stdin strictly, "
@@ -382,7 +383,7 @@ def probe_director_runtimes(
 
 
 def _try_parse_json(text: str) -> Any | None:
-    stripped = text.strip()
+    stripped = _THINK_RE.sub("", text).strip()
     if not stripped:
         return None
     try:
