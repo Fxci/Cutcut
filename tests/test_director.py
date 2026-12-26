@@ -1703,3 +1703,92 @@ def test_last_kill_beat_anchor_and_subclip_splitting(tmp_path: Path) -> None:
     assert next(c for c in kept if c.clip_id == "m01_r17").source_path == str(
         tmp_path / "clip02.mp4"
     )
+
+
+def test_target_duration_culling_allows_ai_elimination_and_caps_rule_plan(tmp_path: Path) -> None:
+    from cutcut.director.engine import (
+        _build_director_brief,
+        _build_director_prompt,
+        _build_rule_director_plan,
+        _reconcile_ai_plan,
+    )
+    from cutcut.models import HighlightClip, KillMarker, TimelinePlan
+
+    # Build 20 candidate clips (~140s total) to test 60~90s curation & culling
+    clips = [
+        HighlightClip(
+            clip_id=f"c{i:02d}",
+            round_num=i,
+            player_steamid="76561198000000001",
+            player_name="Fxci",
+            start_tick=i * 1000,
+            end_tick=i * 1000 + 448,
+            duration_sec=7.0,
+            round_kill_count=3 if i <= 15 else 5,
+            clip_kill_count=3 if i <= 15 else 5,
+            score=20.0 + i * 3.0,
+            recorded_path=str(tmp_path / f"clip{i:02d}.mp4"),
+            kill_markers=[KillMarker(tick=i * 1000 + 192, offset_sec=3.0, victim_name="V")],
+        )
+        for i in range(1, 21)
+    ]
+    tl = TimelinePlan(
+        demo_path="big.dem", map_name="de_mirage", target_players=["Fxci"], clips=clips
+    )
+    style = StyleBlueprint(
+        name="beat_sync_60_90",
+        min_keep_ratio=0.0,
+        target_min_duration_sec=60.0,
+        target_max_duration_sec=90.0,
+        intro_duration_sec=0.5,
+        outro_duration_sec=4.0,
+        outro_slowmo_sec=0.8,
+        outro_slowmo_speed=0.5,
+    )
+
+    # 1. Prompt communicates 60~90s target duration + active culling + BGM offset guidance
+    brief = _build_director_brief(tl, style, None)
+    prompt = _build_director_prompt(brief, mode="deep", include_schema=False)
+    assert "60~90 秒" in prompt
+    assert "淘汰" in prompt
+    assert "bgm_start_offset_sec" in prompt
+    assert "至少保留" not in prompt
+
+    # 2. Rule baseline culls lower-scoring clips to stay within <=90s budget
+    rule_plan = _build_rule_director_plan(tl, style)
+    kept_rule = rule_plan.active_clips
+    assert len(kept_rule) < len(clips)
+    est_rule_total = (
+        rule_plan.intro.duration_sec
+        + rule_plan.outro.duration_sec
+        + sum(c.duration_sec for c in kept_rule)
+        + 0.8
+    )
+    assert est_rule_total <= 90.5
+    # Highest-scoring ACE clips must survive culling
+    assert "c20" in {c.clip_id for c in kept_rule}
+
+    # 3. AI Director culling (e.g. keeping 10/20 clips = ~70s) is respected, NOT forcibly restored
+    raw_ai = {
+        "demo_path": "big.dem",
+        "map_name": "de_mirage",
+        "player_name": "Fxci",
+        "style_name": "beat_sync_60_90",
+        "provider": "codex",
+        "clips": [
+            {
+                "clip_id": f"c{i:02d}",
+                "source_path": "x",
+                "keep": i > 10,
+                "order_index": i,
+                "trim_start_sec": 1.0,
+                "duration_sec": 6.5,
+                "kill_offsets_sec": [2.0],
+                "reason": "精选高燃片段" if i > 10 else "控制总时长淘汰普通击杀",
+            }
+            for i in range(1, 21)
+        ],
+    }
+    reconciled = _reconcile_ai_plan(raw_ai, tl, rule_plan, style, provider="codex")
+    assert len(reconciled.active_clips) == 10
+    assert len([c for c in reconciled.clips if not c.keep]) == 10

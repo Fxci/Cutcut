@@ -66,6 +66,8 @@ class StyleBlueprint(BaseModel):
     min_clip_speed: float = Field(default=0.95, ge=0.5, le=1.0)
     max_clip_speed: float = Field(default=1.05, ge=1.0, le=2.0)
     min_keep_ratio: float = Field(default=0.75, ge=0.0, le=1.0)
+    target_min_duration_sec: float | None = Field(default=None, ge=10.0, le=600.0)
+    target_max_duration_sec: float | None = Field(default=None, ge=10.0, le=600.0)
     outro_slowmo_sec: float = Field(default=0.0, ge=0.0, le=6.0)
     outro_slowmo_speed: float = Field(default=0.5, ge=0.25, le=1.0)
     editing_notes: list[str] = Field(

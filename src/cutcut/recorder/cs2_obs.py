@@ -23,6 +23,12 @@ STAGED_DEMO_NAME = "_cutcut_active.dem"
 STEAMID64_BASE = 76561197960265728
 DEFAULT_RELOCATE_TIMEOUT_SEC = 10.0
 DEFAULT_RELOCATE_POLL_SEC = 0.2
+# Third-party platform demos (e.g. 5E) can embed replicated grenade preview/trail convars.
+_GRENADE_CLEANUP_COMMANDS = (
+    "sv_grenade_trajectory_time_spectator 0",
+    "sv_grenade_trajectory_prac_pipreview 0",
+    "sv_grenade_trajectory_prac_trailtime 0",
+)
 
 
 def _clip_filename_stem(index: int) -> str:
@@ -102,6 +108,7 @@ class CS2OBSRecorder(RecorderBackend):
         cmds.append("snd_mute_losefocus 0")
         cmds.append("gameinstructor_enable 0")
         cmds.append("cl_autohelp 0")
+        cmds.extend(_GRENADE_CLEANUP_COMMANDS)
         if self.cs2_config.hide_demoui:
             cmds.append("cl_spec_show_bindings 0")
         if self.cs2_config.disable_autodirector:
@@ -303,6 +310,10 @@ class CS2OBSRecorder(RecorderBackend):
                 for cmd in pov_cmds:
                     netcon.send(cmd)
                     time.sleep(0.08)
+
+                # Re-disable replicated grenade preview/trail convars in case seek reloaded them.
+                for cmd in _GRENADE_CLEANUP_COMMANDS:
+                    netcon.send(cmd)
 
                 if self.cs2_config.seek_wait_sec > 0:
                     time.sleep(0.2)

@@ -291,7 +291,36 @@ def _build_rule_director_plan(
     if not selected:
         raise ValueError("timeline.json 中没有已启用的高光片段。")
 
-    # 1. Order clips according to StyleBlueprint narrative arc
+    effects_on = style.effects_enabled
+
+    # 1. Cull lower-scoring clips first when the style specifies a max target duration
+    dropped_clips: list[HighlightClip] = []
+    if effects_on and style.target_max_duration_sec is not None:
+        card_overhead = (
+            (style.intro_duration_sec if style.intro_duration_sec > 0 else 0.0)
+            + (style.outro_duration_sec if style.outro_duration_sec > 0 else 0.0)
+            + (
+                style.outro_slowmo_sec * (1.0 / style.outro_slowmo_speed - 1.0)
+                if style.outro_slowmo_sec > 0 and style.outro_slowmo_speed < 0.999
+                else 0.0
+            )
+        )
+        gameplay_budget = max(10.0, style.target_max_duration_sec - card_overhead)
+        if sum(c.duration_sec for c in selected) > gameplay_budget:
+            ranked = sorted(
+                selected,
+                key=lambda c: (-c.score, c.source_match_index, c.round_num, c.start_tick),
+            )
+            chosen_ids: set[str] = set()
+            acc_dur = 0.0
+            for c in ranked:
+                if not chosen_ids or acc_dur + c.duration_sec <= gameplay_budget:
+                    chosen_ids.add(c.clip_id)
+                    acc_dur += c.duration_sec
+            dropped_clips = [c for c in selected if c.clip_id not in chosen_ids]
+            selected = [c for c in selected if c.clip_id in chosen_ids]
+
+    # 2. Order kept clips according to StyleBlueprint narrative arc
     if style.ordering_strategy == "chronological":
         ordered = sorted(
             selected, key=lambda c: (c.source_match_index, c.round_num, c.start_tick)
@@ -325,7 +354,6 @@ def _build_rule_director_plan(
     total_kills = sum(c.clip_kill_count for c in ordered)
     total_hs = sum(c.headshot_count for c in ordered)
 
-    effects_on = style.effects_enabled
     effective_bgm = bgm_analysis if (effects_on and style.bgm_volume > 0.0) else None
 
     intro = IntroCardSpec(
@@ -423,12 +451,37 @@ def _build_rule_director_plan(
         )
         cursor_sec += max(0.5, clip.duration_sec - trans_dur)
 
+    for drop_offset, clip in enumerate(dropped_clips):
+        directed_clips.append(
+            DirectedClipSpec(
+                clip_id=clip.clip_id,
+                source_path=clip.recorded_path or f"{clip.clip_id}.mp4",
+                source_match_index=clip.source_match_index,
+                source_map_name=clip.source_map_name or timeline_plan.map_name,
+                round_num=clip.round_num,
+                title=clip.title,
+                keep=False,
+                order_index=len(ordered) + drop_offset,
+                trim_start_sec=round(max(0.0, clip.trim_start_sec), 3),
+                duration_sec=clip.duration_sec,
+                speed=1.0,
+                target_beat_sec=None,
+                transition_after="hard_cut",
+                transition_duration_sec=0.0,
+                kill_offsets_sec=[m.offset_sec for m in clip.kill_markers],
+                score=clip.score,
+                tags=list(clip.tags),
+                reason="按风格目标时长预算淘汰（优先级较低）",
+            )
+        )
+
+    kept_count = len(ordered)
     summary = (
-        f"按 `{style.name}` 风格完成原生顺序无特效编排（保留 {len(directed_clips)} 段原生画面）。"
+        f"按 `{style.name}` 风格完成原生顺序无特效编排（保留 {kept_count} 段原生画面）。"
         if not effects_on
         else (
             f"按 `{style.name}` 风格完成编排（排序策略: {style.ordering_strategy}，"
-            f"保留 {len(directed_clips)} 段高光"
+            f"精选保留 {kept_count}/{kept_count + len(dropped_clips)} 段高光"
             + (f"，BGM BPM={effective_bgm.bpm}" if effective_bgm else "，无外置 BGM")
             + "）。"
         )
@@ -525,10 +578,56 @@ def _build_director_prompt(
     min_spd = float(style_bp.get("min_clip_speed", 0.95))
     max_spd = float(style_bp.get("max_clip_speed", 1.05))
     min_keep_ratio = float(style_bp.get("min_keep_ratio", 0.75))
+    target_min_dur = style_bp.get("target_min_duration_sec")
+    target_max_dur = style_bp.get("target_max_duration_sec")
     cand_count = len(brief.get("candidate_clips", []))
     min_keep_count = min(cand_count, max(1, math.ceil(cand_count * min_keep_ratio)))
     slowmo_sec = float(style_bp.get("outro_slowmo_sec", 0.0))
     slowmo_spd = float(style_bp.get("outro_slowmo_speed", 0.5))
+
+    if target_min_dur is not None or target_max_dur is not None:
+        lo_s = float(target_min_dur) if target_min_dur is not None else 60.0
+        hi_s = float(target_max_dur) if target_max_dur is not None else max(lo_s + 30.0, 90.0)
+        keep_floor_note = (
+            f"（同时不少于 {min_keep_count} 段不同原始高光）"
+            if min_keep_ratio > 0.0
+            else ""
+        )
+        curation_header = (
+            f"1. **优中选优淘汰 + 目标总时长控制（核心）**：本次共 {cand_count} 段候选高光。"
+            f"请充分行使导演选片与淘汰权，将**最终成片总时长（含片头片尾与结尾慢放）严格控制在 "
+            f"{lo_s:.0f}~{hi_s:.0f} 秒**之间{keep_floor_note}！\n"
+            "   - **积极淘汰弱片、只留精华**：当素材库充足时，大胆淘汰平庸、重复视角或含金量"
+            "较低的片段（设 `keep: false` 并简述理由），优先保留 ACE / 4K / 1vN 残局 / "
+            "紧凑多爆头 / 画面干净的高燃交火；若全部有效素材加起来仍不足 "
+            f"{lo_s:.0f} 秒，则如实保留全部高质量镜头，不必硬凑或重复；\n"
+        )
+        bgm_offset_note = (
+            f"若 BGM 完整时长或主 Drop（`bgm.drop_sec`）晚于目标片长上限（{hi_s:.0f}s），"
+            "请主动设置 `bgm_start_offset_sec` 切入音乐中后段，使主 Drop 或核心副歌正好落在"
+            "成片 55%~80% 的高潮压轴位置，同时跳过开头无鼓点清唱/静谧前奏；"
+        )
+    elif min_keep_ratio > 0.0:
+        curation_header = (
+            f"1. **紧凑节奏 + 长片拆切 + 高保留率（核心）**：本次共 {cand_count} 段候选高光，"
+            f"**请至少保留 {min_keep_count} 段不同原始高光**（比例不低于 {min_keep_ratio:.0%}），"
+            "但**节奏密度优先于拉满整首 BGM 时长**——绝不要为了凑满 3 分钟歌曲而保留"
+            " 10~20 秒跑图/换弹/盯墙发呆画面！\n"
+        )
+        bgm_offset_note = (
+            "若 BGM 开头存在无鼓点清唱/静谧前奏，可设置 `bgm_start_offset_sec` 跳过前奏让首段"
+            "实战直接踩进鼓点；"
+        )
+    else:
+        curation_header = (
+            f"1. **优中选优淘汰 + 紧凑节奏（核心）**：本次共 {cand_count} 段候选高光，"
+            "请自主行使导演淘汰权（对平庸、重复或节奏拖沓的片段设 `keep: false`），"
+            "**节奏密度优先于拉满整首 BGM 时长**！\n"
+        )
+        bgm_offset_note = (
+            "若 BGM 开头存在无鼓点清唱/静谧前奏，可设置 `bgm_start_offset_sec` 跳过前奏让首段"
+            "实战直接踩进鼓点；"
+        )
 
     slowmo_rule = (
         f"6. **结尾慢动作收尾**：请为最后一个保留片段在末杀之后约 0.2s 衔接约 {slowmo_sec:.1f}s "
@@ -569,10 +668,7 @@ def _build_director_prompt(
         "请根据下方候选高光片段的对局数据、参考风格配方（StyleBlueprint）、BGM 节拍与高潮点"
         "（以及附带的关键帧联系表图像，如有），输出完整的剪辑决策方案（DirectorPlan JSON）。\n\n"
         "编排原则与硬性约束：\n"
-        f"1. **紧凑节奏 + 长片拆切 + 高保留率（核心）**：本次共 {cand_count} 段候选高光，"
-        f"**请至少保留 {min_keep_count} 段不同原始高光**（比例不低于 {min_keep_ratio:.0%}），"
-        "但**节奏密度优先于拉满整首 BGM 时长**——绝不要为了凑满 3 分钟歌曲而保留"
-        " 10~20 秒跑图/换弹/盯墙发呆画面！\n"
+        f"{curation_header}"
         "   - **单杀段时长预算**：常规单杀片段控制在 **`2.0~3.2s`**"
         "（前摇 `0.9~1.4s`、后摇 `0.5~0.9s`；副歌/Drop 高能段收紧到 "
         "`0.6~1.0s` 前摇 + `0.4~0.7s` 后摇），不要套用千篇一律的 2.2s+1.6s 模板；\n"
@@ -588,8 +684,7 @@ def _build_director_prompt(
         f"**[{min_spd:.2f}, {max_spd:.2f}]** 范围内（首选 `1.0` 原速）。多杀片段只需对齐"
         "主击杀/首杀或末杀拍点，**严禁为了凑齐段内两次击杀而把全段加速到 1.1x~1.8x 快进**；\n"
         "3. **音乐结构与起播偏移**：通过 `order_index` 打造起承转合"
-        "（高光钩子、高潮压轴踩在 `bgm.drop_sec`）；若 BGM 开头存在无鼓点清唱/静谧前奏，"
-        "可设置 `bgm_start_offset_sec` 跳过前奏让首段实战直接踩进鼓点；"
+        f"（高光钩子、高潮压轴踩在 `bgm.drop_sec`）；{bgm_offset_note}"
         "`bgm.high_energy_windows` 与副歌区间内**严禁出现 >3.5s 的跑图/换弹/盯掩体空窗**；\n"
         "4. **转场设计**：同回合连杀与同原片子切片之间优先 `hard_cut`；在进出副歌、Drop 切换"
         "或跨地图大段落边界适度使用短促 `flash_white` / `flash_black` / `zoom_blur` / "
@@ -711,7 +806,23 @@ def _reconcile_ai_plan(
                 key=lambda c: (-float(c.get("score", 0.0)), int(c.get("order_index", 0)))
             )
             needed = min_keep_target - len(kept_base_ids)
-            restored = dropped_pool[:needed]
+            max_dur_cap = style.target_max_duration_sec
+            current_dur = sum(
+                float(c.get("duration_sec", 0.0)) / max(float(c.get("speed", 1.0)), 0.1)
+                for c in kept_items
+            )
+            restored: list[dict[str, Any]] = []
+            for item in dropped_pool:
+                if len(restored) >= needed:
+                    break
+                orig = clips_by_id[_base_clip_id(str(item["clip_id"]))]
+                est_dur = (
+                    min(orig.duration_sec, 6.0) if orig.duration_sec > 8.0 else orig.duration_sec
+                )
+                if max_dur_cap is not None and current_dur + est_dur > max_dur_cap:
+                    continue
+                current_dur += est_dur
+                restored.append(item)
             for item in restored:
                 orig = clips_by_id[_base_clip_id(str(item["clip_id"]))]
                 item["keep"] = True

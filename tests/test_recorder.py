@@ -152,6 +152,9 @@ def test_setup_can_leave_ui_and_crosshair_untouched() -> None:
     assert "snd_mute_losefocus 0" in cmds
     assert "gameinstructor_enable 0" in cmds
     assert "cl_autohelp 0" in cmds
+    assert "sv_grenade_trajectory_time_spectator 0" in cmds
+    assert "sv_grenade_trajectory_prac_pipreview 0" in cmds
+    assert "sv_grenade_trajectory_prac_trailtime 0" in cmds
     assert not any(c.startswith(("demo", "cl_spec_show_bindings", "crosshair")) for c in cmds)
 
 
