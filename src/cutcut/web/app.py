@@ -15,6 +15,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from cutcut import __version__
 from cutcut.config import CutcutConfig
 from cutcut.director.producer import align_plan_to_beats, compute_clip_beat_alignments
 from cutcut.director.styles import list_styles, set_default_style_in_config
@@ -75,7 +76,7 @@ def create_app(
     svc = service or MatchTimelineService(cfg)
     jobs = job_manager or PipelineJobManager(cfg, svc)
 
-    app = FastAPI(title="Cutcut Studio", version="0.1.0")
+    app = FastAPI(title="Cutcut Studio", version=__version__)
 
     @app.middleware("http")
     async def _no_cache_ui_assets(
