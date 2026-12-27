@@ -200,5 +200,5 @@ uv run --frozen pytest -v
 - **v1（已完成）**：CS2 `.dem` 解析 → CS2 Netcon 自动录制 → FFmpeg NVENC 原生集锦 CLI。
 - **v2A + Studio（已完成）**：Cutcut Studio 四步控台（Web + `pywebview` 桌面窗口 + `.exe` 打包）、三层目录隔离、多套风格库与 AI 导演编排（`codex` / `agy` / `manual` / `rule`）、多局合辑与 60fps 自动踩拍。
 - **v2B（已完成）**：**去除 OBS 依赖**——自研 Rust `cutcut-capture.exe`（WGC 窗口采集 + WASAPI 进程级音频回环 + DPI 客户区去标题栏裁剪直连 FFmpeg NVENC）、末回合保护、Source 2 跳转容差与差量断点续录。
-- **v2C（当前分支 `feat/v2c-aspect-local-llm`）**：**16:9 / 9:16 双格式导出**（`blur_pad` / `crop` + 竖屏自适应片头片尾）与 **本地小模型 AI 导演**（Ollama / llama-server / LM Studio 接入、精简 Schema、`<think>` 剥离、自修复与推理完自动卸载显存）。
+- **v2C（已完成）**：**16:9 / 9:16 双格式导出**（`blur_pad` / `crop` + 竖屏自适应片头片尾）与 **本地小模型 AI 导演**（Ollama / llama-server / LM Studio 接入、精简 Schema、`<think>` 剥离、自修复与推理完自动卸载显存）。
 - **后续规划**：v2B.5 GSI 状态辅助门控、基于 `dataset/director_runs.jsonl` 积累真实语料后的 8B 本地导演模型 LoRA 审美微调、多游戏扩展。
