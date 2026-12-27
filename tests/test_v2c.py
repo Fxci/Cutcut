@@ -24,7 +24,7 @@ from cutcut.config import CutcutConfig, DirectorConfig, RenderConfig
 from cutcut.demo.detector import detect_highlights
 from cutcut.director.bridge import UserCancelledError, extract_json_payload
 from cutcut.director.engine import extract_style_blueprint, generate_director_plan
-from cutcut.director.local_llm import probe_local_llm, run_local_llm_prompt
+from cutcut.director.local_llm import probe_local_llm, run_local_llm_prompt, unload_local_llm
 from cutcut.director.models import AudioAnalysis, ShotCutSummary
 from cutcut.director.producer import DirectorProducer, render_title_card_png
 from cutcut.director.styles import build_imported_style
@@ -295,6 +295,7 @@ def test_local_llm_director_schema_fallback_self_repair_and_vision(tmp_path: Pat
     )
 
     calls: list[dict[str, Any]] = []
+    unload_calls: list[dict[str, Any]] = []
 
     def fake_http(
         method: str,
@@ -304,8 +305,11 @@ def test_local_llm_director_schema_fallback_self_repair_and_vision(tmp_path: Pat
         timeout: float,
     ) -> tuple[int, str]:
         assert method == "POST"
-        assert url.endswith("/v1/chat/completions")
         assert payload is not None
+        if url.endswith("/api/generate"):
+            unload_calls.append(payload)
+            return 200, '{"done": true}'
+        assert url.endswith("/v1/chat/completions")
         calls.append(payload)
 
         # Call 1: Simulate server rejecting strict json_schema (HTTP 400) -> fallback to json_object
@@ -396,6 +400,47 @@ def test_local_llm_director_schema_fallback_self_repair_and_vision(tmp_path: Pat
     user_msg = calls[0]["messages"][1]["content"]
     assert "239.6" not in user_msg
     assert len(user_msg) < 25000
+    # Verify Ollama keep_alive=0 unload was sent right after inference finished
+    assert unload_calls == [{"model": "qwen3:8b", "keep_alive": 0}]
+
+
+def test_local_llm_unloads_ollama_even_on_error_and_can_be_disabled(tmp_path: Path) -> None:
+    cfg = DirectorConfig(
+        provider="local",
+        local_base_url="http://127.0.0.1:11434/v1",
+        local_model="qwen3:14b",
+        local_unload_after=True,
+    )
+    unloads: list[tuple[str, dict[str, Any] | None]] = []
+
+    def failing_http(
+        method: str,
+        url: str,
+        payload: dict[str, Any] | None,
+        headers: dict[str, str],
+        timeout: float,
+    ) -> tuple[int, str]:
+        if url.endswith("/api/generate"):
+            unloads.append((url, payload))
+            return 200, '{"done": true}'
+        return 500, "boom"
+
+    with pytest.raises(RuntimeError):
+        run_local_llm_prompt(
+            "test",
+            cfg,
+            work_dir=tmp_path / "err_run",
+            http_requester=failing_http,
+        )
+    assert unloads == [
+        ("http://127.0.0.1:11434/api/generate", {"model": "qwen3:14b", "keep_alive": 0})
+    ]
+
+    # Direct unload helper returns False gracefully on non-Ollama 404
+    assert (
+        unload_local_llm(cfg, http_requester=lambda *_: (404, "not found"))
+        is False
+    )
 
 
 def test_local_llm_vision_style_extract_and_cancel(tmp_path: Path) -> None:

@@ -218,6 +218,7 @@ def create_app(
         return jobs.start_record_job(
             timeline_paths=req.timeline_paths,
             quit_after_record=req.quit_after_record,
+            force=req.force,
             dry_run=req.dry_run,
         )
 

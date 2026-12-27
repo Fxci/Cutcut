@@ -133,6 +133,7 @@ class HighlightClip(BaseModel):
     # Populated during Stage 2 (recording) & Stage 3 (rendering)
     recorded_path: str | None = None
     trim_start_sec: float = 0.0
+    recorded_tick_range: tuple[int, int] | None = None
     trimmed_path: str | None = None
 
 

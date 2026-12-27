@@ -111,6 +111,41 @@ def _model_matches(target: str, candidate: str) -> bool:
     return c.split(":")[0] == t and ":" not in t
 
 
+def _ollama_origin(base_url: str) -> str:
+    """Strip `/v1` suffix from an OpenAI base URL to reach Ollama native `/api/...` routes."""
+    cleaned = base_url.strip().rstrip("/")
+    if cleaned.endswith("/v1"):
+        return cleaned[:-3]
+    return cleaned
+
+
+def unload_local_llm(
+    config: DirectorConfig,
+    *,
+    timeout_sec: float = 3.0,
+    http_requester: HttpRequesterFn = _default_http_requester,
+) -> bool:
+    """Best-effort Ollama VRAM eviction (`POST /api/generate` with `keep_alive: 0`).
+
+    Non-Ollama servers (LM Studio / llama-server / vLLM) ignore or 404 this route safely.
+    """
+    base_url = normalize_openai_base_url(config.local_base_url)
+    origin = _ollama_origin(base_url)
+    model = config.local_model.strip() or "qwen3:8b"
+    headers = _build_headers(config.local_api_key)
+    try:
+        code, _ = http_requester(
+            "POST",
+            f"{origin}/api/generate",
+            {"model": model, "keep_alive": 0},
+            headers,
+            timeout_sec,
+        )
+        return code == 200
+    except Exception:
+        return False
+
+
 def probe_local_llm(
     config: DirectorConfig,
     *,
@@ -520,57 +555,63 @@ def run_local_llm_prompt(
     with _managed_local_server(
         config, http_requester=http_requester, on_output_line=on_output_line
     ):
-        if on_output_line is not None:
-            vis_note = "（附带联系表图像）" if attached_images else "（纯文本快速推理）"
-            on_output_line(f"正在调用本地模型 {model} @ {base_url} {vis_note}...")
+        try:
+            if on_output_line is not None:
+                vis_note = "（附带联系表图像）" if attached_images else "（纯文本快速推理）"
+                on_output_line(f"正在调用本地模型 {model} @ {base_url} {vis_note}...")
 
-        last_err: Exception | None = None
-        last_raw_text = ""
+            last_err: Exception | None = None
+            last_raw_text = ""
 
-        for attempt in range(max_repair_attempts + 1):
-            raw_text = _post_chat_completion(
-                base_url,
-                headers,
-                messages,
-                config,
-                output_schema=output_schema,
-                schema_name=schema_name,
-                http_requester=http_requester,
-                soft_timeout=soft_timeout,
-                on_soft_timeout=on_soft_timeout,
-                cancel_event=cancel_event,
+            for attempt in range(max_repair_attempts + 1):
+                raw_text = _post_chat_completion(
+                    base_url,
+                    headers,
+                    messages,
+                    config,
+                    output_schema=output_schema,
+                    schema_name=schema_name,
+                    http_requester=http_requester,
+                    soft_timeout=soft_timeout,
+                    on_soft_timeout=on_soft_timeout,
+                    cancel_event=cancel_event,
+                )
+                last_raw_text = raw_text
+                try:
+                    parsed = extract_json_payload(raw_text)
+                    validated = validate_fn(parsed) if validate_fn is not None else None
+                    (work_dir / "_local_result.json").write_text(
+                        json.dumps(parsed, indent=2, ensure_ascii=False),
+                        encoding="utf-8",
+                    )
+                    return parsed, validated
+                except Exception as exc:
+                    last_err = exc
+                    if attempt >= max_repair_attempts:
+                        break
+                    if on_output_line is not None:
+                        on_output_line(f"本地模型首次输出未通过校验，正在自动自修复重试: {exc}")
+                    messages.append({"role": "assistant", "content": raw_text[:4000]})
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"上一次输出未通过 JSON/Schema 校验，报错如下：\n{exc}\n\n"
+                                "请修复上述问题，只返回严格合法的纯 JSON 对象，不要附加任何解释。"
+                            ),
+                        }
+                    )
+
+            log_path = work_dir / "_local_llm_error.log"
+            log_path.write_text(
+                f"ERROR: {last_err}\n\n--- RAW MODEL OUTPUT ---\n{last_raw_text}",
+                encoding="utf-8",
             )
-            last_raw_text = raw_text
-            try:
-                parsed = extract_json_payload(raw_text)
-                validated = validate_fn(parsed) if validate_fn is not None else None
-                (work_dir / "_local_result.json").write_text(
-                    json.dumps(parsed, indent=2, ensure_ascii=False),
-                    encoding="utf-8",
-                )
-                return parsed, validated
-            except Exception as exc:
-                last_err = exc
-                if attempt >= max_repair_attempts:
-                    break
-                if on_output_line is not None:
-                    on_output_line(f"本地模型首次输出未通过校验，正在自动自修复重试: {exc}")
-                messages.append({"role": "assistant", "content": raw_text[:4000]})
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            f"上一次输出未通过 JSON/Schema 校验，报错如下：\n{exc}\n\n"
-                            "请修复上述问题，只返回严格合法的纯 JSON 对象，不要附加任何解释。"
-                        ),
-                    }
-                )
-
-        log_path = work_dir / "_local_llm_error.log"
-        log_path.write_text(
-            f"ERROR: {last_err}\n\n--- RAW MODEL OUTPUT ---\n{last_raw_text}",
-            encoding="utf-8",
-        )
-        raise RuntimeError(
-            f"本地模型 `{model}` 输出解析/校验失败: {last_err}\n完整输出已保存: {log_path}"
-        ) from last_err
+            raise RuntimeError(
+                f"本地模型 `{model}` 输出解析/校验失败: {last_err}\n完整输出已保存: {log_path}"
+            ) from last_err
+        finally:
+            if config.local_unload_after and not config.local_server_cmd:
+                unloaded = unload_local_llm(config, http_requester=http_requester)
+                if unloaded and on_output_line is not None:
+                    on_output_line(f"已通知 Ollama 卸载模型 {model} 并释放显存。")

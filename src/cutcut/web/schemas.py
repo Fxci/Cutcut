@@ -265,6 +265,7 @@ class AnalyzeBatchRequest(BaseModel):
 class RecordWorkspaceRequest(BaseModel):
     timeline_paths: list[str]
     quit_after_record: bool | None = None
+    force: bool = False
     dry_run: bool = False
 
 

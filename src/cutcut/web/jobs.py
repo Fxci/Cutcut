@@ -371,6 +371,7 @@ class PipelineJobManager:
         *,
         timeline_paths: list[str],
         quit_after_record: bool | None = None,
+        force: bool = False,
         dry_run: bool = False,
     ) -> JobStatusResponse:
         rec_title = (
@@ -383,6 +384,7 @@ class PipelineJobManager:
             self._run_record_worker,
             timeline_paths,
             quit_after_record,
+            force,
             dry_run,
         )
 
@@ -391,6 +393,7 @@ class PipelineJobManager:
         job_id: str,
         timeline_paths: list[str],
         quit_after_record: bool | None,
+        force: bool,
         dry_run: bool,
     ) -> None:
         try:
@@ -442,7 +445,9 @@ class PipelineJobManager:
 
             total_batches = len(batches)
             last_tl = str(Path(timeline_paths[0]).resolve())
-            recorded_by_tl: dict[Path, dict[str, tuple[str, float]]] = {}
+            recorded_by_tl: dict[
+                Path, dict[str, tuple[str, float, tuple[int, int] | None]]
+            ] = {}
 
             for b_idx, (sub_plan, raw_dir, parent_tl, _sub_dir) in enumerate(batches, start=1):
 
@@ -456,9 +461,8 @@ class PipelineJobManager:
                 ) -> None:
                     base = (_b_idx - 1) / total_batches
                     span = 1.0 / total_batches
-                    frac = (idx - 0.5 if stage_name not in ("done", "dry-run") else idx) / max(
-                        total, 1
-                    )
+                    is_fin = stage_name in ("done", "dry-run", "skipped")
+                    frac = (idx if is_fin else idx - 0.5) / max(total, 1)
                     self._update(
                         job_id,
                         status="running",
@@ -467,20 +471,65 @@ class PipelineJobManager:
                         log=f"[对局 {_b_idx}/{total_batches}] {clip.clip_id} -> {stage_name}",
                     )
 
+                def _persist_clip(
+                    updated_plan: TimelinePlan,
+                    clip: HighlightClip,
+                    *,
+                    _parent_tl: Path = parent_tl,
+                    _indiv_dir: Path | None = _sub_dir,
+                ) -> None:
+                    # Flush progress immediately after each clip so interruptions never lose work.
+                    if len(updated_plan.source_demos) <= 1 and _indiv_dir is None:
+                        updated_plan.save_json(_parent_tl)
+                        return
+                    if not clip.recorded_path:
+                        return
+                    if _parent_tl.exists():
+                        p_plan = TimelinePlan.load_json(_parent_tl)
+                        for pc in p_plan.clips:
+                            if pc.clip_id == clip.clip_id:
+                                pc.recorded_path = clip.recorded_path
+                                pc.trim_start_sec = clip.trim_start_sec
+                                pc.recorded_tick_range = clip.recorded_tick_range
+                        p_plan.save_json(_parent_tl)
+                    if _indiv_dir is not None:
+                        indiv_tl = _indiv_dir / "timeline.json"
+                        if indiv_tl.exists():
+                            i_plan = TimelinePlan.load_json(indiv_tl)
+                            for ic in i_plan.clips:
+                                if (ic.start_tick, ic.end_tick) == (
+                                    clip.start_tick,
+                                    clip.end_tick,
+                                ):
+                                    ic.recorded_path = clip.recorded_path
+                                    ic.trim_start_sec = clip.trim_start_sec
+                                    ic.recorded_tick_range = clip.recorded_tick_range
+                            i_plan.save_json(indiv_tl)
+
                 recorder = self._recorder_factory(cfg, _on_progress)
-                updated = recorder.record_plan(sub_plan, raw_dir, dry_run=dry_run)
+                updated = recorder.record_plan(
+                    sub_plan,
+                    raw_dir,
+                    dry_run=dry_run,
+                    force=force,
+                    on_clip_saved=None if dry_run else _persist_clip,
+                )
                 if len(updated.source_demos) <= 1 and _sub_dir is None:
                     updated.save_json(parent_tl)
                 else:
                     mapping = recorded_by_tl.setdefault(parent_tl, {})
-                    tick_map: dict[tuple[int, int], tuple[str, float]] = {}
+                    tick_map: dict[
+                        tuple[int, int], tuple[str, float, tuple[int, int] | None]
+                    ] = {}
                     for c in updated.selected_clips:
                         if c.recorded_path:
-                            mapping[c.clip_id] = (c.recorded_path, c.trim_start_sec)
-                            tick_map[(c.start_tick, c.end_tick)] = (
+                            rec_val = (
                                 c.recorded_path,
                                 c.trim_start_sec,
+                                c.recorded_tick_range,
                             )
+                            mapping[c.clip_id] = rec_val
+                            tick_map[(c.start_tick, c.end_tick)] = rec_val
                     if _sub_dir is not None and tick_map:
                         indiv_tl = _sub_dir / "timeline.json"
                         if indiv_tl.exists():
@@ -488,7 +537,11 @@ class PipelineJobManager:
                             for ic in indiv_plan.clips:
                                 rec = tick_map.get((ic.start_tick, ic.end_tick))
                                 if rec is not None:
-                                    ic.recorded_path, ic.trim_start_sec = rec
+                                    (
+                                        ic.recorded_path,
+                                        ic.trim_start_sec,
+                                        ic.recorded_tick_range,
+                                    ) = rec
                             indiv_plan.save_json(indiv_tl)
                 last_tl = str(parent_tl)
 
@@ -496,7 +549,11 @@ class PipelineJobManager:
                 parent_plan = TimelinePlan.load_json(parent_tl)
                 for c in parent_plan.clips:
                     if c.clip_id in mapping:
-                        c.recorded_path, c.trim_start_sec = mapping[c.clip_id]
+                        (
+                            c.recorded_path,
+                            c.trim_start_sec,
+                            c.recorded_tick_range,
+                        ) = mapping[c.clip_id]
                 parent_plan.save_json(parent_tl)
 
             self._update(

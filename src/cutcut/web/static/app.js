@@ -1325,6 +1325,7 @@
           body: JSON.stringify({
             timeline_paths: tlPaths,
             quit_after_record: $("quitAfterCheck").checked,
+            force: $("recordForceCheck").checked,
             dry_run: $("recordDryRunCheck").checked,
           }),
         });

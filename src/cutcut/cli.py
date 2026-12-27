@@ -406,6 +406,14 @@ def record_cmd(
         Path | None,
         typer.Option("--output-dir", "-d", help="原始片段保存目录"),
     ] = None,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force",
+            "-f",
+            help="强制重录已有片段（默认自动跳过已录且未改动区间的片段）",
+        ),
+    ] = False,
     dry_run: Annotated[
         bool,
         typer.Option("--dry-run", help="离线演练模式：不启动 CS2/OBS，仅生成控制台与录制脚本"),
@@ -415,7 +423,7 @@ def record_cmd(
         typer.Option("--config", "-c", help="cutcut.toml 路径"),
     ] = None,
 ) -> None:
-    """阶段 2：按 timeline.json 驱动 CS2 + OBS 自动录制各段高光原片。"""
+    """阶段 2：按 timeline.json 驱动 CS2 自动录制各段高光原片（支持差量续录）。"""
     cfg = _load_config(config)
     if not timeline_path.exists():
         console.print(f"[red]未找到时间轴文件:[/red] {timeline_path}")
@@ -431,9 +439,18 @@ def record_cmd(
     def _on_progress(idx: int, total: int, clip: HighlightClip, stage: str) -> None:
         console.print(f"  [{idx}/{total}] [cyan]{clip.title}[/cyan] -> [bold]{stage}[/bold]")
 
+    def _on_clip_saved(updated: TimelinePlan, _: HighlightClip) -> None:
+        updated.save_json(timeline_path)
+
     recorder = create_recorder(cfg, on_clip_progress=_on_progress)
     try:
-        updated_plan = recorder.record_plan(plan, raw_dir, dry_run=dry_run)
+        updated_plan = recorder.record_plan(
+            plan,
+            raw_dir,
+            dry_run=dry_run,
+            force=force,
+            on_clip_saved=None if dry_run else _on_clip_saved,
+        )
     except Exception as exc:
         console.print(f"[red]录制阶段失败:[/red] {exc}")
         raise typer.Exit(code=1) from exc

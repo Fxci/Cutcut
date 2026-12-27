@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 
-from cutcut.models import TimelinePlan
+from cutcut.models import HighlightClip, TimelinePlan
 
 
 class CaptureClientProtocol(Protocol):
@@ -31,5 +32,7 @@ class RecorderBackend(ABC):
         output_dir: str | Path,
         *,
         dry_run: bool = False,
+        force: bool = False,
+        on_clip_saved: Callable[[TimelinePlan, HighlightClip], None] | None = None,
     ) -> TimelinePlan:
         """Record all selected clips in `plan` and populate each clip's `recorded_path`."""

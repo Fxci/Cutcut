@@ -144,6 +144,7 @@ class DirectorConfig(BaseModel):
     local_api_key: str = ""
     local_vision: bool = False
     local_temperature: float = Field(default=0.2, ge=0.0, le=2.0)
+    local_unload_after: bool = True
     local_server_cmd: list[str] = Field(default_factory=list)
     execution_env: Literal["auto", "native", "wsl"] = "auto"
     wsl_distro: str = "Ubuntu-22.04"
@@ -352,6 +353,8 @@ local_api_key = ""
 # 选用多模态本地模型（如 qwen2.5vl:7b / gemma3:12b）时设为 true，自动附带关键帧联系表
 local_vision = false
 local_temperature = 0.2
+# 推理结束后自动通知 Ollama 卸载模型（keep_alive=0），立刻释放显存给后续 NVENC 渲染或 CS2
+local_unload_after = true
 # 可选：若本地未常驻服务，可配置自动按需拉起的 llama-server 命令（用完自动退出）
 local_server_cmd = []
 # 以下仅当 provider = "agy" 或 "codex" 时生效（兼容回退）

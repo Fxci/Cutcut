@@ -862,3 +862,119 @@ def test_final_round_demo_exit_reloads_demo_before_next_clip(tmp_path: Path) -> 
     ]
     assert len(playdemo_calls) == 2
     assert all(c.recorded_path and Path(c.recorded_path).exists() for c in updated.clips)
+
+
+def test_incremental_record_skips_existing_re_records_changed_range_and_force(
+    tmp_path: Path,
+) -> None:
+    csgo_dir = tmp_path / "csgo"
+    csgo_dir.mkdir()
+    demo = tmp_path / "external" / "demo.dem"
+    demo.parent.mkdir()
+    demo.write_bytes(b"HL2DEMO")
+    match = build_sample_match()
+    match.demo_path = str(demo)
+    plan = detect_highlights(match, players_filter=["Fxci"])
+    plan.clips = plan.clips[:2]
+
+    out_dir = tmp_path / "recorded"
+    out_dir.mkdir()
+    existing_clip1 = out_dir / "clip01.mp4"
+    existing_clip1.write_bytes(b"already-recorded")
+    plan.clips[0].recorded_path = str(existing_clip1)
+    plan.clips[0].recorded_tick_range = (plan.clips[0].start_tick, plan.clips[0].end_tick)
+
+    # 1. Incremental run skips clip 1, records only clip 2, and invokes per-clip save callback
+    saved_ids: list[str] = []
+    stages: list[tuple[str, str]] = []
+    fake_sock = FakeNetconSocket()
+    obs = MockOBSClient(tmp_path / "obs_raw")
+    recorder = CS2OBSRecorder(
+        CS2Config(
+            csgo_dir=str(csgo_dir),
+            auto_launch=False,
+            demo_load_wait_sec=0.0,
+            demo_ready_timeout_sec=2.0,
+            seek_wait_sec=0.0,
+            seek_buffer_sec=2.0,
+            tick_poll_interval_sec=0.05,
+        ),
+        OBSConfig(post_stop_settle_sec=0.0),
+        netcon_factory=lambda: InMemoryCS2NetconClient(fake_sock),
+        obs_factory=lambda: obs,
+        on_clip_progress=lambda _i, _t, c, s: stages.append((c.clip_id, s)),
+    )
+    updated = recorder.record_plan(
+        plan,
+        out_dir,
+        on_clip_saved=lambda _p, c: saved_ids.append(c.clip_id),
+    )
+    assert (plan.clips[0].clip_id, "skipped") in stages
+    assert saved_ids == [plan.clips[1].clip_id]
+    assert existing_clip1.read_bytes() == b"already-recorded"
+    assert updated.clips[1].recorded_tick_range == (
+        updated.clips[1].start_tick,
+        updated.clips[1].end_tick,
+    )
+    assert obs.events.count("start:1") == 1
+    assert obs.events.count("start:2") == 0
+
+    # 2. When ALL selected clips are already recorded, CS2/capture are never touched at all
+    netcon_unused = Mock(spec=CS2NetconClient)
+    obs_unused = MockOBSClient(tmp_path / "unused")
+    rec_skip_all = CS2OBSRecorder(
+        CS2Config(csgo_dir=str(csgo_dir), auto_launch=False),
+        OBSConfig(),
+        netcon_factory=lambda: netcon_unused,
+        obs_factory=lambda: obs_unused,
+    )
+    rec_skip_all.record_plan(updated, out_dir)
+    netcon_unused.connect.assert_not_called()
+    assert obs_unused.events == []
+
+    # 3. Editing clip 1's tick range invalidates skip even without force=True
+    updated.clips[0].end_tick += 64
+    fake_sock2 = FakeNetconSocket()
+    obs2 = MockOBSClient(tmp_path / "obs_raw2")
+    rec_changed = CS2OBSRecorder(
+        CS2Config(
+            csgo_dir=str(csgo_dir),
+            auto_launch=False,
+            demo_load_wait_sec=0.0,
+            demo_ready_timeout_sec=2.0,
+            seek_wait_sec=0.0,
+            seek_buffer_sec=2.0,
+            tick_poll_interval_sec=0.05,
+        ),
+        OBSConfig(post_stop_settle_sec=0.0),
+        netcon_factory=lambda: InMemoryCS2NetconClient(fake_sock2),
+        obs_factory=lambda: obs2,
+    )
+    rec_changed.record_plan(updated, out_dir)
+    assert obs2.events.count("start:1") == 1
+    assert obs2.events.count("start:2") == 0
+    assert updated.clips[0].recorded_tick_range == (
+        updated.clips[0].start_tick,
+        updated.clips[0].end_tick,
+    )
+
+    # 4. force=True re-records all clips even when already present
+    fake_sock3 = FakeNetconSocket()
+    obs3 = MockOBSClient(tmp_path / "obs_raw3")
+    rec_force = CS2OBSRecorder(
+        CS2Config(
+            csgo_dir=str(csgo_dir),
+            auto_launch=False,
+            demo_load_wait_sec=0.0,
+            demo_ready_timeout_sec=2.0,
+            seek_wait_sec=0.0,
+            seek_buffer_sec=2.0,
+            tick_poll_interval_sec=0.05,
+        ),
+        OBSConfig(post_stop_settle_sec=0.0),
+        netcon_factory=lambda: InMemoryCS2NetconClient(fake_sock3),
+        obs_factory=lambda: obs3,
+    )
+    rec_force.record_plan(updated, out_dir, force=True)
+    assert obs3.events.count("start:1") == 1
+    assert obs3.events.count("start:2") == 1

@@ -37,6 +37,21 @@ def _clip_filename_stem(index: int) -> str:
     return f"clip{index:02d}"
 
 
+def _clip_is_already_recorded(clip: HighlightClip) -> bool:
+    """Return True if clip already has a non-empty recorded file for its current tick range."""
+    if not clip.recorded_path:
+        return False
+    rec_path = Path(clip.recorded_path)
+    try:
+        if not rec_path.is_file() or rec_path.stat().st_size <= 0:
+            return False
+    except OSError:
+        return False
+    if clip.recorded_tick_range is not None:
+        return tuple(clip.recorded_tick_range) == (clip.start_tick, clip.end_tick)
+    return True
+
+
 def _is_port_open(host: str, port: int, timeout: float = 0.5) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout)
@@ -252,6 +267,8 @@ class CS2OBSRecorder(RecorderBackend):
         output_dir: str | Path,
         *,
         dry_run: bool = False,
+        force: bool = False,
+        on_clip_saved: Callable[[TimelinePlan, HighlightClip], None] | None = None,
     ) -> TimelinePlan:
         indexed_selected = [
             (pos, clip) for pos, clip in enumerate(plan.clips, start=1) if clip.selected
@@ -264,6 +281,18 @@ class CS2OBSRecorder(RecorderBackend):
 
         if dry_run:
             return self._dry_run(plan, indexed_selected, out_dir)
+
+        total = len(indexed_selected)
+        pending: list[tuple[int, int, HighlightClip]] = []
+        for idx, (clip_pos, clip) in enumerate(indexed_selected, start=1):
+            if not force and _clip_is_already_recorded(clip):
+                self._notify(idx, total, clip, "skipped")
+                continue
+            pending.append((idx, clip_pos, clip))
+
+        # Incremental skip: if every selected clip is already recorded, skip launching CS2.
+        if not pending:
+            return plan
 
         demo_path = Path(plan.demo_path)
         if not demo_path.exists():
@@ -310,8 +339,7 @@ class CS2OBSRecorder(RecorderBackend):
             _load_demo()
             demo_active = True
 
-            total = len(indexed_selected)
-            for idx, (clip_pos, clip) in enumerate(indexed_selected, start=1):
+            for idx, clip_pos, clip in pending:
                 if not demo_active:
                     _load_demo()
                     demo_active = True
@@ -400,6 +428,9 @@ class CS2OBSRecorder(RecorderBackend):
                     max(0.0, (clip.start_tick - actual_start_tick) / max(plan.tickrate, 1.0)),
                     3,
                 )
+                clip.recorded_tick_range = (clip.start_tick, clip.end_tick)
+                if on_clip_saved is not None:
+                    on_clip_saved(plan, clip)
                 self._notify(idx, total, clip, "done")
 
         finally:
