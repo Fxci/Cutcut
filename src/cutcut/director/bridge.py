@@ -115,7 +115,7 @@ def _default_runner(
                 terminate_process_tree(proc)
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 if stream is not None:
-                    with contextlib.suppress(BrokenPipeError, OSError):
+                    with contextlib.suppress(BrokenPipeError, OSError, ValueError):
                         stream.close()
         return subprocess.CompletedProcess(cmd, proc.returncode, stdout=stdout, stderr=stderr)
 
@@ -130,10 +130,10 @@ def _default_runner(
         try:
             if input_text is not None:
                 proc.stdin.write(input_text)
-        except (BrokenPipeError, OSError):
+        except (BrokenPipeError, OSError, ValueError):
             pass
         finally:
-            with contextlib.suppress(BrokenPipeError, OSError):
+            with contextlib.suppress(BrokenPipeError, OSError, ValueError):
                 proc.stdin.close()
 
     def _drain(stream: Any, target: list[str], *, emit: bool) -> None:
@@ -205,10 +205,10 @@ def _default_runner(
     finally:
         if proc.poll() is None:
             terminate_process_tree(proc)
-        if proc.stdin is not None:
-            with contextlib.suppress(BrokenPipeError, OSError):
-                proc.stdin.close()
         t_in.join(timeout=1.0)
+        if proc.stdin is not None and not t_in.is_alive():
+            with contextlib.suppress(BrokenPipeError, OSError, ValueError):
+                proc.stdin.close()
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
 

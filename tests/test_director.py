@@ -1967,6 +1967,20 @@ def test_default_runner_cancel_reaps_subprocess_and_parallel_probe(monkeypatch) 
     assert len(spawned) == 1
     assert spawned[0].poll() is not None
 
+    # Already-exited process must no-op without invoking taskkill
+    from cutcut.director import llm_utils
+
+    taskkill_called = False
+
+    def _fail_if_taskkill(*_a, **_kw):
+        nonlocal taskkill_called
+        taskkill_called = True
+        raise AssertionError("taskkill should not run on an already-exited process")
+
+    monkeypatch.setattr(llm_utils.subprocess, "run", _fail_if_taskkill)
+    llm_utils.terminate_process_tree(spawned[0])
+    assert taskkill_called is False
+
     runtimes = bridge.probe_director_runtimes(
         DirectorConfig(execution_env="native"),
         which_fn=lambda n: f"C:\\bin\\{n}.exe" if n == "codex" else None,

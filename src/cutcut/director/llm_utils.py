@@ -95,14 +95,23 @@ def to_openai_strict_schema(schema: dict[str, Any]) -> dict[str, Any]:
 
 def terminate_process_tree(proc: subprocess.Popen[Any]) -> None:
     """Kill a spawned process and any Windows `.CMD` grandchild processes, then reap it."""
+    if proc.poll() is not None:
+        return
     killed = False
-    if sys.platform == "win32":
+    pid = getattr(proc, "pid", None)
+    if (
+        sys.platform == "win32"
+        and isinstance(pid, int)
+        and not isinstance(pid, bool)
+        and pid > 0
+    ):
         try:
             res = subprocess.run(
-                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
                 capture_output=True,
                 check=False,
                 timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             killed = res.returncode == 0
         except Exception:

@@ -592,10 +592,46 @@ def test_local_llm_midflight_cancel_closes_socket_and_managed_server_teardown(
     from cutcut.director import local_llm
     from cutcut.director.engine import _build_director_brief, _build_director_prompt
 
-    # 1. URL scheme validation rejects non-http/https schemes
-    for bad_url in ("file:///etc/passwd", "ftp://127.0.0.1:11434/v1", "http:///nohost"):
+    # 1. URL scheme and port validation reject non-http/https schemes and bad ports
+    for bad_url in (
+        "file:///etc/passwd",
+        "ftp://127.0.0.1:11434/v1",
+        "http:///nohost",
+        "http://127.0.0.1:abc/v1",
+        "http://127.0.0.1:99999/v1",
+    ):
         with pytest.raises(ValueError):
             local_llm.normalize_openai_base_url(bad_url)
+
+    # 1b. Remote endpoint preserves configured proxy by falling back to _default_http_requester
+    proxied_calls: list[str] = []
+
+    def _fake_default_http(
+        method: str,
+        url: str,
+        payload: dict[str, Any] | None,
+        headers: dict[str, str],
+        timeout_sec: float,
+    ) -> tuple[int, str]:
+        proxied_calls.append(url)
+        return 200, '{"choices": [{"message": {"content": "{\\"ok\\": true}"}}]}'
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            local_llm.urllib.request,
+            "getproxies",
+            lambda: {"http": "http://proxy.local:8080"},
+        )
+        mp.setattr(local_llm, "_default_http_requester", _fake_default_http)
+        code, _ = local_llm._request_with_hooks(
+            None,
+            "http://remote-llm.example.com:8080/v1/chat/completions",
+            {"model": "qwen3:8b"},
+            {"Content-Type": "application/json"},
+            timeout_sec=5,
+        )
+    assert code == 200
+    assert proxied_calls == ["http://remote-llm.example.com:8080/v1/chat/completions"]
 
     # 2. Local prompt omits tail_slowmo_sec rule to stay consistent with lean strict schema
     plan = detect_highlights(build_sample_match(), players_filter=["Fxci"])

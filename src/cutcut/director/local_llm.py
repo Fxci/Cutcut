@@ -70,6 +70,7 @@ def _parse_http_url(url: str) -> urllib.parse.SplitResult:
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
         raise ValueError(f"无效的本地模型 URL `{url}`：仅支持 http:// 或 https:// 协议。")
+    _ = parsed.port
     return parsed
 
 
@@ -435,10 +436,14 @@ def _request_with_hooks(
     if cancel_event is not None and cancel_event.is_set():
         raise UserCancelledError("任务已被用户手动终止。")
 
-    use_managed_http = http_requester is None or http_requester is _default_http_requester
+    active_requester = http_requester or _default_http_requester
+    is_default_requester = http_requester is None or http_requester is _default_http_requester
+    use_managed_http = is_default_requester and (
+        _is_loopback_host(parsed.hostname)
+        or not urllib.request.getproxies().get(parsed.scheme.lower())
+    )
     if not soft_timeout and cancel_event is None and not use_managed_http:
-        assert http_requester is not None
-        return http_requester("POST", url, payload, headers, float(timeout_sec))
+        return active_requester("POST", url, payload, headers, float(timeout_sec))
 
     result_box: dict[str, Any] = {}
     done_ev = threading.Event()
@@ -449,7 +454,7 @@ def _request_with_hooks(
     active_sock: list[Any] = [None]
     aborted = [False]
 
-    def _abort_connection() -> None:
+    def _abort_connection(worker_thread: threading.Thread) -> None:
         with conn_lock:
             aborted[0] = True
             conn = active_conn[0]
@@ -457,7 +462,8 @@ def _request_with_hooks(
         if sock is not None:
             with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
-        if conn is not None:
+        worker_thread.join(timeout=1.0)
+        if not worker_thread.is_alive() and conn is not None:
             with contextlib.suppress(Exception):
                 conn.close()
 
@@ -489,8 +495,7 @@ def _request_with_hooks(
                 body = resp.read().decode("utf-8", errors="replace")
                 result_box["res"] = (int(resp.status), body)
             else:
-                assert http_requester is not None
-                result_box["res"] = http_requester(
+                result_box["res"] = active_requester(
                     "POST", url, payload, headers, hard_http_timeout
                 )
         except Exception as exc:
@@ -508,14 +513,12 @@ def _request_with_hooks(
 
     while not done_ev.is_set():
         if cancel_event is not None and cancel_event.is_set():
-            _abort_connection()
-            worker.join(timeout=1.0)
+            _abort_connection(worker)
             raise UserCancelledError("任务已被用户手动终止。")
         elapsed = time.monotonic() - start_ts
         if elapsed >= timeout_sec:
             if not soft_timeout:
-                _abort_connection()
-                worker.join(timeout=1.0)
+                _abort_connection(worker)
                 raise TimeoutError(f"本地模型推理超时（{timeout_sec}s）")
             if not soft_fired:
                 soft_fired = True
