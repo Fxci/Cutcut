@@ -124,8 +124,8 @@ def test_detect_scene_cuts_parses_ffmpeg_stderr(tmp_path: Path) -> None:
 
 
 def test_win_to_wsl_path_and_runtime_resolution() -> None:
-    expected_wsl = "/mnt/d/Play/Cutcut/output/plan.json"
-    assert win_to_wsl_path(r"D:\Play\Cutcut\output\plan.json") == expected_wsl
+    expected_wsl = "/mnt/d/Cutcut/output/plan.json"
+    assert win_to_wsl_path(r"D:\Cutcut\output\plan.json") == expected_wsl
     assert win_to_wsl_path("/mnt/c/already/posix") == "/mnt/c/already/posix"
 
     # Auto mode: Windows native wins when present (desktop gaming PC scenario)
@@ -143,7 +143,7 @@ def test_win_to_wsl_path_and_runtime_resolution() -> None:
 
     def fake_wsl_runner(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
         wsl_calls.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0, stdout="/home/fxci/.local/bin/agy\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="/home/user/.local/bin/agy\n", stderr="")
 
     rt_wsl = resolve_cli_runtime(
         "agy",
@@ -154,7 +154,7 @@ def test_win_to_wsl_path_and_runtime_resolution() -> None:
     assert rt_wsl is not None
     assert rt_wsl.mode == "wsl"
     assert rt_wsl.wsl_distro == "Ubuntu-22.04"
-    assert rt_wsl.executable == "/home/fxci/.local/bin/agy"
+    assert rt_wsl.executable == "/home/user/.local/bin/agy"
     assert "-d" in wsl_calls[0] and "Ubuntu-22.04" in wsl_calls[0]
 
 

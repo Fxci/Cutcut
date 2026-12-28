@@ -147,17 +147,17 @@ Cutcut 默认使用 `[director].provider = "local"`，通过 OpenAI 兼容 HTTP 
 # 1) 启动 Cutcut Studio 控台 / 打包独立 .exe
 uv run cutcut app                                       # 原生桌面窗口（推荐）
 uv run cutcut ui                                        # 浏览器控台
-uv run cutcut ui D:\demos\mirage.dem --player "Fxci"
+uv run cutcut ui D:\demos\mirage.dem --player "PlayerName"
 uv run --extra build python scripts/build_exe.py        # 输出 dist/Cutcut/Cutcut.exe（自动内嵌捕获器）
 
 # 2) v1 / v2B 基础流水线（解析 -> 原生差量录片 -> 原生拼接）
-uv run cutcut analyze D:\demos\demo01.dem -p "Fxci" --fast-2k --markers
+uv run cutcut analyze D:\demos\demo01.dem -p "PlayerName" --fast-2k --markers
 uv run cutcut inspect work\demo01\timeline.json
 uv run cutcut record work\demo01\timeline.json          # 默认差量跳过已录片段，逐段实时保存
 uv run cutcut record work\demo01\timeline.json --force  # 强制覆盖重录全部已选片段
 uv run cutcut render work\demo01\timeline.json
 uv run cutcut render work\demo01\timeline.json --aspect both --vertical-layout blur_pad
-uv run cutcut run D:\demos\demo01.dem -p "Fxci"         # 一键三步全流程
+uv run cutcut run D:\demos\demo01.dem -p "PlayerName"   # 一键三步全流程
 
 # 离线演练（不启动 CS2 / FFmpeg）
 uv run cutcut record work\demo01\timeline.json --dry-run

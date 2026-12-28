@@ -219,7 +219,7 @@ def _default_runner(
 
 
 def win_to_wsl_path(path: str | Path) -> str:
-    """Convert a Windows path (`D:\\Play\\Cutcut`) into its WSL2 `/mnt/d/...` equivalent."""
+    """Convert a Windows path (`D:\\Cutcut`) into its WSL2 `/mnt/d/...` equivalent."""
     raw = str(path).strip()
     if raw.startswith("/"):
         return raw

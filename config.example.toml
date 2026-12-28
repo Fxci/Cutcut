@@ -80,7 +80,7 @@ password = ""
 timeout_sec = 5.0
 post_stop_settle_sec = 1.0
 # 可选：指定 OBS 录制输出目录；留空则使用 OBS 当前默认目录
-# recording_dir = 'D:\Play\Cutcut\video'
+# recording_dir = 'D:\Cutcut\video'
 
 [render]
 ffmpeg_path = "ffmpeg"
