@@ -946,7 +946,26 @@ def test_path_traversal_and_style_injection_blocked(tmp_path: Path, monkeypatch)
     )
     assert r8.status_code == 400
 
-    # 5. /api/styles/use rejects invalid names and arbitrary JSON file paths
+    # 5. /api/jobs/record and /api/jobs/direct block escaping timeline_paths without modifying files
+    outside_existing_tl = outside_dir / "existing_timeline.json"
+    original_tl_text = tl_path.read_text(encoding="utf-8")
+    outside_existing_tl.write_text(original_tl_text, encoding="utf-8")
+
+    r_rec = client.post(
+        "/api/jobs/record",
+        json={"timeline_paths": [str(outside_existing_tl)], "dry_run": True},
+    )
+    assert r_rec.status_code == 400
+    assert outside_existing_tl.read_text(encoding="utf-8") == original_tl_text
+
+    r_dir = client.post(
+        "/api/jobs/direct",
+        json={"timeline_paths": [str(outside_existing_tl)], "provider": "rule"},
+    )
+    assert r_dir.status_code == 400
+    assert outside_existing_tl.read_text(encoding="utf-8") == original_tl_text
+
+    # 6. /api/styles/use rejects invalid names and arbitrary JSON file paths
     for bad_style in (str(outside_style), "../../evil.json", "_leading_underscore", "bad/name"):
         rs = client.post("/api/styles/use", json={"style_name": bad_style})
         assert rs.status_code == 400, (bad_style, rs.status_code, rs.text)

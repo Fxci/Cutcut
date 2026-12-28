@@ -440,6 +440,11 @@ class PipelineJobManager:
         force: bool = False,
         dry_run: bool = False,
     ) -> JobStatusResponse:
+        work_and_out = (Path(self.config.workspace_dir), Path(self.config.output_dir))
+        validated_timelines = [
+            str(require_within_roots(Path(tl), work_and_out, label="timeline_paths"))
+            for tl in timeline_paths
+        ]
         rec_title = (
             "CS2+OBS 自动录制"
             if self.config.recorder.backend == "obs"
@@ -448,7 +453,7 @@ class PipelineJobManager:
         return self._spawn(
             "离线演练录制" if dry_run else rec_title,
             self._run_record_worker,
-            timeline_paths,
+            validated_timelines,
             quit_after_record,
             force,
             dry_run,
@@ -652,6 +657,11 @@ class PipelineJobManager:
         output_subdir: str | None = None,
     ) -> JobStatusResponse:
         clean_subdir = normalize_output_subdir(output_subdir)
+        work_and_out = (Path(self.config.workspace_dir), Path(self.config.output_dir))
+        validated_timelines = [
+            str(require_within_roots(Path(tl), work_and_out, label="timeline_paths"))
+            for tl in timeline_paths
+        ]
         eff_style_ref = style_ref or self.config.director.default_style
         eff_provider = provider or self.config.director.provider
         eff_mode = mode or self.config.director.mode
@@ -661,7 +671,7 @@ class PipelineJobManager:
         return self._spawn(
             f"AI 导演编排 ({eff_provider}/{eff_mode})",
             self._run_direct_worker,
-            timeline_paths,
+            validated_timelines,
             bgm_path,
             eff_style_ref,
             eff_provider,
