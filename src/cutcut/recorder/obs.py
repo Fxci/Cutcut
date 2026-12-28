@@ -8,16 +8,14 @@ from pathlib import Path
 from typing import Any, Self
 
 from cutcut.config import OBSConfig
-from cutcut.recorder.base import CaptureClientProtocol
 
 logger = logging.getLogger(__name__)
-
-# Backward-compatible alias retained for callers and tests importing OBSClientProtocol.
-OBSClientProtocol = CaptureClientProtocol
 
 
 class OBSRecorderClient:
     """Thin wrapper over `obsws_python.ReqClient` for recording automation."""
+
+    backend_label: str = "OBS"
 
     def __init__(self, config: OBSConfig) -> None:
         self.config = config
@@ -95,9 +93,19 @@ class OBSRecorderClient:
                 raise RuntimeError(f"无法关闭 OBS 源 {name} 的「捕获光标」")
 
     def set_record_directory(self, directory: str | Path) -> None:
-        target = Path(directory).resolve()
+        target = Path(self.config.recording_dir or directory).resolve()
         target.mkdir(parents=True, exist_ok=True)
         self._require_client().set_record_directory(str(target))
+
+    def set_target_process(
+        self,
+        pid: int | None = None,
+        process_name: str = "cs2.exe",
+    ) -> None:
+        """No-op: OBS sources bind their capture target in OBS scene settings."""
+
+    def set_next_output_stem(self, stem: str | None) -> None:
+        """No-op: OBS chooses raw filenames and Cutcut relocates after stop."""
 
     def get_record_directory(self) -> str:
         resp = self._require_client().get_record_directory()

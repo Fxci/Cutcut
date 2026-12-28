@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import queue
 import shutil
 import subprocess
@@ -241,8 +242,60 @@ def inspect_native_capture(
     )
 
 
+def _close_stream(stream: Any) -> None:
+    if stream is not None:
+        with contextlib.suppress(Exception):
+            stream.close()
+
+
+def _parse_event_line(raw_line: str) -> dict[str, Any] | None:
+    line = raw_line.strip()
+    if not line.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _terminate_process_tree(proc: Any, *, timeout: float = 3.0) -> None:
+    """Terminate `proc` and its descendant tree (e.g. FFmpeg) and reap the handle."""
+    if proc.poll() is not None:
+        return
+
+    pid = getattr(proc, "pid", None)
+    if os.name == "nt" and isinstance(pid, int) and pid > 0:
+        kwargs: dict[str, Any] = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "timeout": timeout,
+            "check": False,
+        }
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if creationflags:
+            kwargs["creationflags"] = creationflags
+        with contextlib.suppress(Exception):
+            res = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], **kwargs)
+            if res.returncode == 0:
+                proc.wait(timeout=timeout)
+                return
+
+    with contextlib.suppress(Exception):
+        proc.terminate()
+    try:
+        proc.wait(timeout=min(2.0, timeout))
+    except Exception:
+        with contextlib.suppress(Exception):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=min(2.0, timeout))
+
+
 class NativeCaptureClient:
     """CaptureClientProtocol implementation powered by `cutcut-capture.exe` + FFmpeg."""
+
+    backend_label: str = "NATIVE"
 
     def __init__(
         self,
@@ -274,17 +327,18 @@ class NativeCaptureClient:
         self._active_output: Path | None = None
         self._stdout_queue: queue.Queue[str | None] = queue.Queue()
         self._stderr_tail: deque[str] = deque(maxlen=40)
+        self._stdout_thread: threading.Thread | None = None
+        self._stderr_thread: threading.Thread | None = None
 
     def set_target_process(
         self,
-        *,
         pid: int | None = None,
         process_name: str = "cs2.exe",
     ) -> None:
         self._target_pid = pid
         self._process_name = process_name
 
-    def set_next_output_stem(self, stem: str) -> None:
+    def set_next_output_stem(self, stem: str | None) -> None:
         self._next_stem = stem
 
     def connect(self) -> None:
@@ -384,22 +438,53 @@ class NativeCaptureClient:
                 self._stdout_queue.put(None)
                 return
             try:
-                for line in stream:
-                    self._stdout_queue.put(line)
+                with contextlib.suppress(Exception):
+                    for line in stream:
+                        self._stdout_queue.put(line)
             finally:
+                _close_stream(stream)
                 self._stdout_queue.put(None)
 
         def _pump_stderr() -> None:
             stream = getattr(proc, "stderr", None)
             if stream is None:
                 return
-            for line in stream:
-                text = line.rstrip()
-                if text:
-                    self._stderr_tail.append(text)
+            try:
+                with contextlib.suppress(Exception):
+                    for line in stream:
+                        text = line.rstrip()
+                        if text:
+                            self._stderr_tail.append(text)
+            finally:
+                _close_stream(stream)
 
-        threading.Thread(target=_pump_stdout, daemon=True).start()
-        threading.Thread(target=_pump_stderr, daemon=True).start()
+        self._stdout_thread = threading.Thread(target=_pump_stdout, daemon=True)
+        self._stderr_thread = threading.Thread(target=_pump_stderr, daemon=True)
+        self._stdout_thread.start()
+        self._stderr_thread.start()
+
+    def _join_pipe_readers(self, timeout: float = 1.0) -> None:
+        deadline = time.monotonic() + max(0.0, timeout)
+        for attr in ("_stdout_thread", "_stderr_thread"):
+            thread = getattr(self, attr, None)
+            if thread is None:
+                continue
+            remaining = deadline - time.monotonic()
+            if thread.is_alive() and remaining > 0:
+                thread.join(timeout=remaining)
+            if not thread.is_alive():
+                setattr(self, attr, None)
+
+    def _drain_stdout_queue(self) -> list[str]:
+        lines: list[str] = []
+        while True:
+            try:
+                item = self._stdout_queue.get_nowait()
+            except queue.Empty:
+                break
+            if item is not None:
+                lines.append(item)
+        return lines
 
     def _format_stderr_tail(self) -> str:
         if not self._stderr_tail:
@@ -411,19 +496,13 @@ class NativeCaptureClient:
         self._proc = None
         if proc is None:
             return
-        with contextlib.suppress(Exception):
-            if getattr(proc, "stdin", None) is not None:
-                proc.stdin.close()
-        if proc.poll() is None:
-            with contextlib.suppress(Exception):
-                proc.terminate()
-            try:
-                proc.wait(timeout=2.0)
-            except Exception:
-                with contextlib.suppress(Exception):
-                    proc.kill()
-                with contextlib.suppress(Exception):
-                    proc.wait(timeout=2.0)
+        _close_stream(getattr(proc, "stdin", None))
+        _terminate_process_tree(proc)
+        self._join_pipe_readers(timeout=1.0)
+        _close_stream(getattr(proc, "stdout", None))
+        _close_stream(getattr(proc, "stderr", None))
+        self._stdout_thread = None
+        self._stderr_thread = None
 
     def start_record(self) -> None:
         if self.is_recording():
@@ -467,6 +546,15 @@ class NativeCaptureClient:
                 raw_line = self._stdout_queue.get(timeout=min(0.25, remaining))
             except queue.Empty:
                 if proc.poll() is not None:
+                    self._join_pipe_readers(timeout=1.0)
+                    for drained in self._drain_stdout_queue():
+                        evt = _parse_event_line(drained)
+                        if evt is not None and evt.get("event") == "error":
+                            msg = str(evt.get("message") or "未知采集错误")
+                            self._terminate_proc()
+                            raise RuntimeError(
+                                f"原生录屏启动失败: {msg}{self._format_stderr_tail()}"
+                            ) from None
                     rc = proc.returncode
                     self._terminate_proc()
                     raise RuntimeError(
@@ -475,18 +563,15 @@ class NativeCaptureClient:
                 continue
 
             if raw_line is None:
+                self._join_pipe_readers(timeout=1.0)
                 rc = proc.poll()
                 self._terminate_proc()
                 raise RuntimeError(
                     f"原生录屏未发出 ready 事件即退出 (code={rc}){self._format_stderr_tail()}"
                 )
 
-            line = raw_line.strip()
-            if not line.startswith("{"):
-                continue
-            try:
-                evt = json.loads(line)
-            except json.JSONDecodeError:
+            evt = _parse_event_line(raw_line)
+            if evt is None:
                 continue
 
             event_name = evt.get("event")
@@ -523,6 +608,17 @@ class NativeCaptureClient:
             stopped_output: str | None = None
             error_msg: str | None = None
 
+            def _consume_stop_line(raw_line: str) -> None:
+                nonlocal stopped_output, error_msg
+                evt = _parse_event_line(raw_line)
+                if evt is None:
+                    return
+                event_name = evt.get("event")
+                if event_name == "stopped":
+                    stopped_output = str(evt.get("output") or "")
+                elif event_name == "error":
+                    error_msg = str(evt.get("message") or "停录失败")
+
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -534,28 +630,23 @@ class NativeCaptureClient:
                     raw_line = self._stdout_queue.get(timeout=min(0.25, remaining))
                 except queue.Empty:
                     if proc.poll() is not None:
+                        self._join_pipe_readers(timeout=1.0)
+                        for drained in self._drain_stdout_queue():
+                            _consume_stop_line(drained)
                         break
                     continue
 
                 if raw_line is None:
+                    self._join_pipe_readers(timeout=1.0)
                     break
 
-                line = raw_line.strip()
-                if not line.startswith("{"):
-                    continue
-                try:
-                    evt = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-
-                event_name = evt.get("event")
-                if event_name == "stopped":
-                    stopped_output = str(evt.get("output") or "")
-                elif event_name == "error":
-                    error_msg = str(evt.get("message") or "停录失败")
+                _consume_stop_line(raw_line)
 
             wait_left = max(0.5, deadline - time.monotonic())
             rc = proc.wait(timeout=wait_left)
+            self._join_pipe_readers(timeout=1.0)
+            for drained in self._drain_stdout_queue():
+                _consume_stop_line(drained)
             if error_msg is not None:
                 raise RuntimeError(f"原生录屏失败: {error_msg}{self._format_stderr_tail()}")
             if rc != 0:

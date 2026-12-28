@@ -48,10 +48,6 @@ class CS2NetconClient:
         self.timeout = timeout
         self._sock: socket.socket | None = None
 
-    @property
-    def connected(self) -> bool:
-        return self._sock is not None
-
     def connect(self, retry_timeout_sec: float = 30.0, retry_interval_sec: float = 0.5) -> None:
         """Connect to CS2 netcon TCP server, retrying until CS2 finishes starting."""
         deadline = time.monotonic() + retry_timeout_sec

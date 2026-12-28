@@ -29,16 +29,12 @@ def create_recorder(
             config.cs2,
             config.obs,
             on_clip_progress=on_clip_progress,
-            backend_label="OBS",
-            use_obs_recording_dir=True,
         )
     return CS2OBSRecorder(
         config.cs2,
         config.obs,
         obs_factory=lambda: NativeCaptureClient(config.recorder, config.render),
         on_clip_progress=on_clip_progress,
-        backend_label="NATIVE",
-        use_obs_recording_dir=False,
     )
 
 
