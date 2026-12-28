@@ -88,7 +88,7 @@ class CS2OBSRecorder(RecorderBackend):
         obs_factory: Callable[[], CaptureClientProtocol] | None = None,
         on_clip_progress: Callable[[int, int, HighlightClip, str], None] | None = None,
         backend_label: str | None = None,
-        use_obs_recording_dir: bool | None = None,
+        use_obs_recording_dir: bool = True,
     ) -> None:
         self.cs2_config = cs2_config
         self.obs_config = obs_config
@@ -101,7 +101,7 @@ class CS2OBSRecorder(RecorderBackend):
         self._obs_factory = obs_factory or (lambda: OBSRecorderClient(obs_config))
         self._on_clip_progress = on_clip_progress
         self._backend_label = backend_label
-        del use_obs_recording_dir  # Capture clients resolve their own recording dir policy.
+        self._use_obs_recording_dir = use_obs_recording_dir
         self._cs2_proc: subprocess.Popen[bytes] | None = None
 
     def build_launch_command(self, exe_path: str | Path | None = None) -> list[str]:
@@ -309,7 +309,9 @@ class CS2OBSRecorder(RecorderBackend):
             )
 
         clip_stem = _clip_filename_stem(clip_pos)
-        obs.set_next_output_stem(clip_stem)
+        set_stem = getattr(obs, "set_next_output_stem", None)
+        if callable(set_stem):
+            set_stem(clip_stem)
 
         self._notify(idx, total, clip, "recording")
         obs.start_record()
@@ -440,19 +442,27 @@ class CS2OBSRecorder(RecorderBackend):
 
         try:
             obs.connect()
-            label = self._backend_label or obs.backend_label
+            label = self._backend_label or getattr(obs, "backend_label", "OBS")
             if obs.is_recording():
                 busy_name = "OBS" if label == "OBS" else "原生录屏"
                 raise RuntimeError(f"{busy_name} 正在录制，请先结束当前录制。")
             obs.prepare_capture()
-            obs.set_record_directory(out_dir)
+
+            target_rec_dir = (
+                Path(self.obs_config.recording_dir)
+                if self._use_obs_recording_dir and self.obs_config.recording_dir
+                else out_dir
+            )
+            obs.set_record_directory(target_rec_dir)
 
             demo_play_arg, staged_cleanup = self._stage_demo_if_needed(demo_path)
             self._ensure_cs2_running()
-            obs.set_target_process(
-                pid=self._cs2_proc.pid if self._cs2_proc is not None else None,
-                process_name="cs2.exe",
-            )
+            set_target = getattr(obs, "set_target_process", None)
+            if callable(set_target):
+                set_target(
+                    pid=self._cs2_proc.pid if self._cs2_proc is not None else None,
+                    process_name="cs2.exe",
+                )
             netcon.connect(retry_timeout_sec=self.cs2_config.netcon_connect_timeout_sec)
             netcon_connected = True
 
@@ -533,7 +543,7 @@ class CS2OBSRecorder(RecorderBackend):
             lines.append(f"CS2> {cmd}")
         lines.append("")
 
-        label = self._backend_label or self._obs_factory().backend_label
+        label = self._backend_label or "OBS"
         total = len(indexed_selected)
         for idx, (clip_pos, clip) in enumerate(indexed_selected, start=1):
             seek_tick, clip_cmds = self.build_clip_commands(clip, plan.tickrate)

@@ -265,7 +265,7 @@ def _terminate_process_tree(proc: Any, *, timeout: float = 3.0) -> None:
         return
 
     pid = getattr(proc, "pid", None)
-    if os.name == "nt" and isinstance(pid, int) and pid > 0:
+    if os.name == "nt" and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
         kwargs: dict[str, Any] = {
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,
@@ -499,8 +499,10 @@ class NativeCaptureClient:
         _close_stream(getattr(proc, "stdin", None))
         _terminate_process_tree(proc)
         self._join_pipe_readers(timeout=1.0)
-        _close_stream(getattr(proc, "stdout", None))
-        _close_stream(getattr(proc, "stderr", None))
+        if self._stdout_thread is None:
+            _close_stream(getattr(proc, "stdout", None))
+        if self._stderr_thread is None:
+            _close_stream(getattr(proc, "stderr", None))
         self._stdout_thread = None
         self._stderr_thread = None
 

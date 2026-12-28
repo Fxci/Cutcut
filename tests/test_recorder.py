@@ -22,9 +22,10 @@ from cutcut.recorder import (
     create_recorder,
     inspect_native_capture,
 )
+from cutcut.recorder.base import CaptureClientProtocol
 from cutcut.recorder.cs2_obs import CS2OBSRecorder
 from cutcut.recorder.netcon import CS2NetconClient, parse_tick_from_console
-from cutcut.recorder.obs import OBSRecorderClient
+from cutcut.recorder.obs import OBSClientProtocol, OBSRecorderClient
 from tests.fixtures import build_sample_match
 
 
@@ -1350,23 +1351,185 @@ def test_relocate_recording_cross_drive_copy_and_rollback_on_failure(
     assert not (dst_dir / ".clip01.mp4.part").exists()
 
 
-def test_obs_set_record_directory_prefers_configured_recording_dir(tmp_path: Path) -> None:
+def test_native_capture_terminate_skips_closing_pipe_when_reader_still_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_exe = tmp_path / "cutcut-capture.exe"
+    fake_exe.write_bytes(b"MZ")
+    ff_ok = FFmpegDiagnostics(available=True, ffmpeg_path="ffmpeg.exe", encoders=["libx264"])
+
+    release = threading.Event()
+
+    class StuckPipe:
+        def __init__(self) -> None:
+            self.started = threading.Event()
+            self.close_calls = 0
+            self.closed_while_blocked = False
+            self._blocked = False
+
+        def __iter__(self):
+            self._blocked = True
+            self.started.set()
+            release.wait(timeout=5.0)
+            self._blocked = False
+            return iter(())
+
+        def close(self) -> None:
+            self.close_calls += 1
+            if self._blocked:
+                self.closed_while_blocked = True
+
+    class StdinPipe:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class StuckPipesProc:
+        def __init__(self) -> None:
+            self.pid = True  # bool must not be treated as an int PID for taskkill
+            self.returncode: int | None = None
+            self.stdin = StdinPipe()
+            self.stdout = StuckPipe()
+            self.stderr = StuckPipe()
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def terminate(self) -> None:
+            self.returncode = 1
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 1
+
+    taskkill_calls: list[list[str]] = []
+    monkeypatch.setattr("cutcut.recorder.native.os.name", "nt")
+    monkeypatch.setattr(
+        "cutcut.recorder.native.subprocess.run",
+        lambda cmd, **_: (taskkill_calls.append(cmd), SimpleNamespace(returncode=0))[1],
+    )
+
+    client = NativeCaptureClient(
+        RecorderConfig(capture_exe_path=str(fake_exe)),
+        RenderConfig(),
+        inspect_ffmpeg_fn=lambda _: ff_ok,
+        windows_build=26300,
+    )
+    proc = StuckPipesProc()
+    client._proc = proc
+    client._start_pipe_readers(proc)
+    assert proc.stdout.started.wait(timeout=1.0)
+    assert proc.stderr.started.wait(timeout=1.0)
+
+    try:
+        started_at = time.monotonic()
+        client._terminate_proc()
+        elapsed = time.monotonic() - started_at
+
+        assert elapsed < 3.0
+        assert taskkill_calls == []
+        assert proc.stdin.closed is True
+        assert proc.stdout.close_calls == 0
+        assert proc.stderr.close_calls == 0
+        assert proc.stdout.closed_while_blocked is False
+        assert proc.stderr.closed_while_blocked is False
+    finally:
+        release.set()
+
+
+def test_obs_set_record_directory_and_backward_compat(tmp_path: Path) -> None:
     assert OBSRecorderClient.backend_label == "OBS"
     assert NativeCaptureClient.backend_label == "NATIVE"
+    assert OBSClientProtocol is CaptureClientProtocol
+    assert CS2NetconClient().connected is False
 
     custom_dir = tmp_path / "obs_configured"
-    fallback_dir = tmp_path / "plan_out"
+    explicit_dir = tmp_path / "explicit_out"
 
-    client_custom = Mock()
-    obs_custom = OBSRecorderClient(OBSConfig(recording_dir=str(custom_dir)))
-    obs_custom._client = client_custom
-    obs_custom.set_record_directory(fallback_dir)
-    client_custom.set_record_directory.assert_called_once_with(str(custom_dir.resolve()))
-    assert custom_dir.is_dir()
+    # OBSRecorderClient.set_record_directory always honors its explicit directory argument.
+    raw_client = Mock()
+    obs_client = OBSRecorderClient(OBSConfig(recording_dir=str(custom_dir)))
+    obs_client._client = raw_client
+    obs_client.set_record_directory(explicit_dir)
+    raw_client.set_record_directory.assert_called_once_with(str(explicit_dir.resolve()))
+    assert explicit_dir.is_dir()
 
-    client_fallback = Mock()
-    obs_fallback = OBSRecorderClient(OBSConfig(recording_dir=None))
-    obs_fallback._client = client_fallback
-    obs_fallback.set_record_directory(fallback_dir)
-    client_fallback.set_record_directory.assert_called_once_with(str(fallback_dir.resolve()))
-    assert fallback_dir.is_dir()
+    # CS2OBSRecorder respects use_obs_recording_dir=True vs False and supports legacy 7-method OBS.
+    csgo_dir = tmp_path / "csgo"
+    csgo_dir.mkdir()
+    demo = tmp_path / "external" / "demo.dem"
+    demo.parent.mkdir()
+    demo.write_bytes(b"HL2DEMO")
+    match = build_sample_match()
+    match.demo_path = str(demo)
+    plan = detect_highlights(match, players_filter=["Fxci"])
+    plan.clips = plan.clips[:1]
+
+    class LegacySevenMethodClient:
+        def __init__(self) -> None:
+            self.dirs: list[Path] = []
+
+        def connect(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def prepare_capture(self) -> None:
+            pass
+
+        def set_record_directory(self, directory: str | Path) -> None:
+            self.dirs.append(Path(directory))
+
+        def is_recording(self) -> bool:
+            return False
+
+        def start_record(self) -> None:
+            pass
+
+        def stop_record(self) -> str:
+            out = self.dirs[-1] / "raw.mp4"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(b"mp4")
+            return str(out)
+
+    for use_obs_dir, expected_dir in ((True, custom_dir), (False, explicit_dir)):
+        legacy = LegacySevenMethodClient()
+        fake_sock = FakeNetconSocket()
+        rec = CS2OBSRecorder(
+            CS2Config(
+                csgo_dir=str(csgo_dir),
+                auto_launch=False,
+                demo_load_wait_sec=0.0,
+                demo_ready_timeout_sec=2.0,
+                seek_wait_sec=0.0,
+                seek_buffer_sec=2.0,
+                tick_poll_interval_sec=0.05,
+            ),
+            OBSConfig(recording_dir=str(custom_dir)),
+            netcon_factory=lambda sock=fake_sock: InMemoryCS2NetconClient(sock),
+            obs_factory=lambda client=legacy: client,  # type: ignore[arg-type, return-value]
+            use_obs_recording_dir=use_obs_dir,
+        )
+        rec.record_plan(plan, explicit_dir, force=True)
+        assert legacy.dirs == [expected_dir]
+
+    # Dry-run never instantiates obs_factory.
+    factory_called = False
+
+    def exploding_factory() -> CaptureClientProtocol:
+        nonlocal factory_called
+        factory_called = True
+        raise AssertionError("obs_factory must not be called during dry_run")
+
+    dry_rec = CS2OBSRecorder(
+        CS2Config(),
+        OBSConfig(),
+        obs_factory=exploding_factory,
+    )
+    dry_rec.record_plan(plan, tmp_path / "dry_no_factory", dry_run=True)
+    assert factory_called is False

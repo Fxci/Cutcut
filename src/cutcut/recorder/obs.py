@@ -8,8 +8,12 @@ from pathlib import Path
 from typing import Any, Self
 
 from cutcut.config import OBSConfig
+from cutcut.recorder.base import CaptureClientProtocol
 
 logger = logging.getLogger(__name__)
+
+# Backward-compatible alias retained for callers and tests importing OBSClientProtocol.
+OBSClientProtocol = CaptureClientProtocol
 
 
 class OBSRecorderClient:
@@ -93,7 +97,7 @@ class OBSRecorderClient:
                 raise RuntimeError(f"无法关闭 OBS 源 {name} 的「捕获光标」")
 
     def set_record_directory(self, directory: str | Path) -> None:
-        target = Path(self.config.recording_dir or directory).resolve()
+        target = Path(directory).resolve()
         target.mkdir(parents=True, exist_ok=True)
         self._require_client().set_record_directory(str(target))
 
