@@ -1792,3 +1792,243 @@ def test_target_duration_culling_allows_ai_elimination_and_caps_rule_plan(tmp_pa
     reconciled = _reconcile_ai_plan(raw_ai, tl, rule_plan, style, provider="codex")
     assert len(reconciled.active_clips) == 10
     assert len([c for c in reconciled.clips if not c.keep]) == 10
+
+
+def test_toml_injection_rejected_and_atomic_save_json(tmp_path: Path) -> None:
+    styles_dir = tmp_path / "styles"
+    ensure_style_library(styles_dir)
+
+    evil_style = tmp_path / "evil_style.json"
+    evil_bp = StyleBlueprint(name='evil"\n[render]\nencoder = "pwned')
+    evil_bp.save_json(evil_style)
+    # Atomic save leaves no sibling temp files behind
+    assert not list(tmp_path.glob("*.tmp"))
+
+    cfg_path = tmp_path / "cutcut.toml"
+    original_toml = 'workspace_dir = "work"\n[director]\ndefault_style = "native"\n'
+    cfg_path.write_text(original_toml, encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        set_default_style_in_config(str(evil_style), config_path=cfg_path, styles_dir=styles_dir)
+    assert cfg_path.read_text(encoding="utf-8") == original_toml
+
+    plan = DirectorPlan(demo_path="demo.dem")
+    plan_path = plan.save_json(tmp_path / "director_plan.json")
+    assert plan_path.exists()
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_extract_json_payload_scans_prose_braces_and_reexports() -> None:
+    from cutcut.director import bridge
+
+    assert extract_json_payload('Note {style}:\n{"a": 1}') == {"a": 1}
+    assert extract_json_payload('Prefix {x} and {y}:\n{"a": 1}\nFooter {z}') == {"a": 1}
+    assert callable(bridge._terminate_process_tree)
+    assert callable(bridge.extract_json_payload)
+    assert callable(bridge.to_openai_strict_schema)
+    assert callable(bridge._default_runner)
+    assert issubclass(bridge.UserCancelledError, RuntimeError)
+
+
+def test_reconcile_ai_plan_null_fields_clamping_and_seek_lead_in(tmp_path: Path) -> None:
+    from cutcut.director.engine import _build_rule_director_plan, _reconcile_ai_plan
+    from cutcut.models import HighlightClip, KillMarker, TimelinePlan
+
+    tl = TimelinePlan(
+        demo_path="demo.dem",
+        map_name="de_mirage",
+        target_players=["Fxci"],
+        clips=[
+            HighlightClip(
+                clip_id="c01",
+                round_num=1,
+                player_steamid="76561198000000001",
+                player_name="Fxci",
+                start_tick=100,
+                end_tick=484,
+                duration_sec=6.0,
+                trim_start_sec=1.5,
+                round_kill_count=3,
+                clip_kill_count=3,
+                score=40.0,
+                recorded_path=str(tmp_path / "c01.mp4"),
+                kill_markers=[KillMarker(tick=228, offset_sec=2.0, victim_name="A")],
+            ),
+            HighlightClip(
+                clip_id="c02",
+                round_num=2,
+                player_steamid="76561198000000001",
+                player_name="Fxci",
+                start_tick=1000,
+                end_tick=1768,
+                duration_sec=12.0,
+                trim_start_sec=2.5,
+                round_kill_count=2,
+                clip_kill_count=2,
+                score=35.0,
+                recorded_path=str(tmp_path / "c02.mp4"),
+                kill_markers=[KillMarker(tick=1192, offset_sec=3.0, victim_name="B")],
+            ),
+        ],
+    )
+    style = StyleBlueprint(
+        name="reconcile_edge",
+        effects_enabled=True,
+        min_clip_speed=0.95,
+        max_clip_speed=1.05,
+        min_keep_ratio=0.75,
+        outro_slowmo_sec=1.0,
+        outro_slowmo_speed=0.5,
+    )
+    baseline = _build_rule_director_plan(tl, style)
+
+    # 1. `clips: None` raises ValueError cleanly instead of TypeError
+    with pytest.raises(ValueError, match="candidate clip_id"):
+        _reconcile_ai_plan({"clips": None}, tl, baseline, style, provider="local")
+
+    # 2. Null/out-of-range numeric fields are safely coerced/clamped and >8s restored clip
+    # preserves orig.trim_start_sec (2.5s seek lead-in).
+    raw_messy = {
+        "bgm_volume": 9.5,
+        "game_volume": -1.0,
+        "bgm_start_offset_sec": None,
+        "intro": {"enabled": True, "duration_sec": 99.0, "fade_sec": 5.0},
+        "outro": {"enabled": True, "duration_sec": -2.0, "fade_sec": -1.0},
+        "clips": [
+            {
+                "clip_id": "c01",
+                "keep": True,
+                "order_index": None,
+                "trim_start_sec": None,
+                "duration_sec": 5.0,
+                "speed": None,
+                "target_beat_sec": None,
+                "tail_slowmo_sec": 9.0,
+                "tail_slowmo_speed": 0.05,
+                "kill_offsets_sec": [2.0],
+            },
+            {
+                "clip_id": "c02",
+                "keep": False,
+                "order_index": None,
+                "trim_start_sec": 0.0,
+                "duration_sec": 12.0,
+                "speed": None,
+                "reason": "为了控时跳过",
+            },
+        ],
+    }
+    plan = _reconcile_ai_plan(raw_messy, tl, baseline, style, provider="local")
+    assert plan.bgm_volume == 1.5
+    assert plan.game_volume == 0.0
+    assert plan.intro.duration_sec == 10.0
+    assert plan.outro.duration_sec == 0.0
+
+    c01 = next(c for c in plan.active_clips if c.clip_id == "c01")
+    c02 = next(c for c in plan.active_clips if c.clip_id == "c02")
+    assert 0.95 <= c01.speed <= 1.05
+    assert 0.0 <= c01.tail_slowmo_sec <= 6.0
+    assert 0.25 <= c01.tail_slowmo_speed <= 1.0
+    # Restored >8s clip c02 preserves orig.trim_start_sec (2.5s) + burst offset (3.0 - 2.0 = 1.0s)
+    assert c02.trim_start_sec >= 2.5
+    assert c02.trim_start_sec == pytest.approx(3.5)
+    assert c02.duration_sec == pytest.approx(4.2)
+
+
+def test_default_runner_cancel_reaps_subprocess_and_parallel_probe(monkeypatch) -> None:
+    import threading
+
+    from cutcut.director import bridge
+
+    spawned: list[subprocess.Popen[str]] = []
+    real_popen = subprocess.Popen
+
+    def _tracking_popen(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        if args and isinstance(args[0], list) and args[0] and args[0][0] == sys.executable:
+            spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(bridge.subprocess, "Popen", _tracking_popen)
+    cancel_ev = threading.Event()
+    timer = threading.Timer(0.15, cancel_ev.set)
+    timer.start()
+    try:
+        with pytest.raises(bridge.UserCancelledError):
+            _default_runner(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                input_text="payload",
+                timeout=10,
+                cancel_event=cancel_ev,
+            )
+    finally:
+        timer.cancel()
+
+    assert len(spawned) == 1
+    assert spawned[0].poll() is not None
+
+    runtimes = bridge.probe_director_runtimes(
+        DirectorConfig(execution_env="native"),
+        which_fn=lambda n: f"C:\\bin\\{n}.exe" if n == "codex" else None,
+    )
+    assert set(runtimes.keys()) == {"agy", "codex"}
+    assert runtimes["agy"] is None
+    assert runtimes["codex"] is not None and runtimes["codex"].executable == r"C:\bin\codex.exe"
+
+
+def test_analyze_audio_pcm_guard_cache_and_chunked_stft_parity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from cutcut.director import audio as audio_mod
+
+    # 1. Non-multiple-of-4 PCM bytes never raise ValueError in np.frombuffer
+    dummy_audio = tmp_path / "song.mp3"
+    dummy_audio.write_bytes(b"fake-mp3-bytes")
+    raw_pcm = np.zeros(22050, dtype=np.float32).tobytes() + b"\x01\x02\x03"
+    assert len(raw_pcm) % 4 == 3
+    res_odd = audio_mod.analyze_audio(
+        dummy_audio,
+        runner=lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout=raw_pcm, stderr=b""),
+    )
+    assert res_odd.duration_sec == 1.0
+
+    # 2. LRU cache hit avoids re-invoking default runner and returns isolated deep copy
+    with audio_mod._AUDIO_CACHE_LOCK:
+        audio_mod._AUDIO_CACHE.clear()
+    calls = 0
+
+    def _counting_run_bytes(cmd: list[str]) -> subprocess.CompletedProcess[bytes]:
+        nonlocal calls
+        calls += 1
+        return subprocess.CompletedProcess(cmd, 0, stdout=raw_pcm, stderr=b"")
+
+    monkeypatch.setattr(audio_mod, "_run_bytes", _counting_run_bytes)
+    first = audio_mod.analyze_audio(dummy_audio)
+    first.beats_sec.append(999.0)
+    second = audio_mod.analyze_audio(dummy_audio)
+    assert calls == 1
+    assert 999.0 not in second.beats_sec
+
+    # 3. Chunked STFT across >2048 frames matches single-shot STFT numerically
+    sr = 22050
+    dur = 35.0  # ~3010 frames -> crosses the 2048-frame chunk boundary
+    n = int(sr * dur)
+    samples = np.zeros(n, dtype=np.float32)
+    step = 60.0 / 120.0
+    t = 0.25
+    while t < dur - 0.1:
+        idx = int(t * sr)
+        amp = 1.0 if t >= 18.0 else 0.3
+        click_len = min(800, n - idx)
+        env = np.exp(-np.linspace(0, 7, click_len, dtype=np.float32))
+        tone = np.sin(2 * np.pi * 100.0 * np.arange(click_len) / sr).astype(np.float32)
+        samples[idx : idx + click_len] += amp * env * tone
+        t += step
+
+    chunked_res = analyze_waveform(samples, sample_rate=sr, audio_path="parity.mp3")
+    monkeypatch.setattr(audio_mod, "_STFT_CHUNK_FRAMES", 100000)
+    unchunked_res = analyze_waveform(samples, sample_rate=sr, audio_path="parity.mp3")
+    assert chunked_res.bpm == unchunked_res.bpm
+    assert chunked_res.drop_sec == unchunked_res.drop_sec
+    assert chunked_res.beats_sec == unchunked_res.beats_sec
+    assert chunked_res.strong_beats_sec == unchunked_res.strong_beats_sec

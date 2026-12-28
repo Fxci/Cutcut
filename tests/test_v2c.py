@@ -579,3 +579,133 @@ def test_web_produce_both_aspects_dry_run_and_local_doctor(tmp_path: Path, monke
     assert len(out_paths) == 2
     assert any(p.endswith("_highlights.mp4") for p in out_paths)
     assert any(p.endswith("_highlights_9x16.mp4") for p in out_paths)
+
+
+def test_local_llm_midflight_cancel_closes_socket_and_managed_server_teardown(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import socket
+    import subprocess
+    import sys
+    import time
+
+    from cutcut.director import local_llm
+    from cutcut.director.engine import _build_director_brief, _build_director_prompt
+
+    # 1. URL scheme validation rejects non-http/https schemes
+    for bad_url in ("file:///etc/passwd", "ftp://127.0.0.1:11434/v1", "http:///nohost"):
+        with pytest.raises(ValueError):
+            local_llm.normalize_openai_base_url(bad_url)
+
+    # 2. Local prompt omits tail_slowmo_sec rule to stay consistent with lean strict schema
+    plan = detect_highlights(build_sample_match(), players_filter=["Fxci"])
+    style = build_imported_style().model_copy(update={"outro_slowmo_sec": 1.2})
+    brief = _build_director_brief(plan, style, None, compact_beats=True)
+    local_prompt = _build_director_prompt(
+        brief, mode="fast", include_schema=False, include_tail_slowmo_rule=False
+    )
+    assert "tail_slowmo_sec" not in local_prompt
+
+    # 3. Mid-flight cancel against a real stalling local TCP stub closes socket promptly
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    req_received = threading.Event()
+    client_closed = threading.Event()
+    closed_ts: list[float] = []
+
+    def _stall_server() -> None:
+        srv.settimeout(5.0)
+        try:
+            conn, _ = srv.accept()
+        except OSError:
+            return
+        with conn:
+            conn.settimeout(5.0)
+            try:
+                data = conn.recv(4096)
+                if data:
+                    req_received.set()
+                while True:
+                    chunk = conn.recv(1024)
+                    if not chunk:
+                        break
+            except OSError:
+                pass
+            finally:
+                closed_ts.append(time.monotonic())
+                client_closed.set()
+
+    srv_thread = threading.Thread(target=_stall_server, daemon=True)
+    srv_thread.start()
+
+    cancel_ev = threading.Event()
+    cancel_ts: list[float] = []
+
+    def _trigger_cancel() -> None:
+        if req_received.wait(timeout=3.0):
+            cancel_ts.append(time.monotonic())
+            cancel_ev.set()
+
+    cancel_thread = threading.Thread(target=_trigger_cancel, daemon=True)
+    cancel_thread.start()
+
+    cfg = DirectorConfig(
+        provider="local",
+        local_base_url=f"http://127.0.0.1:{port}/v1",
+        local_model="qwen3:8b",
+        local_unload_after=False,
+        timeout_sec=30,
+    )
+    try:
+        with pytest.raises(UserCancelledError):
+            run_local_llm_prompt(
+                "stalling request",
+                cfg,
+                work_dir=tmp_path / "stall_cancel",
+                cancel_event=cancel_ev,
+            )
+    finally:
+        srv.close()
+        cancel_thread.join(timeout=2.0)
+        srv_thread.join(timeout=3.0)
+
+    assert req_received.is_set()
+    assert client_closed.is_set()
+    assert cancel_ts and closed_ts
+    assert closed_ts[0] - cancel_ts[0] < 2.0
+
+    # 4. _managed_local_server terminates and reaps its spawned server process on exit
+    spawned: list[subprocess.Popen[Any]] = []
+    real_popen = subprocess.Popen
+
+    def _track_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
+        proc = real_popen(*args, **kwargs)
+        if args and isinstance(args[0], list) and args[0] and args[0][0] == sys.executable:
+            spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(local_llm.subprocess, "Popen", _track_popen)
+
+    probe_calls = 0
+
+    def _probe_http(*_: Any) -> tuple[int, str]:
+        nonlocal probe_calls
+        probe_calls += 1
+        if probe_calls == 1:
+            raise OSError("offline initially")
+        return 200, json.dumps({"data": [{"id": "qwen3:8b"}]})
+
+    managed_cfg = DirectorConfig(
+        provider="local",
+        local_base_url="http://127.0.0.1:11434/v1",
+        local_model="qwen3:8b",
+        local_server_cmd=[sys.executable, "-c", "import time; time.sleep(30)"],
+    )
+    with local_llm._managed_local_server(managed_cfg, http_requester=_probe_http):
+        assert len(spawned) == 1
+        assert spawned[0].poll() is None
+
+    assert spawned[0].poll() is not None

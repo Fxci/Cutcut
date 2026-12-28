@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import glob
+import os
 import re
+import threading
 import tomllib
 from collections.abc import Sequence
 from pathlib import Path
@@ -316,6 +319,7 @@ def set_default_style_in_config(
         effective_styles_dir = "styles"
 
     blueprint = load_style_blueprint(style_name, styles_dir=effective_styles_dir)
+    clean_name = normalize_style_name(blueprint.name)
     text = target_cfg.read_text(encoding="utf-8") if target_cfg.exists() else EXAMPLE_TOML
     lines = text.splitlines()
 
@@ -330,7 +334,7 @@ def set_default_style_in_config(
                 section_end = idx
                 break
 
-    new_line = f'default_style = "{blueprint.name}"'
+    new_line = f'default_style = "{clean_name}"'
     if section_start is None:
         if lines and lines[-1].strip() != "":
             lines.append("")
@@ -349,5 +353,12 @@ def set_default_style_in_config(
     # Verify TOML remains valid before writing to disk
     tomllib.loads(updated)
     target_cfg.parent.mkdir(parents=True, exist_ok=True)
-    target_cfg.write_text(updated, encoding="utf-8")
+    tmp_cfg = target_cfg.parent / f".{target_cfg.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        tmp_cfg.write_text(updated, encoding="utf-8")
+        os.replace(tmp_cfg, target_cfg)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_cfg.unlink(missing_ok=True)
+        raise
     return blueprint, target_cfg

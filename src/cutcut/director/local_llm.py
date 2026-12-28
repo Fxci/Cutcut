@@ -10,24 +10,28 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import http.client
 import json
+import socket
 import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, TypeVar, get_args
 
 from cutcut.config import DirectorConfig
-from cutcut.director.bridge import (
+from cutcut.director.llm_utils import (
     UserCancelledError,
-    _terminate_process_tree,
     extract_json_payload,
+    terminate_process_tree,
     to_openai_strict_schema,
 )
+from cutcut.director.models import TransitionType
 
 T = TypeVar("T")
 
@@ -35,6 +39,8 @@ HttpRequesterFn = Callable[
     [str, str, dict[str, Any] | None, dict[str, str], float],
     tuple[int, str],
 ]
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 _SYSTEM_PROMPT = (
     "你是一位专业 CS2 高光集锦剪辑导演。你必须严格遵守用户提供的素材、风格参数与约束，"
@@ -60,11 +66,34 @@ class LocalLLMStatus:
     detail: str = ""
 
 
+def _parse_http_url(url: str) -> urllib.parse.SplitResult:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"无效的本地模型 URL `{url}`：仅支持 http:// 或 https:// 协议。")
+    return parsed
+
+
+def _is_loopback_host(hostname: str | None) -> bool:
+    return (hostname or "").lower() in _LOOPBACK_HOSTS
+
+
+def _open_http_connection(
+    parsed: urllib.parse.SplitResult,
+    timeout_sec: float,
+) -> http.client.HTTPConnection:
+    host = parsed.hostname
+    assert host is not None
+    if parsed.scheme.lower() == "https":
+        return http.client.HTTPSConnection(host, parsed.port or 443, timeout=timeout_sec)
+    return http.client.HTTPConnection(host, parsed.port or 80, timeout=timeout_sec)
+
+
 def normalize_openai_base_url(raw_url: str) -> str:
     """Normalize a local OpenAI-compatible base URL (appending `/v1` when omitted)."""
     cleaned = raw_url.strip().rstrip("/")
     if not cleaned:
         return "http://127.0.0.1:11434/v1"
+    _parse_http_url(cleaned)
     if cleaned.endswith("/chat/completions"):
         return cleaned[: -len("/chat/completions")]
     if cleaned.endswith("/models"):
@@ -81,10 +110,16 @@ def _default_http_requester(
     headers: dict[str, str],
     timeout_sec: float,
 ) -> tuple[int, str]:
+    parsed = _parse_http_url(url)
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    open_fn = (
+        urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+        if _is_loopback_host(parsed.hostname)
+        else urllib.request.urlopen
+    )
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        with open_fn(req, timeout=timeout_sec) as resp:
             body = resp.read().decode("utf-8", errors="replace")
             return int(resp.status), body
     except urllib.error.HTTPError as exc:
@@ -123,18 +158,19 @@ def unload_local_llm(
     config: DirectorConfig,
     *,
     timeout_sec: float = 3.0,
-    http_requester: HttpRequesterFn = _default_http_requester,
+    http_requester: HttpRequesterFn | None = None,
 ) -> bool:
     """Best-effort Ollama VRAM eviction (`POST /api/generate` with `keep_alive: 0`).
 
     Non-Ollama servers (LM Studio / llama-server / vLLM) ignore or 404 this route safely.
     """
+    requester = http_requester or _default_http_requester
     base_url = normalize_openai_base_url(config.local_base_url)
     origin = _ollama_origin(base_url)
     model = config.local_model.strip() or "qwen3:8b"
     headers = _build_headers(config.local_api_key)
     try:
-        code, _ = http_requester(
+        code, _ = requester(
             "POST",
             f"{origin}/api/generate",
             {"model": model, "keep_alive": 0},
@@ -150,15 +186,16 @@ def probe_local_llm(
     config: DirectorConfig,
     *,
     timeout_sec: float = 1.5,
-    http_requester: HttpRequesterFn = _default_http_requester,
+    http_requester: HttpRequesterFn | None = None,
 ) -> LocalLLMStatus:
     """Probe the configured local OpenAI-compatible endpoint (`GET /models`)."""
+    requester = http_requester or _default_http_requester
     base_url = normalize_openai_base_url(config.local_base_url)
     model = config.local_model.strip() or "qwen3:8b"
     headers = _build_headers(config.local_api_key)
 
     try:
-        status_code, body = http_requester("GET", f"{base_url}/models", None, headers, timeout_sec)
+        status_code, body = requester("GET", f"{base_url}/models", None, headers, timeout_sec)
     except Exception as exc:
         cmd_hint = (
             "（已配置 local_server_cmd，运行时将自动拉起）"
@@ -261,14 +298,7 @@ def build_local_director_schema() -> dict[str, Any]:
                         "target_beat_sec": {"type": ["number", "null"]},
                         "transition_after": {
                             "type": "string",
-                            "enum": [
-                                "hard_cut",
-                                "flash_black",
-                                "flash_white",
-                                "zoom_blur",
-                                "whip_left",
-                                "crossfade",
-                            ],
+                            "enum": list(get_args(TransitionType)),
                         },
                         "transition_duration_sec": {
                             "type": "number",
@@ -344,7 +374,7 @@ def _extract_chat_message_text(response_body: str) -> str:
 def _managed_local_server(
     config: DirectorConfig,
     *,
-    http_requester: HttpRequesterFn,
+    http_requester: HttpRequesterFn | None,
     on_output_line: Callable[[str], None] | None = None,
 ) -> Any:
     """Optionally auto-start `config.local_server_cmd` when the local endpoint is offline."""
@@ -386,11 +416,11 @@ def _managed_local_server(
             raise TimeoutError(f"等待本地模型服务就绪超时 (30s): {norm_url}")
         yield
     finally:
-        _terminate_process_tree(proc)  # type: ignore[arg-type]
+        terminate_process_tree(proc)
 
 
 def _request_with_hooks(
-    http_requester: HttpRequesterFn,
+    http_requester: HttpRequesterFn | None,
     url: str,
     payload: dict[str, Any],
     headers: dict[str, str],
@@ -400,34 +430,92 @@ def _request_with_hooks(
     on_soft_timeout: Callable[[float, str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> tuple[int, str]:
-    """Execute HTTP POST in a worker thread supporting soft-timeout alerts & cancellation."""
+    """Execute HTTP POST supporting soft-timeout alerts & immediate socket cancellation."""
+    parsed = _parse_http_url(url)
     if cancel_event is not None and cancel_event.is_set():
         raise UserCancelledError("任务已被用户手动终止。")
-    if not soft_timeout and cancel_event is None:
+
+    use_managed_http = http_requester is None or http_requester is _default_http_requester
+    if not soft_timeout and cancel_event is None and not use_managed_http:
+        assert http_requester is not None
         return http_requester("POST", url, payload, headers, float(timeout_sec))
 
     result_box: dict[str, Any] = {}
     done_ev = threading.Event()
     hard_http_timeout = float(max(timeout_sec * 3, 1800) if soft_timeout else timeout_sec)
 
+    conn_lock = threading.Lock()
+    active_conn: list[http.client.HTTPConnection | None] = [None]
+    active_sock: list[Any] = [None]
+    aborted = [False]
+
+    def _abort_connection() -> None:
+        with conn_lock:
+            aborted[0] = True
+            conn = active_conn[0]
+            sock = active_sock[0] or (getattr(conn, "sock", None) if conn is not None else None)
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
     def _worker() -> None:
+        conn: http.client.HTTPConnection | None = None
         try:
-            result_box["res"] = http_requester("POST", url, payload, headers, hard_http_timeout)
+            if use_managed_http:
+                data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                target_path = parsed.path or "/"
+                if parsed.query:
+                    target_path = f"{target_path}?{parsed.query}"
+                conn = _open_http_connection(parsed, hard_http_timeout)
+                with conn_lock:
+                    if aborted[0]:
+                        return
+                    active_conn[0] = conn
+                conn.connect()
+                sock_to_kill = None
+                with conn_lock:
+                    active_sock[0] = conn.sock
+                    if aborted[0]:
+                        sock_to_kill = conn.sock
+                if sock_to_kill is not None:
+                    with contextlib.suppress(OSError):
+                        sock_to_kill.shutdown(socket.SHUT_RDWR)
+                    return
+                conn.request("POST", target_path, body=data, headers=headers)
+                resp = conn.getresponse()
+                body = resp.read().decode("utf-8", errors="replace")
+                result_box["res"] = (int(resp.status), body)
+            else:
+                assert http_requester is not None
+                result_box["res"] = http_requester(
+                    "POST", url, payload, headers, hard_http_timeout
+                )
         except Exception as exc:
             result_box["err"] = exc
         finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
             done_ev.set()
 
-    threading.Thread(target=_worker, daemon=True).start()
+    worker = threading.Thread(target=_worker, daemon=True)
+    worker.start()
     start_ts = time.monotonic()
     soft_fired = False
 
     while not done_ev.is_set():
         if cancel_event is not None and cancel_event.is_set():
+            _abort_connection()
+            worker.join(timeout=1.0)
             raise UserCancelledError("任务已被用户手动终止。")
         elapsed = time.monotonic() - start_ts
         if elapsed >= timeout_sec:
             if not soft_timeout:
+                _abort_connection()
+                worker.join(timeout=1.0)
                 raise TimeoutError(f"本地模型推理超时（{timeout_sec}s）")
             if not soft_fired:
                 soft_fired = True
@@ -437,8 +525,10 @@ def _request_with_hooks(
                             elapsed,
                             f"本地模型 {payload.get('model')} 仍在推理中 ({int(elapsed)}s)...",
                         )
-        done_ev.wait(0.2)
+        done_ev.wait(0.05)
 
+    if cancel_event is not None and cancel_event.is_set():
+        raise UserCancelledError("任务已被用户手动终止。")
     if "err" in result_box:
         raise result_box["err"]
     return result_box["res"]
@@ -452,7 +542,7 @@ def _post_chat_completion(
     *,
     output_schema: dict[str, Any] | None,
     schema_name: str,
-    http_requester: HttpRequesterFn,
+    http_requester: HttpRequesterFn | None,
     soft_timeout: bool,
     on_soft_timeout: Callable[[float, str], None] | None,
     cancel_event: threading.Event | None,
@@ -531,7 +621,7 @@ def run_local_llm_prompt(
     schema_name: str = "director_plan",
     validate_fn: Callable[[dict[str, Any]], T] | None = None,
     max_repair_attempts: int = 1,
-    http_requester: HttpRequesterFn = _default_http_requester,
+    http_requester: HttpRequesterFn | None = None,
     soft_timeout: bool = False,
     on_output_line: Callable[[str], None] | None = None,
     on_soft_timeout: Callable[[float, str], None] | None = None,
