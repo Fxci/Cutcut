@@ -246,6 +246,37 @@ class CS2DemoParser:
 
     def _collect_events(self, backend: Any) -> dict[str, pd.DataFrame]:
         common_other = ["total_rounds_played", "is_warmup_period"]
+        event_names = [
+            "round_start",
+            "round_freeze_end",
+            "round_end",
+            "round_officially_ended",
+            "bomb_planted",
+            "bomb_defused",
+            "player_death",
+        ]
+
+        parse_events = getattr(backend, "parse_events", None)
+        if callable(parse_events):
+            try:
+                raw = parse_events(event_names, player=["team_num"], other=common_other)
+                pairs: Any = None
+                if isinstance(raw, dict):
+                    pairs = raw.items()
+                elif isinstance(raw, (list, tuple)):
+                    pairs = raw
+
+                if pairs is not None:
+                    collected: dict[str, pd.DataFrame] = {
+                        name: pd.DataFrame() for name in event_names
+                    }
+                    for name, df in pairs:
+                        if name in collected and isinstance(df, pd.DataFrame):
+                            collected[name] = df
+                    return collected
+            except Exception:
+                pass
+
         return {
             "round_start": self._safe_parse_event(backend, "round_start", other=common_other),
             "round_freeze_end": self._safe_parse_event(
@@ -283,7 +314,10 @@ class CS2DemoParser:
             start_rows = freeze_rows
 
         if not start_rows:
-            return self._infer_rounds_from_deaths(events.get("player_death", pd.DataFrame()))
+            return self._infer_rounds_from_deaths(
+                events.get("player_death", pd.DataFrame()),
+                tickrate,
+            )
 
         # Handle match restarts (e.g. knife round / mp_restartgame resetting total_rounds_played=0)
         start_rows = self._trim_before_last_reset(start_rows)
@@ -391,7 +425,9 @@ class CS2DemoParser:
             t for val in df["tick"].tolist() if (t := _clean_int(val)) is not None
         )
 
-    def _infer_rounds_from_deaths(self, deaths_df: pd.DataFrame) -> list[RoundInfo]:
+    def _infer_rounds_from_deaths(
+        self, deaths_df: pd.DataFrame, tickrate: float = CS2_DEFAULT_TICKRATE
+    ) -> list[RoundInfo]:
         if deaths_df is None or deaths_df.empty:
             return []
         rows = self._filter_live_rows(deaths_df)
@@ -401,15 +437,17 @@ class CS2DemoParser:
             tick = _clean_int(r.get("tick"), 0) or 0
             grouped.setdefault(rnum, []).append(tick)
 
+        pre_pad = round(10.0 * tickrate)
+        edge_pad = round(5.0 * tickrate)
         rounds: list[RoundInfo] = []
         for rnum in sorted(grouped):
             ticks = sorted(grouped[rnum])
             rounds.append(
                 RoundInfo(
                     round_num=rnum,
-                    start_tick=max(0, ticks[0] - 640),
-                    freeze_end_tick=max(0, ticks[0] - 320),
-                    end_tick=ticks[-1] + 320,
+                    start_tick=max(0, ticks[0] - pre_pad),
+                    freeze_end_tick=max(0, ticks[0] - edge_pad),
+                    end_tick=ticks[-1] + edge_pad,
                     is_warmup=False,
                 )
             )
