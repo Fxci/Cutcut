@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
+from typing import Self
 
 import pytest
 
@@ -275,3 +276,267 @@ def test_timeline_plan_save_json_atomic_and_preserves_existing_on_failure(
     assert target.read_text(encoding="utf-8") == original
     assert not list(tmp_path.glob("*.tmp"))
     assert TimelinePlan.load_json(target).map_name == plan.map_name
+
+
+def _make_fake_ffmpeg_zip_bytes(
+    *,
+    include_ffprobe: bool = True,
+    ffmpeg_payload: bytes = b"MZ" + b"\x00" * 2048,
+    ffprobe_payload: bytes = b"MZ" + b"\x00" * 2048,
+) -> bytes:
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("ffmpeg-7.1-essentials_build/README.txt", "readme")
+        zf.writestr("ffmpeg-7.1-essentials_build/bin/ffmpeg.exe", ffmpeg_payload)
+        if include_ffprobe:
+            zf.writestr("ffmpeg-7.1-essentials_build/bin/ffprobe.exe", ffprobe_payload)
+        zf.writestr("ffmpeg-7.1-essentials_build/bin/ffplay.exe", b"MZ" + b"\x00" * 2048)
+    return buf.getvalue()
+
+
+class _FakeHTTPResponse:
+    def __init__(self, payload: bytes, *, chunk_hook=None) -> None:
+        self._data = payload
+        self._pos = 0
+        self._chunk_hook = chunk_hook
+        self.headers = {"Content-Length": str(len(payload))}
+
+    def read(self, size: int = -1) -> bytes:
+        if self._chunk_hook is not None:
+            self._chunk_hook()
+        if self._pos >= len(self._data):
+            return b""
+        end = len(self._data) if size < 0 else min(len(self._data), self._pos + size)
+        chunk = self._data[self._pos : end]
+        self._pos = end
+        return chunk
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
+def test_ffmpeg_bootstrap_download_extract_fallback_and_cancel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    import urllib.error
+
+    from cutcut.composer.ffmpeg_bootstrap import (
+        FFmpegDownloadCancelledError,
+        activate_local_ffmpeg,
+        download_and_install_ffmpeg,
+        ensure_desktop_ffmpeg,
+        select_local_ffmpeg_dir,
+    )
+    from cutcut.config import CutcutConfig
+
+    zip_bytes = _make_fake_ffmpeg_zip_bytes()
+    attempts: list[str] = []
+
+    def flaky_opener(req, timeout=30.0):
+        url = req.full_url
+        attempts.append(url)
+        if "primary" in url:
+            raise urllib.error.URLError("primary down")
+        return _FakeHTTPResponse(zip_bytes)
+
+    verified_cmds: list[list[str]] = []
+
+    def ok_verifier(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        verified_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="ffmpeg version 7.1", stderr="")
+
+    progress_events: list[tuple[str, float | None]] = []
+    target_dir = tmp_path / "app" / "bin"
+    ff_exe, probe_exe = download_and_install_ffmpeg(
+        target_dir,
+        urls=(("主源", "https://primary.test/ff.zip"), ("备源", "https://backup.test/ff.zip")),
+        on_progress=lambda msg, frac: progress_events.append((msg, frac)),
+        opener=flaky_opener,
+        verify_runner=ok_verifier,
+        min_binary_bytes=64,
+    )
+    assert len(attempts) == 2
+    assert ff_exe == target_dir.resolve() / "ffmpeg.exe"
+    assert probe_exe == target_dir.resolve() / "ffprobe.exe"
+    assert ff_exe.is_file() and probe_exe.is_file()
+    assert not (target_dir / "ffplay.exe").exists()
+    assert not list(target_dir.glob("*.part"))
+    assert not list(target_dir.glob("._*"))
+    assert len(verified_cmds) == 2
+    assert any(frac == 1.0 for _, frac in progress_events)
+
+    # Cancel mid-download leaves zero partial files
+    cancel_ev = threading.Event()
+    cancel_dir = tmp_path / "cancel_bin"
+
+    def cancel_opener(_req, timeout=30.0):
+        def _abort() -> None:
+            cancel_ev.set()
+
+        return _FakeHTTPResponse(zip_bytes, chunk_hook=_abort)
+
+    with pytest.raises(FFmpegDownloadCancelledError):
+        download_and_install_ffmpeg(
+            cancel_dir,
+            urls=(("主源", "https://backup.test/ff.zip"),),
+            cancel_event=cancel_ev,
+            opener=cancel_opener,
+            verify_runner=ok_verifier,
+            min_binary_bytes=64,
+        )
+    assert not (cancel_dir / "ffmpeg.exe").exists()
+    assert not list(cancel_dir.glob("*.part"))
+
+    # Missing ffprobe.exe in zip fails cleanly with zero temp residue
+    bad_dir = tmp_path / "bad_bin"
+    bad_zip = _make_fake_ffmpeg_zip_bytes(include_ffprobe=False)
+    with pytest.raises(RuntimeError, match=r"ffprobe\.exe"):
+        download_and_install_ffmpeg(
+            bad_dir,
+            urls=(("主源", "https://bad.test/ff.zip"),),
+            opener=lambda _req, timeout=30.0: _FakeHTTPResponse(bad_zip),
+            verify_runner=ok_verifier,
+            min_binary_bytes=64,
+        )
+    assert not list(bad_dir.glob("*.part"))
+    assert not list(bad_dir.glob("._*"))
+
+    # ensure_desktop_ffmpeg: cancel prompt -> False without installing; confirm -> installs + PATH
+    isolated_work = tmp_path / "fresh_workdir"
+    isolated_work.mkdir()
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+
+    assert select_local_ffmpeg_dir(isolated_work) == (isolated_work / "bin").resolve()
+    assert not (isolated_work / "bin").exists()  # writability probe does not create bin/ early
+
+    cfg = CutcutConfig(workspace_dir=str(isolated_work / "work"))
+    install_calls = 0
+
+    def stub_install(dest: Path, **_kw):
+        nonlocal install_calls
+        install_calls += 1
+        dest.mkdir(parents=True, exist_ok=True)
+        f1 = dest / "ffmpeg.exe"
+        f2 = dest / "ffprobe.exe"
+        f1.write_bytes(b"MZ")
+        f2.write_bytes(b"MZ")
+        return f1, f2
+
+    # User declines prompt -> False, installer never called
+    assert (
+        ensure_desktop_ffmpeg(
+            cfg,
+            workdir=isolated_work,
+            prompt_confirm=lambda _d: False,
+            installer=stub_install,
+            use_gui=False,
+        )
+        is False
+    )
+    assert install_calls == 0
+
+    # User confirms -> installer runs once, PATH gets activated
+    assert (
+        ensure_desktop_ffmpeg(
+            cfg,
+            workdir=isolated_work,
+            prompt_confirm=lambda _d: True,
+            installer=stub_install,
+            use_gui=False,
+        )
+        is True
+    )
+    assert install_calls == 1
+    found_ff, found_probe = activate_local_ffmpeg(cfg.render, workdir=isolated_work)
+    assert found_ff == (isolated_work / "bin" / "ffmpeg.exe").resolve()
+    assert found_probe == (isolated_work / "bin" / "ffprobe.exe").resolve()
+
+    # Second launch discovers installed local bin immediately without prompting
+    prompt_again = False
+
+    def fail_if_prompted(_d: Path) -> bool:
+        nonlocal prompt_again
+        prompt_again = True
+        return False
+
+    assert (
+        ensure_desktop_ffmpeg(
+            cfg,
+            workdir=isolated_work,
+            prompt_confirm=fail_if_prompted,
+            installer=stub_install,
+            use_gui=False,
+        )
+        is True
+    )
+    assert prompt_again is False
+    assert install_calls == 1
+
+    # Retry flow: first install fails, user clicks retry, second install succeeds
+    retry_work = tmp_path / "retry_workdir"
+    retry_work.mkdir()
+    monkeypatch.setenv("PATH", "")
+    attempts_retry = 0
+
+    def fail_once_install(dest: Path, **_kw):
+        nonlocal attempts_retry
+        attempts_retry += 1
+        if attempts_retry == 1:
+            raise RuntimeError("network reset")
+        return stub_install(dest)
+
+    retry_prompts: list[str] = []
+    assert (
+        ensure_desktop_ffmpeg(
+            CutcutConfig(workspace_dir=str(retry_work / "work")),
+            workdir=retry_work,
+            prompt_confirm=lambda _d: True,
+            prompt_retry=lambda err: (retry_prompts.append(err) or True),
+            installer=fail_once_install,
+            use_gui=False,
+        )
+        is True
+    )
+    assert attempts_retry == 2
+    assert len(retry_prompts) == 1 and "network reset" in retry_prompts[0]
+
+
+def test_win32_progress_dialog_smoke(tmp_path: Path) -> None:
+    import sys
+    import time
+
+    if sys.platform != "win32":
+        pytest.skip("Win32 progress dialog only runs on Windows")
+
+    from cutcut.composer.ffmpeg_bootstrap import _run_with_win32_progress_dialog
+    from cutcut.web.desktop import resolve_icon_path
+
+    ff_out = tmp_path / "ffmpeg.exe"
+    probe_out = tmp_path / "ffprobe.exe"
+
+    def fast_work(on_progress, cancel_event):
+        on_progress("正在连接下载源...", None)
+        time.sleep(0.03)
+        on_progress("正在下载 FFmpeg：50.0 / 100.0 MB (50%)", 0.5)
+        time.sleep(0.03)
+        on_progress("正在解压 ffmpeg.exe...", None)
+        time.sleep(0.02)
+        on_progress("完成", 1.0)
+        assert not cancel_event.is_set()
+        return ff_out, probe_out
+
+    res = _run_with_win32_progress_dialog(
+        tmp_path,
+        fast_work,
+        icon_path=resolve_icon_path(),
+    )
+    assert res == (ff_out, probe_out)

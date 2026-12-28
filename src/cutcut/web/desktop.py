@@ -16,6 +16,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from cutcut.composer.ffmpeg_bootstrap import ensure_desktop_ffmpeg
 from cutcut.config import EXAMPLE_TOML, CutcutConfig
 from cutcut.web.app import STATIC_DIR, create_app
 
@@ -316,6 +317,14 @@ def main(argv: list[str] | None = None) -> None:
         if not args.config:
             ensure_runtime_config(workdir, frozen=is_frozen)
         cfg = CutcutConfig.load(args.config) if args.config else CutcutConfig.load()
+        _set_windows_app_id()
+        if sys.platform == "win32":
+            if not ensure_desktop_ffmpeg(
+                cfg,
+                workdir=workdir,
+                icon_path=resolve_icon_path(),
+            ):
+                raise SystemExit(0)
         initial_demo = str(Path(args.demo).resolve()) if args.demo else None
         launch_desktop_app(
             cfg,

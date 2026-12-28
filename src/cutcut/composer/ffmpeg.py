@@ -131,7 +131,11 @@ class FFmpegDiagnostics:
 
 
 def default_ffmpeg_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, capture_output=True, text=True, check=False)
+    kwargs: dict[str, object] = {"capture_output": True, "text": True, "check": False}
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if creationflags:
+        kwargs["creationflags"] = creationflags
+    return subprocess.run(cmd, **kwargs)  # type: ignore[call-overload]
 
 
 _default_runner = default_ffmpeg_runner

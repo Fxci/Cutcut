@@ -804,6 +804,47 @@ def test_desktop_app_launcher_workdir_port_and_build_script(
     assert build_mod.sync_bundle_sidecars(standalone_dir) == []
     assert custom_style.read_text(encoding="utf-8") == '{"custom": true}'
 
+    # 7. Release zip packages only Cutcut.exe, _internal/, and styles/ under Cutcut/
+    import zipfile
+
+    bundle_dir = tmp_path / "dist" / "Cutcut"
+    (bundle_dir / "_internal").mkdir(parents=True)
+    (bundle_dir / "styles").mkdir(parents=True)
+    (bundle_dir / "Cutcut.exe").write_bytes(b"MZ")
+    (bundle_dir / "_internal" / "python313.dll").write_bytes(b"dll")
+    (bundle_dir / "styles" / "beat_sync.json").write_text("{}", encoding="utf-8")
+    (bundle_dir / "cutcut.toml").write_text("# stray runtime file", encoding="utf-8")
+
+    zip_file = build_mod.pack_release_zip(bundle_dir, version="2.1.0", name="Cutcut")
+    assert zip_file.name == "Cutcut-v2.1.0-win64.zip"
+    with zipfile.ZipFile(zip_file, "r") as zf:
+        names = set(zf.namelist())
+    assert names == {
+        "Cutcut/Cutcut.exe",
+        "Cutcut/_internal/python313.dll",
+        "Cutcut/styles/beat_sync.json",
+    }
+
+    # 8. desktop.main exits cleanly (code 0) without launching webview when FFmpeg prompt cancelled
+    if sys.platform == "win32":
+        import pytest
+
+        import cutcut.web.desktop as desktop_mod
+
+        launched = False
+
+        def fail_launch(*_a, **_kw):
+            nonlocal launched
+            launched = True
+
+        monkeypatch.setattr(desktop_mod, "resolve_runtime_workdir", lambda: standalone_dir)
+        monkeypatch.setattr(desktop_mod, "ensure_desktop_ffmpeg", lambda *a, **kw: False)
+        monkeypatch.setattr(desktop_mod, "launch_desktop_app", fail_launch)
+        with pytest.raises(SystemExit) as exc_info:
+            desktop_mod.main([])
+        assert exc_info.value.code == 0
+        assert launched is False
+
 
 def test_web_job_soft_timeout_and_manual_cancel_endpoint(
     tmp_path: Path,

@@ -13,6 +13,7 @@ import importlib.util
 import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -55,6 +56,38 @@ def sync_bundle_sidecars(bundle_dir: Path, *, styles_src: Path | None = None) ->
             shutil.copy2(style_file, target)
             copied.append(target)
     return copied
+
+
+def pack_release_zip(
+    bundle_dir: Path,
+    *,
+    version: str,
+    name: str = "Cutcut",
+    output_dir: Path | None = None,
+) -> Path:
+    """Package `dist/Cutcut/` (`Cutcut.exe`, `_internal/`, `styles/`) into a Release zip."""
+    bundle_dir = bundle_dir.resolve()
+    exe_file = bundle_dir / f"{name}.exe"
+    if not exe_file.is_file():
+        raise FileNotFoundError(f"未找到可执行文件：{exe_file}")
+
+    dest_dir = (output_dir or bundle_dir.parent).resolve()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    ver_tag = version if version.startswith("v") else f"v{version}"
+    zip_path = dest_dir / f"{name}-{ver_tag}-win64.zip"
+
+    include_entries = [exe_file, bundle_dir / "_internal", bundle_dir / "styles"]
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for entry in include_entries:
+            if entry.is_file():
+                arcname = f"{name}/{entry.name}"
+                zf.write(entry, arcname=arcname)
+            elif entry.is_dir():
+                for child in sorted(entry.rglob("*")):
+                    if child.is_file():
+                        rel = child.relative_to(bundle_dir).as_posix()
+                        zf.write(child, arcname=f"{name}/{rel}")
+    return zip_path
 
 
 def build_pyinstaller_command(
@@ -144,11 +177,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--name", default="Cutcut", help="输出应用名称（默认 Cutcut）")
     parser.add_argument(
+        "--zip",
+        action="store_true",
+        help="打包完成后将整个 dist/Cutcut/ 压缩为 dist/Cutcut-vX.Y.Z-win64.zip 便于上传 Release",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="仅打印 PyInstaller 命令，不执行实际打包",
     )
     args = parser.parse_args(argv)
+
+    if args.onefile and args.zip:
+        print("`--zip` 仅适用于默认 `--onedir` 分发目录模式。", file=sys.stderr)
+        return 2
 
     cmd = build_pyinstaller_command(
         onefile=args.onefile,
@@ -185,6 +227,12 @@ def main(argv: list[str] | None = None) -> int:
         sync_bundle_sidecars(artifact.parent)
 
     print(f"\n打包完成！可执行文件位于: {artifact}")
+    if args.zip and not args.onefile:
+        sys.path.insert(0, str(ROOT_DIR / "src"))
+        from cutcut import __version__
+
+        zip_file = pack_release_zip(artifact.parent, version=__version__, name=args.name)
+        print(f"Release 压缩包已生成: {zip_file}")
     print(
         "日常使用无需再打开 CMD / PowerShell，"
         "直接双击 Cutcut.exe（或固定到任务栏 / 发送桌面快捷方式）即可启动。"
