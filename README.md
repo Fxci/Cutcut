@@ -44,19 +44,29 @@ Cutcut 是一款面向本地 Windows PC（推荐 RTX 5060 / 5070 等支持 NVENC
 
 ## 快速上手
 
-### 1. 安装依赖（需 `uv`，台式机推荐 Python 3.13）
+### 1. 日常免命令行启动（推荐：构建一次后直接双击 `Cutcut.exe`）
+在 Windows 台式机首次拉取代码后执行一次打包，之后**无需再开 CMD 或 PowerShell 执行 `uv run cutcut app`**，直接双击 **`dist\Cutcut\Cutcut.exe`**（或右键创建桌面快捷方式 / 固定到底部任务栏）即可启动，运行时底部任务栏与标题栏会自动显示 Cutcut 专属图标：
+```powershell
+# 仅首次构建或更新代码后执行一次
+uv sync --python 3.13 --extra dev --extra build --frozen
+uv run --extra build python scripts/build_exe.py
+```
+- 打包产物 `dist\Cutcut\Cutcut.exe` 自动内嵌原生无 OBS 录屏器 `cutcut-capture.exe`、专属多分辨率图标与 `styles/` 预设；
+- 在仓库内双击会自动识别根目录已有 `cutcut.toml` / `video/` / `work/` / `output/` / `bgm/`；将整个 `dist\Cutcut\` 目录复制到其他位置首次双击时，会自动生成默认 `cutcut.toml` 与工作目录，出错时也会弹出原生错误对话框并写入 `cutcut_desktop_error.log` 便于排查。
+
+### 2. 开发 / 命令行环境安装（需 `uv`，台式机推荐 Python 3.13）
 ```powershell
 # 基础 CLI + Web UI + 开发测试
 uv sync --extra dev
 
-# 启用原生桌面窗口（uv run cutcut app，台式机推荐）
+# 启用原生桌面窗口（开发调试用 uv run cutcut app）
 uv sync --python 3.13 --extra dev --extra desktop --frozen
 
-# 如需打包独立 Windows .exe
+# 启用独立 Windows .exe 打包（scripts/build_exe.py）
 uv sync --extra build
 ```
 
-### 2. 初始化配置与环境体检
+### 3. 初始化配置与环境体检
 ```powershell
 uv run cutcut init
 uv run cutcut doctor

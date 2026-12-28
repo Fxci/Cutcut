@@ -676,6 +676,7 @@ def test_desktop_app_launcher_workdir_port_and_build_script(
 ) -> None:
     import importlib.util
     import socket
+    import sys
     from types import SimpleNamespace
 
     from typer.testing import CliRunner
@@ -767,6 +768,41 @@ def test_desktop_app_launcher_workdir_port_and_build_script(
     cmd_with_cap = build_mod.build_pyinstaller_command(onefile=False, console=False)
     assert "--add-binary" in cmd_with_cap
     assert any("cutcut-capture.exe" in part for part in cmd_with_cap)
+    if sys.platform == "win32":
+        assert "--icon" in cmd_with_cap
+        assert cmd_with_cap[cmd_with_cap.index("--icon") + 1].endswith("icon.ico")
+
+    # 6. Icon assets, favicon route, standalone config auto-init, and bundle sidecars
+    from cutcut.web.desktop import ensure_runtime_config, resolve_icon_path
+
+    ico = resolve_icon_path()
+    assert ico is not None and ico.is_file()
+    assert (ico.parent / "icon.svg").is_file()
+    assert (ico.parent / "icon.png").is_file()
+
+    client = TestClient(create_app(cfg))
+    assert client.get("/favicon.ico").status_code == 200
+    assert client.get("/static/icon.svg").status_code == 200
+    html = client.get("/").text
+    assert "/static/icon.svg" in html
+    assert "/static/icon.ico" in html
+
+    standalone_dir = tmp_path / "standalone_exe"
+    assert ensure_runtime_config(standalone_dir, frozen=False) is None
+    created_cfg = ensure_runtime_config(standalone_dir, frozen=True)
+    assert created_cfg == standalone_dir / "cutcut.toml"
+    assert created_cfg.is_file()
+    assert (standalone_dir / "demo").is_dir()
+    created_cfg.write_text("# user custom\n", encoding="utf-8")
+    assert ensure_runtime_config(standalone_dir, frozen=True) == created_cfg
+    assert created_cfg.read_text(encoding="utf-8") == "# user custom\n"
+
+    copied_styles = build_mod.sync_bundle_sidecars(standalone_dir)
+    assert any(p.name == "beat_sync.json" for p in copied_styles)
+    custom_style = standalone_dir / "styles" / "beat_sync.json"
+    custom_style.write_text('{"custom": true}', encoding="utf-8")
+    assert build_mod.sync_bundle_sidecars(standalone_dir) == []
+    assert custom_style.read_text(encoding="utf-8") == '{"custom": true}'
 
 
 def test_web_job_soft_timeout_and_manual_cancel_endpoint(

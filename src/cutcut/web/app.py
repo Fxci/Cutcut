@@ -99,6 +99,13 @@ def create_app(
     def index_page() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
 
+    @app.get("/favicon.ico", include_in_schema=False)
+    def favicon_ico() -> FileResponse:
+        ico = STATIC_DIR / "icon.ico"
+        if not ico.is_file():
+            raise HTTPException(status_code=404, detail="Favicon unavailable")
+        return FileResponse(ico, media_type="image/x-icon")
+
     @app.get("/api/bootstrap")
     def bootstrap() -> dict[str, Any]:
         demos = svc.list_local_demos()

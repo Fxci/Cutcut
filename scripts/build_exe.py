@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -17,6 +18,8 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).resolve().parent.parent
 ENTRY_SCRIPT = ROOT_DIR / "src" / "cutcut" / "web" / "desktop.py"
 STATIC_DIR = ROOT_DIR / "src" / "cutcut" / "web" / "static"
+ICON_FILE = STATIC_DIR / "icon.ico"
+STYLES_DIR = ROOT_DIR / "styles"
 CAPTURE_BIN_CANDIDATES = (
     ROOT_DIR / "src" / "cutcut" / "recorder" / "bin" / "cutcut-capture.exe",
     ROOT_DIR
@@ -36,6 +39,22 @@ def find_capture_binary() -> Path | None:
         if candidate.is_file():
             return candidate
     return None
+
+
+def sync_bundle_sidecars(bundle_dir: Path, *, styles_src: Path | None = None) -> list[Path]:
+    """Copy preset `styles/*.json` into a standalone `--onedir` bundle without clobbering edits."""
+    src_dir = styles_src or STYLES_DIR
+    if not src_dir.is_dir():
+        return []
+    dest_styles = bundle_dir / "styles"
+    dest_styles.mkdir(parents=True, exist_ok=True)
+    copied: list[Path] = []
+    for style_file in sorted(src_dir.glob("*.json")):
+        target = dest_styles / style_file.name
+        if not target.exists():
+            shutil.copy2(style_file, target)
+            copied.append(target)
+    return copied
 
 
 def build_pyinstaller_command(
@@ -92,6 +111,8 @@ def build_pyinstaller_command(
     ]
 
     if sys.platform == "win32":
+        if ICON_FILE.is_file():
+            cmd.extend(["--icon", str(ICON_FILE)])
         cmd.extend(
             [
                 "--collect-all",
@@ -160,8 +181,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.onefile
         else ROOT_DIR / "dist" / args.name / f"{args.name}.exe"
     )
+    if not args.onefile:
+        sync_bundle_sidecars(artifact.parent)
+
     print(f"\n打包完成！可执行文件位于: {artifact}")
-    print("直接双击即可启动，会自动识别项目根目录的 cutcut.toml、output/、bgm/ 与 styles/。")
+    print(
+        "日常使用无需再打开 CMD / PowerShell，"
+        "直接双击 Cutcut.exe（或固定到任务栏 / 发送桌面快捷方式）即可启动。"
+    )
+    print(
+        "在仓库目录下运行会自动读取根目录 cutcut.toml；"
+        "复制到独立目录首次双击会自动生成 cutcut.toml 与默认目录。"
+    )
     return 0
 
 
