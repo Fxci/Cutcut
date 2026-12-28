@@ -799,18 +799,20 @@ def test_desktop_app_launcher_workdir_port_and_build_script(
 
     copied_styles = build_mod.sync_bundle_sidecars(standalone_dir)
     assert any(p.name == "beat_sync.json" for p in copied_styles)
+    assert (standalone_dir / "LICENSE").is_file()
     custom_style = standalone_dir / "styles" / "beat_sync.json"
     custom_style.write_text('{"custom": true}', encoding="utf-8")
     assert build_mod.sync_bundle_sidecars(standalone_dir) == []
     assert custom_style.read_text(encoding="utf-8") == '{"custom": true}'
 
-    # 7. Release zip packages only Cutcut.exe, _internal/, and styles/ under Cutcut/
+    # 7. Release zip packages only Cutcut.exe, LICENSE, _internal/, and styles/ under Cutcut/
     import zipfile
 
     bundle_dir = tmp_path / "dist" / "Cutcut"
     (bundle_dir / "_internal").mkdir(parents=True)
     (bundle_dir / "styles").mkdir(parents=True)
     (bundle_dir / "Cutcut.exe").write_bytes(b"MZ")
+    (bundle_dir / "LICENSE").write_text("GPL-3.0", encoding="utf-8")
     (bundle_dir / "_internal" / "python313.dll").write_bytes(b"dll")
     (bundle_dir / "styles" / "beat_sync.json").write_text("{}", encoding="utf-8")
     (bundle_dir / "cutcut.toml").write_text("# stray runtime file", encoding="utf-8")
@@ -821,6 +823,7 @@ def test_desktop_app_launcher_workdir_port_and_build_script(
         names = set(zf.namelist())
     assert names == {
         "Cutcut/Cutcut.exe",
+        "Cutcut/LICENSE",
         "Cutcut/_internal/python313.dll",
         "Cutcut/styles/beat_sync.json",
     }

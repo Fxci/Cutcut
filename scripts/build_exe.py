@@ -21,6 +21,7 @@ ENTRY_SCRIPT = ROOT_DIR / "src" / "cutcut" / "web" / "desktop.py"
 STATIC_DIR = ROOT_DIR / "src" / "cutcut" / "web" / "static"
 ICON_FILE = STATIC_DIR / "icon.ico"
 STYLES_DIR = ROOT_DIR / "styles"
+LICENSE_FILE = ROOT_DIR / "LICENSE"
 CAPTURE_BIN_CANDIDATES = (
     ROOT_DIR / "src" / "cutcut" / "recorder" / "bin" / "cutcut-capture.exe",
     ROOT_DIR
@@ -43,13 +44,20 @@ def find_capture_binary() -> Path | None:
 
 
 def sync_bundle_sidecars(bundle_dir: Path, *, styles_src: Path | None = None) -> list[Path]:
-    """Copy preset `styles/*.json` into a standalone `--onedir` bundle without clobbering edits."""
+    """Copy preset `styles/*.json` and `LICENSE` into a `--onedir` bundle without clobbering."""
+    copied: list[Path] = []
+    if LICENSE_FILE.is_file():
+        dest_license = bundle_dir / "LICENSE"
+        if not dest_license.exists():
+            dest_license.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(LICENSE_FILE, dest_license)
+            copied.append(dest_license)
+
     src_dir = styles_src or STYLES_DIR
     if not src_dir.is_dir():
-        return []
+        return copied
     dest_styles = bundle_dir / "styles"
     dest_styles.mkdir(parents=True, exist_ok=True)
-    copied: list[Path] = []
     for style_file in sorted(src_dir.glob("*.json")):
         target = dest_styles / style_file.name
         if not target.exists():
@@ -76,7 +84,12 @@ def pack_release_zip(
     ver_tag = version if version.startswith("v") else f"v{version}"
     zip_path = dest_dir / f"{name}-{ver_tag}-win64.zip"
 
-    include_entries = [exe_file, bundle_dir / "_internal", bundle_dir / "styles"]
+    include_entries = [
+        exe_file,
+        bundle_dir / "LICENSE",
+        bundle_dir / "_internal",
+        bundle_dir / "styles",
+    ]
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for entry in include_entries:
             if entry.is_file():

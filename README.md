@@ -214,3 +214,11 @@ uv run --frozen pytest -v
 - **v2B（已完成）**：**去除 OBS 依赖**——自研 Rust `cutcut-capture.exe`（WGC 窗口采集 + WASAPI 进程级音频回环 + DPI 客户区去标题栏裁剪直连 FFmpeg NVENC）、末回合保护、Source 2 跳转容差与差量断点续录。
 - **v2C（已完成）**：**16:9 / 9:16 双格式导出**（`blur_pad` / `crop` + 竖屏自适应片头片尾）与 **本地小模型 AI 导演**（Ollama / llama-server / LM Studio 接入、精简 Schema、`<think>` 剥离、自修复与推理完自动卸载显存）。
 - **后续规划**：v2B.5 GSI 状态辅助门控、基于 `dataset/director_runs.jsonl` 积累真实语料后的 8B 本地导演模型 LoRA 审美微调、多游戏扩展。
+
+---
+
+## 开源协议
+
+本项目基于 **[GNU General Public License v3.0 (GPL-3.0-only)](LICENSE)** 开源发布。你可以自由使用、学习、修改与再分发本项目；如分发修改后的版本或二进制产物，请遵循 GPL-3.0 条款保持同协议开源并附带完整许可证文本。
+
+*注：发行版压缩包不内置 FFmpeg 二进制文件；首次启动检测缺失时，经用户确认后由本机单独下载官方发行版到 `bin/` 目录并以独立进程调用。*
