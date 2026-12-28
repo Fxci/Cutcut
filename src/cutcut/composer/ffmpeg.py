@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import re
 import shutil
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -15,8 +16,27 @@ from cutcut.models import HighlightClip, TimelinePlan
 
 RunnerFn = Callable[[list[str]], subprocess.CompletedProcess[str]]
 AspectTarget = Literal["16:9", "9:16"]
-AspectChoice = Literal["16:9", "9:16", "both"]
 VerticalLayout = Literal["blur_pad", "crop"]
+
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_MAX_FILENAME_TOKEN_LEN = 64
+
+
+def sanitize_filename_token(token: str, fallback: str = "clip") -> str:
+    """Sanitize a filename token (e.g. `clip_id`) to block path traversal."""
+    cleaned = _SAFE_FILENAME_RE.sub("_", str(token)).strip("._")[:_MAX_FILENAME_TOKEN_LEN]
+    cleaned = cleaned.strip("._")
+    return cleaned or fallback
+
+
+def safe_staging_path(staging_dir: Path, filename: str) -> Path:
+    """Return `staging_dir / filename` after verifying it cannot escape `staging_dir`."""
+    root = staging_dir.resolve()
+    candidate = staging_dir / filename
+    resolved = candidate.resolve()
+    if resolved == root or not resolved.is_relative_to(root):
+        raise ValueError(f"Staging path escapes staging directory: {filename!r}")
+    return candidate
 
 
 def resolve_aspect_targets(aspect_ratio: str) -> list[AspectTarget]:
@@ -82,11 +102,14 @@ def build_framing_filter(
             f"crop={width}:{height}:(iw-{width})/2:(ih-{height})/2",
             False,
         )
+    bg_w = max(2, (width // 4) & ~1)
+    bg_h = max(2, (height // 4) & ~1)
     complex_expr = (
         f"[{in_label}]split=2[_bg][_fg];"
-        f"[_bg]scale={width}:{height}:force_original_aspect_ratio=increase,"
-        f"crop={width}:{height}:(iw-{width})/2:(ih-{height})/2,"
-        f"gblur=sigma=24,eq=brightness=-0.16:saturation=0.85[_bg_b];"
+        f"[_bg]scale={bg_w}:{bg_h}:force_original_aspect_ratio=increase,"
+        f"crop={bg_w}:{bg_h}:(iw-{bg_w})/2:(ih-{bg_h})/2,"
+        f"gblur=sigma=6,eq=brightness=-0.16:saturation=0.85,"
+        f"scale={width}:{height}:flags=fast_bilinear[_bg_b];"
         f"[_fg]scale={width}:{height}:force_original_aspect_ratio=decrease[_fg_s];"
         f"[_bg_b][_fg_s]overlay=(W-w)/2:(H-h)/2:shortest=1[{out_label}]"
     )
@@ -107,14 +130,48 @@ class FFmpegDiagnostics:
         return any(enc.endswith("_nvenc") for enc in self.encoders)
 
 
-def _default_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+def default_ffmpeg_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, capture_output=True, text=True, check=False)
+
+
+_default_runner = default_ffmpeg_runner
+
+
+def probe_has_audio(
+    path: str | Path,
+    *,
+    ffprobe_bin: str = "ffprobe",
+    runner: RunnerFn | None = None,
+) -> bool:
+    """Return False only when ffprobe confirms `path` contains zero audio streams."""
+    target = Path(path)
+    if not target.exists():
+        return True
+    cmd = [
+        ffprobe_bin,
+        "-v",
+        "error",
+        "-select_streams",
+        "a",
+        "-show_entries",
+        "stream=index",
+        "-of",
+        "csv=p=0",
+        str(target),
+    ]
+    try:
+        proc = (runner or default_ffmpeg_runner)(cmd)
+    except OSError:
+        return True
+    if proc.returncode != 0:
+        return True
+    return bool((proc.stdout or "").strip())
 
 
 def inspect_ffmpeg(
     ffmpeg_path: str = "ffmpeg",
     *,
-    runner: RunnerFn = _default_runner,
+    runner: RunnerFn = default_ffmpeg_runner,
 ) -> FFmpegDiagnostics:
     """Check whether FFmpeg is reachable and which GPU encoders it supports."""
     resolved = shutil.which(ffmpeg_path)
@@ -142,6 +199,124 @@ def inspect_ffmpeg(
     )
 
 
+def resolve_video_encoder(
+    config: RenderConfig,
+    *,
+    encoder: str | None = None,
+    runner: RunnerFn = default_ffmpeg_runner,
+    allow_copy: bool = True,
+) -> str:
+    """Resolve `"auto"` (and `"copy"` when disallowed) to `h264_nvenc` or `libx264`."""
+    selected = config.encoder if encoder is None else encoder
+    if selected != "auto" and (allow_copy or selected != "copy"):
+        return selected
+    diag = inspect_ffmpeg(config.ffmpeg_path, runner=runner)
+    if "h264_nvenc" in diag.encoders:
+        return "h264_nvenc"
+    return "libx264"
+
+
+def video_codec_args(
+    config: RenderConfig,
+    encoder: str,
+    *,
+    allow_copy: bool = True,
+    default_fps: int | None = None,
+) -> list[str]:
+    """Build FFmpeg video encoder CLI arguments for NVENC, libx264, or stream copy."""
+    eff_encoder = encoder
+    if eff_encoder == "copy":
+        if allow_copy:
+            return ["-c:v", "copy"]
+        eff_encoder = "libx264"
+    if eff_encoder.endswith("_nvenc"):
+        args = [
+            "-c:v",
+            eff_encoder,
+            "-preset",
+            config.nvenc_preset,
+            "-rc",
+            "vbr",
+            "-cq",
+            str(config.cq),
+            "-b:v",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+        ]
+    else:
+        args = [
+            "-c:v",
+            eff_encoder,
+            "-preset",
+            "medium",
+            "-crf",
+            str(config.crf),
+            "-pix_fmt",
+            "yuv420p",
+        ]
+    fps = config.fps if config.fps is not None else default_fps
+    if fps is not None:
+        args.extend(["-r", str(fps)])
+    return args
+
+
+def audio_codec_args(
+    config: RenderConfig,
+    encoder: str = "libx264",
+    *,
+    allow_copy: bool = True,
+    include_normalize: bool = True,
+) -> list[str]:
+    """Build FFmpeg audio encoder CLI arguments (48kHz stereo or stream copy)."""
+    if allow_copy and encoder == "copy" and not (include_normalize and config.normalize_audio):
+        return ["-c:a", "copy"]
+    args: list[str] = []
+    if include_normalize and config.normalize_audio:
+        args.extend(["-af", "loudnorm=I=-14:TP=-1.5:LRA=11"])
+    args.extend(
+        [
+            "-c:a",
+            config.audio_codec,
+            "-b:a",
+            config.audio_bitrate,
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+        ]
+    )
+    return args
+
+
+def write_concat_list(list_path: str | Path, paths: Sequence[Path]) -> Path:
+    """Write an FFmpeg concat-demuxer manifest with POSIX-escaped paths."""
+    target = Path(list_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "file '" + path.resolve().as_posix().replace("'", "'\\''") + "'"
+        for path in paths
+    ]
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return target
+
+
+def run_ffmpeg_checked(
+    cmd: list[str],
+    *,
+    runner: RunnerFn = default_ffmpeg_runner,
+    label: str = "FFmpeg command",
+) -> None:
+    """Execute an FFmpeg command and raise RuntimeError with stderr on non-zero exit."""
+    proc = runner(cmd)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"{label} failed (exit {proc.returncode}):\n"
+            f"CMD: {' '.join(cmd)}\n"
+            f"STDERR: {(proc.stderr or '').strip()}"
+        )
+
+
 class FFmpegComposer:
     """Trims raw OBS clip captures and compiles them into a native highlight reel."""
 
@@ -149,72 +324,31 @@ class FFmpegComposer:
         self,
         config: RenderConfig,
         *,
-        runner: RunnerFn = _default_runner,
+        runner: RunnerFn = default_ffmpeg_runner,
     ) -> None:
         self.config = config
         self._runner = runner
 
     def resolve_encoder(self) -> str:
         """Resolve `"auto"` to `h264_nvenc` when available, else `libx264`."""
-        if self.config.encoder != "auto":
-            return self.config.encoder
-        diag = inspect_ffmpeg(self.config.ffmpeg_path, runner=self._runner)
-        if "h264_nvenc" in diag.encoders:
-            return "h264_nvenc"
-        return "libx264"
+        return resolve_video_encoder(self.config, runner=self._runner)
 
     def _video_codec_args(self, encoder: str) -> list[str]:
-        if encoder == "copy":
-            return ["-c:v", "copy"]
-        if encoder.endswith("_nvenc"):
-            args = [
-                "-c:v",
-                encoder,
-                "-preset",
-                self.config.nvenc_preset,
-                "-rc",
-                "vbr",
-                "-cq",
-                str(self.config.cq),
-                "-b:v",
-                "0",
-                "-pix_fmt",
-                "yuv420p",
-            ]
-        else:
-            args = [
-                "-c:v",
-                encoder,
-                "-preset",
-                "medium",
-                "-crf",
-                str(self.config.crf),
-                "-pix_fmt",
-                "yuv420p",
-            ]
-        if self.config.fps is not None:
-            args.extend(["-r", str(self.config.fps)])
-        return args
+        return video_codec_args(self.config, encoder)
 
-    def _audio_codec_args(self, encoder: str) -> list[str]:
-        if encoder == "copy" and not self.config.normalize_audio:
-            return ["-c:a", "copy"]
-        args: list[str] = []
-        if self.config.normalize_audio:
-            args.extend(["-af", "loudnorm=I=-14:TP=-1.5:LRA=11"])
-        args.extend(
-            [
-                "-c:a",
-                self.config.audio_codec,
-                "-b:a",
-                self.config.audio_bitrate,
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
-            ]
+    def _audio_codec_args(
+        self,
+        encoder: str,
+        *,
+        allow_copy: bool = True,
+        include_normalize: bool = True,
+    ) -> list[str]:
+        return audio_codec_args(
+            self.config,
+            encoder,
+            allow_copy=allow_copy,
+            include_normalize=include_normalize,
         )
-        return args
 
     def build_trim_command(
         self,
@@ -227,6 +361,7 @@ class FFmpegComposer:
         vertical_layout: VerticalLayout | None = None,
         width: int | None = None,
         height: int | None = None,
+        has_audio: bool = True,
     ) -> list[str]:
         """Build the FFmpeg command to trim (and optionally reframe to 9:16) a single clip."""
         trim_start = round(max(0.0, clip.trim_start_sec + self.config.trim_head_sec), 3)
@@ -236,19 +371,35 @@ class FFmpegComposer:
             "-hide_banner",
             "-loglevel",
             "error",
-            "-i",
-            str(input_path),
         ]
         if trim_start > 0:
             cmd.extend(["-ss", f"{trim_start:.3f}"])
+        cmd.extend(["-i", str(input_path)])
+
+        if not has_audio:
+            anull_dur = clip.duration_sec if clip.duration_sec > 0 else 0.5
+            cmd.extend(
+                [
+                    "-f",
+                    "lavfi",
+                    "-t",
+                    f"{anull_dur:.3f}",
+                    "-i",
+                    "anullsrc=channel_layout=stereo:sample_rate=48000",
+                ]
+            )
         if clip.duration_sec > 0:
             cmd.extend(["-t", f"{clip.duration_sec:.3f}"])
 
         eff_encoder = encoder
         if aspect_ratio == "9:16":
             if eff_encoder == "copy":
-                diag = inspect_ffmpeg(self.config.ffmpeg_path, runner=self._runner)
-                eff_encoder = "h264_nvenc" if "h264_nvenc" in diag.encoders else "libx264"
+                eff_encoder = resolve_video_encoder(
+                    self.config,
+                    encoder=eff_encoder,
+                    runner=self._runner,
+                    allow_copy=False,
+                )
             out_w, out_h = (
                 (width, height)
                 if width is not None and height is not None
@@ -271,14 +422,24 @@ class FFmpegComposer:
                         "-map",
                         "[vout]",
                         "-map",
-                        "0:a?",
+                        "0:a?" if has_audio else "1:a",
                     ]
                 )
             else:
                 cmd.extend(["-vf", f"{expr},format=yuv420p"])
+                if not has_audio:
+                    cmd.extend(["-map", "0:v", "-map", "1:a"])
+        elif not has_audio:
+            cmd.extend(["-map", "0:v", "-map", "1:a"])
 
         cmd.extend(self._video_codec_args(eff_encoder))
-        cmd.extend(self._audio_codec_args(eff_encoder))
+        cmd.extend(
+            self._audio_codec_args(
+                eff_encoder,
+                allow_copy=has_audio,
+                include_normalize=has_audio,
+            )
+        )
         cmd.extend(["-movflags", "+faststart", str(output_path)])
         return cmd
 
@@ -358,20 +519,13 @@ class FFmpegComposer:
                 f"[{a_prev}]",
             ]
         )
-        effective_enc = "libx264" if encoder == "copy" else encoder
-        cmd.extend(self._video_codec_args(effective_enc))
-        cmd.extend(self._audio_codec_args(effective_enc))
+        cmd.extend(video_codec_args(self.config, encoder, allow_copy=False))
+        cmd.extend(audio_codec_args(self.config, encoder, allow_copy=False))
         cmd.extend(["-movflags", "+faststart", str(output_path)])
         return cmd
 
     def _run_checked(self, cmd: list[str]) -> None:
-        proc = self._runner(cmd)
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"FFmpeg command failed (exit {proc.returncode}):\n"
-                f"CMD: {' '.join(cmd)}\n"
-                f"STDERR: {proc.stderr.strip()}"
-            )
+        run_ffmpeg_checked(cmd, runner=self._runner)
 
     def compose(
         self,
@@ -402,25 +556,56 @@ class FFmpegComposer:
         staging_dir.mkdir(parents=True, exist_ok=True)
 
         encoder = self.resolve_encoder()
+        trim_encoder = (
+            resolve_video_encoder(
+                self.config,
+                encoder=encoder,
+                runner=self._runner,
+                allow_copy=False,
+            )
+            if aspect_ratio == "9:16" and encoder == "copy"
+            else encoder
+        )
+        layout = vertical_layout or self.config.vertical_layout
+        needs_audio = (
+            (len(selected) > 1 and self.config.crossfade_sec > 0.0)
+            or self.config.normalize_audio
+            or (aspect_ratio == "9:16" and layout == "blur_pad")
+        )
         commands: list[list[str]] = []
         trimmed_entries: list[tuple[Path, float]] = []
+        used_names: set[str] = set()
 
-        for clip in selected:
+        for idx, clip in enumerate(selected, start=1):
             assert clip.recorded_path is not None
             raw_path = Path(clip.recorded_path)
             if not dry_run and not raw_path.exists():
                 raise FileNotFoundError(f"Recorded clip not found: {raw_path}")
 
-            trimmed_path = staging_dir / f"{clip.clip_id}_trimmed.mp4"
+            safe_id = sanitize_filename_token(clip.clip_id)
+            filename = f"{safe_id}_trimmed.mp4"
+            suffix = idx
+            while filename in used_names:
+                filename = f"{safe_id}_{suffix}_trimmed.mp4"
+                suffix += 1
+            used_names.add(filename)
+            trimmed_path = safe_staging_path(staging_dir, filename)
+
+            has_audio = (
+                True
+                if dry_run or not needs_audio
+                else probe_has_audio(raw_path, ffprobe_bin=self.config.ffprobe_path)
+            )
             trim_cmd = self.build_trim_command(
                 clip,
                 raw_path,
                 trimmed_path,
-                encoder,
+                trim_encoder,
                 aspect_ratio=aspect_ratio,
                 vertical_layout=vertical_layout,
                 width=width,
                 height=height,
+                has_audio=has_audio,
             )
             commands.append(trim_cmd)
             if not dry_run:
@@ -434,17 +619,15 @@ class FFmpegComposer:
             if not dry_run:
                 shutil.copy2(single_path, final_path)
         elif self.config.crossfade_sec > 0.0:
-            merge_cmd = self.build_crossfade_command(trimmed_entries, final_path, encoder)
+            merge_cmd = self.build_crossfade_command(trimmed_entries, final_path, trim_encoder)
             commands.append(merge_cmd)
             if not dry_run:
                 self._run_checked(merge_cmd)
         else:
-            concat_file = staging_dir / "concat_list.txt"
-            concat_lines = [
-                "file '" + path.resolve().as_posix().replace("'", "'\\''") + "'"
-                for path, _ in trimmed_entries
-            ]
-            concat_file.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
+            concat_file = write_concat_list(
+                staging_dir / "concat_list.txt",
+                [path for path, _ in trimmed_entries],
+            )
             merge_cmd = self.build_concat_command(concat_file, final_path)
             commands.append(merge_cmd)
             if not dry_run:
