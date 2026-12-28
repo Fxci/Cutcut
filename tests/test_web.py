@@ -832,3 +832,565 @@ def test_web_job_soft_timeout_and_manual_cancel_endpoint(
     assert final_st["soft_timed_out"] is False
 
     assert client.post("/api/jobs/nonexistent/cancel").status_code == 404
+
+
+def test_path_traversal_and_style_injection_blocked(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    ws_root = tmp_path / "work"
+    out_root = tmp_path / "output"
+    tl_path, plan_path = _seed_studio_project(ws_root)
+
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_plan = outside_dir / "evil_plan.json"
+    outside_tl = outside_dir / "evil_timeline.json"
+    outside_mp4 = outside_dir / "evil.mp4"
+    outside_style = outside_dir / "evil_style.json"
+    outside_style.write_text('{"name": "evil"}', encoding="utf-8")
+
+    demo_file = tmp_path / "sample.dem"
+    demo_file.write_bytes(b"HL2DEMO")
+
+    def fake_parser(path: str | Path):
+        match = build_sample_match()
+        match.demo_path = str(path)
+        return match
+
+    cfg = CutcutConfig(workspace_dir=str(ws_root), output_dir=str(out_root))
+    cfg.director.styles_dir = str(tmp_path / "styles")
+    svc = MatchTimelineService(cfg, parser_fn=fake_parser)
+    client = TestClient(create_app(cfg, service=svc))
+
+    loaded = client.post(
+        "/api/load-demo",
+        json={"demo_path": str(demo_file), "player": "Fxci", "use_saved_timeline": False},
+    ).json()
+    fxci_sid = loaded["selected_player"]["steamid"]
+    plan_payload = DirectorPlan.load_json(plan_path).model_dump()
+
+    # 1. /api/studio/plan/save blocks escaping director_plan_path, timeline_path, & sources
+    r1 = client.post(
+        "/api/studio/plan/save",
+        json={
+            "timeline_path": str(tl_path),
+            "director_plan_path": str(outside_plan),
+            "plan": plan_payload,
+        },
+    )
+    assert r1.status_code == 400
+    assert not outside_plan.exists()
+
+    r2 = client.post(
+        "/api/studio/plan/save",
+        json={"timeline_path": str(outside_tl), "timeline_selected": {"c1": False}},
+    )
+    assert r2.status_code == 400
+    assert not outside_tl.exists()
+
+    r3 = client.post(
+        "/api/studio/plan/save",
+        json={
+            "timeline_path": str(tl_path),
+            "source_timeline_paths": [str(tl_path), str(outside_tl)],
+            "timeline_selected": {"m2_c1": False},
+        },
+    )
+    assert r3.status_code == 400
+
+    # 2. /api/timeline/save blocks escaping output_path
+    r4 = client.post(
+        "/api/timeline/save",
+        json={
+            "demo_path": str(demo_file),
+            "player_steamid": fxci_sid,
+            "clips": loaded["clips"][:1],
+            "output_path": str(outside_tl),
+        },
+    )
+    assert r4.status_code == 400
+    assert not outside_tl.exists()
+
+    # 3. /api/jobs/produce blocks escaping output_mp4, director_plan_path, timeline_paths
+    r5 = client.post(
+        "/api/jobs/produce",
+        json={
+            "director_plan_path": str(plan_path),
+            "output_mp4": str(outside_mp4),
+            "dry_run": True,
+        },
+    )
+    assert r5.status_code == 400
+
+    r6 = client.post(
+        "/api/jobs/produce",
+        json={"director_plan_path": str(outside_plan), "dry_run": True},
+    )
+    assert r6.status_code == 400
+
+    r7 = client.post(
+        "/api/jobs/produce",
+        json={"timeline_paths": [str(outside_tl)], "dry_run": True},
+    )
+    assert r7.status_code == 400
+
+    # 4. /api/jobs/run blocks escaping output_mp4
+    r8 = client.post(
+        "/api/jobs/run",
+        json={
+            "demo_path": str(demo_file),
+            "player_steamid": fxci_sid,
+            "clips": loaded["clips"][:1],
+            "dry_run": True,
+            "output_mp4": str(outside_mp4),
+        },
+    )
+    assert r8.status_code == 400
+
+    # 5. /api/jobs/record and /api/jobs/direct block escaping timeline_paths without modifying files
+    outside_existing_tl = outside_dir / "existing_timeline.json"
+    original_tl_text = tl_path.read_text(encoding="utf-8")
+    outside_existing_tl.write_text(original_tl_text, encoding="utf-8")
+
+    r_rec = client.post(
+        "/api/jobs/record",
+        json={"timeline_paths": [str(outside_existing_tl)], "dry_run": True},
+    )
+    assert r_rec.status_code == 400
+    assert outside_existing_tl.read_text(encoding="utf-8") == original_tl_text
+
+    r_dir = client.post(
+        "/api/jobs/direct",
+        json={"timeline_paths": [str(outside_existing_tl)], "provider": "rule"},
+    )
+    assert r_dir.status_code == 400
+    assert outside_existing_tl.read_text(encoding="utf-8") == original_tl_text
+
+    # 6. /api/styles/use rejects invalid names and arbitrary JSON file paths
+    for bad_style in (str(outside_style), "../../evil.json", "_leading_underscore", "bad/name"):
+        rs = client.post("/api/styles/use", json={"style_name": bad_style})
+        assert rs.status_code == 400, (bad_style, rs.status_code, rs.text)
+
+
+def test_atomic_bz2_decompression_and_concurrent_cache_and_thumbs(tmp_path: Path) -> None:
+    import bz2
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    import pytest
+
+    ws_root = tmp_path / "work"
+    _seed_studio_project(ws_root)
+
+    # 1. Corrupt/truncated .dem.bz2 raises and leaves zero partial .dem or .tmp on disk
+    valid_bz2_bytes = bz2.compress(b"HL2DEMO" * 50)
+    corrupt_bz2 = tmp_path / "broken.dem.bz2"
+    corrupt_bz2.write_bytes(valid_bz2_bytes[:12])
+    empty_bz2 = tmp_path / "empty.dem.bz2"
+    empty_bz2.write_bytes(b"")
+
+    cfg = CutcutConfig(workspace_dir=str(ws_root))
+    svc_corrupt = MatchTimelineService(cfg, parser_fn=lambda p: build_sample_match())
+    with pytest.raises((EOFError, OSError)):
+        svc_corrupt.get_match(corrupt_bz2)
+    assert not (tmp_path / "broken.dem").exists()
+    assert not list(tmp_path.glob("*.tmp"))
+
+    with pytest.raises((EOFError, OSError)):
+        svc_corrupt.get_match(empty_bz2)
+    assert not (tmp_path / "empty.dem").exists()
+    assert not list(tmp_path.glob("*.tmp"))
+
+    # 2. 8-thread concurrent get_match on valid .dem.bz2 parses once and resolves thumbnails safely
+    good_bz2 = tmp_path / "concurrent.dem.bz2"
+    good_bz2.write_bytes(valid_bz2_bytes)
+
+    parse_count = 0
+    parse_lock = threading.Lock()
+
+    def slow_parser(path: str | Path):
+        nonlocal parse_count
+        time.sleep(0.03)
+        with parse_lock:
+            parse_count += 1
+        m = build_sample_match()
+        m.demo_path = str(path)
+        return m
+
+    svc = MatchTimelineService(cfg, parser_fn=slow_parser)
+    client = TestClient(create_app(cfg, service=svc))
+
+    def _worker(_: int) -> tuple[str, Path | None]:
+        m = svc.get_match(good_bz2)
+        thumb = svc.resolve_clip_thumbnail("compilation_2matches", "m01_r05_fxci_3k")
+        return m.map_name, thumb
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_worker, range(8)))
+
+    assert all(map_name == "de_mirage" for map_name, _ in results)
+    assert all(th is not None and th.exists() and th.stat().st_size > 0 for _, th in results)
+    assert parse_count == 1
+    assert not list((ws_root / "compilation_2matches" / ".thumb_cache").glob("*.tmp*"))
+
+    # Cache-Control header present on /api/studio/thumb
+    thumb_resp = client.get(
+        "/api/studio/thumb?project=compilation_2matches&clip_id=m01_r05_fxci_3k"
+    )
+    assert thumb_resp.status_code == 200
+    assert thumb_resp.headers.get("cache-control") == "public, max-age=3600"
+
+
+def test_contact_sheet_thumb_skips_deselected_clips_and_handles_ffmpeg_timeout(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import subprocess
+
+    from cutcut.director.audio import (
+        CONTACT_SHEET_LABEL_HEIGHT,
+        CONTACT_SHEET_PAD,
+        CONTACT_SHEET_THUMB_HEIGHT,
+        CONTACT_SHEET_THUMB_WIDTH,
+    )
+
+    ws_root = tmp_path / "work"
+    proj_dir = ws_root / "deselected_first"
+    proj_dir.mkdir(parents=True)
+
+    rec1 = tmp_path / "clip1.mp4"
+    rec2 = tmp_path / "clip2.mp4"
+    rec1.write_bytes(b"mp4-1")
+    rec2.write_bytes(b"mp4-2")
+
+    tl = TimelinePlan(
+        game="cs2",
+        demo_path="deselected_first.dem",
+        map_name="de_mirage",
+        tickrate=64.0,
+        target_players=["Fxci"],
+        clips=[
+            HighlightClip(
+                clip_id="c0_unselected",
+                round_num=1,
+                player_steamid="1",
+                player_name="Fxci",
+                start_tick=64,
+                end_tick=384,
+                duration_sec=5.0,
+                round_kill_count=3,
+                clip_kill_count=3,
+                selected=False,
+                recorded_path=str(rec1),
+            ),
+            HighlightClip(
+                clip_id="c1_selected",
+                round_num=2,
+                player_steamid="1",
+                player_name="Fxci",
+                start_tick=640,
+                end_tick=960,
+                duration_sec=5.0,
+                round_kill_count=3,
+                clip_kill_count=3,
+                selected=True,
+                recorded_path=str(rec2),
+            ),
+        ],
+    )
+    tl.save_json(proj_dir / "timeline.json")
+
+    # Contact sheet has 2 rows: row 0 = green (the only selected clip c1_selected), row 1 = red
+    col_step = CONTACT_SHEET_THUMB_WIDTH + CONTACT_SHEET_PAD
+    row_step = CONTACT_SHEET_THUMB_HEIGHT + CONTACT_SHEET_LABEL_HEIGHT + CONTACT_SHEET_PAD
+    sheet_w = 3 * CONTACT_SHEET_THUMB_WIDTH + 4 * CONTACT_SHEET_PAD
+    sheet_h = 2 * row_step + CONTACT_SHEET_PAD
+    sheet = Image.new("RGB", (sheet_w, sheet_h), color=(14, 18, 26))
+    thumb_size = (CONTACT_SHEET_THUMB_WIDTH, CONTACT_SHEET_THUMB_HEIGHT)
+    for col in range(3):
+        x0 = CONTACT_SHEET_PAD + col * col_step
+        y0 = CONTACT_SHEET_PAD + 0 * row_step + CONTACT_SHEET_LABEL_HEIGHT
+        y1 = CONTACT_SHEET_PAD + 1 * row_step + CONTACT_SHEET_LABEL_HEIGHT
+        sheet.paste(Image.new("RGB", thumb_size, (20, 210, 40)), (x0, y0))
+        sheet.paste(Image.new("RGB", thumb_size, (220, 30, 30)), (x0, y1))
+    sheet.save(proj_dir / "director_contact_sheet.jpg", format="JPEG", quality=95)
+
+    cfg = CutcutConfig(workspace_dir=str(ws_root))
+    svc = MatchTimelineService(cfg)
+
+    thumb = svc.resolve_clip_thumbnail("deselected_first", "c1_selected")
+    assert thumb is not None and thumb.exists()
+    with Image.open(thumb) as img:
+        r, g, b = img.getpixel((160, 90))
+        assert g > 150 and r < 80 and b < 80, f"Expected green row 0, got {(r, g, b)}"
+
+    # Tier-2 TimeoutExpired on deselected clip (not on contact sheet) returns None and cleans tmp
+    import cutcut.web.service as svc_mod
+
+    monkeypatch.setattr(svc_mod.shutil, "which", lambda _: "ffmpeg")
+
+    def _timeout_run(cmd, **kwargs):
+        Path(cmd[-1]).write_bytes(b"partial")
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+
+    monkeypatch.setattr(svc_mod.subprocess, "run", _timeout_run)
+    assert svc.resolve_clip_thumbnail("deselected_first", "c0_unselected") is None
+    assert not list((proj_dir / ".thumb_cache").glob("*.tmp*"))
+
+
+def test_recording_mutex_cancel_registration_pruning_and_both_primary_path(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import threading
+
+    from cutcut.web.jobs import PipelineJobManager
+
+    monkeypatch.chdir(tmp_path)
+    ws_root = tmp_path / "work"
+    out_root = tmp_path / "output"
+    tl_path, plan_path = _seed_studio_project(ws_root)
+
+    started_ev = threading.Event()
+    release_ev = threading.Event()
+
+    class BlockingRecorder:
+        def record_plan(self, plan, raw_dir, *, dry_run=False, force=False, on_clip_saved=None):
+            if not dry_run:
+                started_ev.set()
+                release_ev.wait(timeout=5.0)
+            for idx, clip in enumerate(plan.selected_clips, start=1):
+                clip.recorded_path = str(Path(raw_dir) / f"clip{idx:02d}.mp4")
+            return plan
+
+    demo_file = tmp_path / "mutex.dem"
+    demo_file.write_bytes(b"HL2DEMO")
+
+    def fake_parser(path: str | Path):
+        m = build_sample_match()
+        m.demo_path = str(path)
+        return m
+
+    cfg = CutcutConfig(workspace_dir=str(ws_root), output_dir=str(out_root))
+    svc = MatchTimelineService(cfg, parser_fn=fake_parser)
+    jm = PipelineJobManager(
+        cfg,
+        svc,
+        recorder_factory=lambda _cfg, _cb: BlockingRecorder(),
+    )
+    client = TestClient(create_app(cfg, service=svc, job_manager=jm))
+
+    # 1. Non-dry-run record acquires mutex -> concurrent non-dry-run record returns HTTP 409
+    r_first = client.post(
+        "/api/jobs/record",
+        json={"timeline_paths": [str(tl_path)], "dry_run": False},
+    )
+    assert r_first.status_code == 200
+    assert started_ev.wait(timeout=3.0)
+
+    r_conflict = client.post(
+        "/api/jobs/record",
+        json={"timeline_paths": [str(tl_path)], "dry_run": False},
+    )
+    assert r_conflict.status_code == 409
+
+    # Dry-run record does NOT conflict with hardware recording
+    r_dry = client.post(
+        "/api/jobs/record",
+        json={"timeline_paths": [str(tl_path)], "dry_run": True},
+    )
+    assert r_dry.status_code == 200
+    assert _wait_job(client, r_dry.json()["job_id"])["status"] == "completed"
+
+    release_ev.set()
+    assert _wait_job(client, r_first.json()["job_id"])["status"] == "completed"
+
+    # 2. start_job() registers _cancel_events[job_id] and get_job_if_changed tracks versions
+    loaded = client.post(
+        "/api/load-demo",
+        json={"demo_path": str(demo_file), "player": "Fxci", "use_saved_timeline": False},
+    ).json()
+    fxci_sid = loaded["selected_player"]["steamid"]
+    run_job = jm.start_job(
+        demo_path=str(demo_file),
+        player_steamid=fxci_sid,
+        clips=[HighlightClip.model_validate(c) for c in loaded["clips"][:1]],
+        dry_run=True,
+    )
+    assert run_job.job_id in jm._cancel_events
+    run_st = _wait_job(client, run_job.job_id)
+    assert run_st["status"] == "completed", run_st
+
+    snap1, ver1, exists1 = jm.get_job_if_changed(run_job.job_id, -1)
+    assert exists1 is True and snap1 is not None and ver1 >= 1
+    snap2, ver2, exists2 = jm.get_job_if_changed(run_job.job_id, ver1)
+    assert exists2 is True and snap2 is None and ver2 == ver1
+
+    # 3. Bounded job store prunes oldest finished jobs (>50) while keeping running jobs
+    for i in range(55):
+        jid = f"done_{i:02d}"
+        jm._jobs[jid] = run_job.model_copy(update={"job_id": jid, "status": "completed"})
+        jm._cancel_events[jid] = threading.Event()
+        jm._versions[jid] = 1
+    jm._jobs["still_running"] = run_job.model_copy(
+        update={"job_id": "still_running", "status": "running"}
+    )
+    jm._cancel_events["still_running"] = threading.Event()
+    jm._versions["still_running"] = 1
+    with jm._lock:
+        jm._prune_finished_jobs_locked()
+    assert len(jm._jobs) <= 50
+    assert "still_running" in jm._jobs
+    assert "done_00" not in jm._jobs and "done_00" not in jm._cancel_events
+
+    # 4. aspect_ratio == "both" preserves primary 16:9 path in saved director_plan.json
+    prod_both = client.post(
+        "/api/jobs/produce",
+        json={
+            "director_plan_path": str(plan_path),
+            "aspect_ratio": "both",
+            "snap_beats": False,
+            "bgm_shift_sec": 0.0,
+            "dry_run": True,
+        },
+    )
+    assert prod_both.status_code == 200, prod_both.text
+    st_both = _wait_job(client, prod_both.json()["job_id"])
+    assert st_both["status"] == "completed", st_both
+    saved_after = DirectorPlan.load_json(plan_path)
+    assert saved_after.final_output_path is not None
+    assert saved_after.final_output_path.endswith("_fragmovie.mp4")
+    assert not saved_after.final_output_path.endswith("_9x16.mp4")
+
+
+def test_beat_preview_uses_real_audio_beats_with_offline_fallback(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import cutcut.web.app as app_mod
+    from cutcut.director.models import AudioAnalysis
+
+    ws_root = tmp_path / "work"
+    _, plan_path = _seed_studio_project(ws_root)
+    bgm_file = tmp_path / "real_bgm.mp3"
+    bgm_file.write_bytes(b"ID3")
+
+    plan = DirectorPlan.load_json(plan_path)
+    plan.bgm_path = str(bgm_file)
+    # Clear target_beat_sec so snapping only succeeds if real analyze_audio beats are used
+    for c in plan.clips:
+        c.target_beat_sec = None
+
+    analyze_calls: list[Path] = []
+
+    def fake_analyze(audio_path: str | Path, *, ffmpeg_path: str = "ffmpeg", **_kwargs):
+        analyze_calls.append(Path(audio_path))
+        return AudioAnalysis(
+            audio_path=str(audio_path),
+            duration_sec=120.0,
+            bpm=120.0,
+            beats_sec=[81.9, 82.12, 85.85, 86.15],
+            strong_beats_sec=[82.12, 86.15],
+        )
+
+    monkeypatch.setattr(app_mod, "analyze_audio", fake_analyze)
+
+    cfg = CutcutConfig(workspace_dir=str(ws_root))
+    client = TestClient(create_app(cfg))
+
+    resp = client.post(
+        "/api/studio/beat-preview",
+        json={"plan": plan.model_dump(), "bgm_shift_sec": 0.0, "snap_beats": True, "fps": 60},
+    )
+    assert resp.status_code == 200, resp.text
+    assert analyze_calls == [bgm_file]
+    rows = resp.json()
+    assert rows[0]["target_beat_sec"] == 82.12
+    assert rows[0]["applied_shift_sec"] != 0.0
+
+    # Offline fallback when analyze_audio fails (e.g. FFmpeg absent)
+    def broken_analyze(*_args, **_kwargs):
+        raise RuntimeError("ffmpeg missing")
+
+    monkeypatch.setattr(app_mod, "analyze_audio", broken_analyze)
+    plan_with_targets = DirectorPlan.load_json(plan_path)
+    plan_with_targets.bgm_path = str(bgm_file)
+    fallback = client.post(
+        "/api/studio/beat-preview",
+        json={
+            "plan": plan_with_targets.model_dump(),
+            "bgm_shift_sec": 0.05,
+            "snap_beats": True,
+            "fps": 60,
+        },
+    )
+    assert fallback.status_code == 200, fallback.text
+    fb_rows = fallback.json()
+    assert len(fb_rows) == 2
+    assert fb_rows[0]["target_beat_sec"] == 82.0
+
+
+def test_produce_inherits_config_defaults_and_doctor_checks_csgo_dir(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import cutcut.web.jobs as jobs_mod
+
+    monkeypatch.chdir(tmp_path)
+    ws_root = tmp_path / "work"
+    out_root = tmp_path / "output"
+    tl_path, _ = _seed_studio_project(ws_root)
+    tl_seed = TimelinePlan.load_json(tl_path)
+    for idx, clip in enumerate(tl_seed.clips, start=1):
+        clip.recorded_path = str(tmp_path / "video" / f"clip{idx:02d}.mp4")
+    tl_seed.save_json(tl_path)
+
+    cs2_exe = tmp_path / "cs2.exe"
+    cs2_exe.write_bytes(b"MZ")
+    missing_csgo = tmp_path / "missing_csgo"
+
+    cfg = CutcutConfig(workspace_dir=str(ws_root), output_dir=str(out_root))
+    cfg.render.encoder = "libx264"
+    cfg.render.aspect_ratio = "9:16"
+    cfg.render.vertical_layout = "crop"
+    cfg.cs2.exe_path = str(cs2_exe)
+    cfg.cs2.csgo_dir = str(missing_csgo)
+    cfg.director.local_base_url = "http://127.0.0.1:1"
+
+    captured_encoders: list[str] = []
+    captured_aspects: list[tuple[str, str]] = []
+    real_composer = jobs_mod.FFmpegComposer
+
+    class SpyComposer(real_composer):
+        def compose(self, plan, output_mp4, **kwargs):
+            captured_encoders.append(self.config.encoder)
+            captured_aspects.append(
+                (str(kwargs.get("aspect_ratio")), str(kwargs.get("vertical_layout")))
+            )
+            return super().compose(plan, output_mp4, **kwargs)
+
+    monkeypatch.setattr(jobs_mod, "FFmpegComposer", SpyComposer)
+
+    client = TestClient(create_app(cfg))
+
+    # Omitting encoder/aspect_ratio/vertical_layout inherits cfg.render.* instead of h264_nvenc
+    resp = client.post(
+        "/api/jobs/produce",
+        json={"timeline_paths": [str(tl_path)], "dry_run": True},
+    )
+    assert resp.status_code == 200, resp.text
+    st = _wait_job(client, resp.json()["job_id"])
+    assert st["status"] == "completed", st
+    assert captured_encoders == ["libx264"]
+    assert captured_aspects == [("9:16", "crop")]
+
+    # Doctor flags missing csgo_dir even when cs2.exe exists
+    doc_missing = client.get("/api/doctor").json()
+    cs2_item = next(it for it in doc_missing["items"] if it["key"] == "cs2")
+    assert cs2_item["status"] == "warn"
+    assert str(missing_csgo) in cs2_item["detail"]
+
+    # Creating csgo_dir turns CS2 diagnostic status to ok
+    missing_csgo.mkdir()
+    doc_ready = client.get("/api/doctor").json()
+    cs2_ready = next(it for it in doc_ready["items"] if it["key"] == "cs2")
+    assert cs2_ready["status"] == "ok"

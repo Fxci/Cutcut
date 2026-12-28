@@ -29,7 +29,13 @@ from cutcut.models import HighlightClip, TimelinePlan, merge_timeline_plans
 from cutcut.recorder import create_recorder
 from cutcut.recorder.base import RecorderBackend
 from cutcut.web.schemas import JobStatusResponse
-from cutcut.web.service import MatchTimelineService
+from cutcut.web.service import MatchTimelineService, require_within_roots
+
+_MAX_STORED_JOBS = 50
+
+
+class JobConflictError(RuntimeError):
+    """Raised when a hardware-exclusive recording job is already active."""
 
 _QUALITY_PRESETS: dict[str, tuple[int, int, int, int, str]] = {
     # preset: (width, height, nvenc_cq, x264_crf, audio_bitrate)
@@ -74,11 +80,28 @@ class PipelineJobManager:
         self._lock = threading.Lock()
         self._jobs: dict[str, JobStatusResponse] = {}
         self._cancel_events: dict[str, threading.Event] = {}
+        self._versions: dict[str, int] = {}
+        self._recording_jobs: set[str] = set()
 
     def get_job(self, job_id: str) -> JobStatusResponse | None:
         with self._lock:
             job = self._jobs.get(job_id)
             return job.model_copy(deep=True) if job is not None else None
+
+    def get_job_if_changed(
+        self,
+        job_id: str,
+        last_version: int,
+    ) -> tuple[JobStatusResponse | None, int, bool]:
+        """Return `(status_or_none, version, exists)` without copying when unchanged."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None, last_version, False
+            version = self._versions.get(job_id, 0)
+            if version == last_version:
+                return None, version, True
+            return job.model_copy(deep=True), version, True
 
     def cancel_job(self, job_id: str) -> JobStatusResponse | None:
         with self._lock:
@@ -90,7 +113,20 @@ class PipelineJobManager:
                 ev.set()
                 job.stage = "正在手动终止进程..."
                 job.logs.append("用户已触发手动终止进程，正在结束子进程树...")
+                self._versions[job_id] = self._versions.get(job_id, 0) + 1
             return job.model_copy(deep=True)
+
+    def _prune_finished_jobs_locked(self) -> None:
+        if len(self._jobs) <= _MAX_STORED_JOBS:
+            return
+        for jid in list(self._jobs.keys()):
+            if len(self._jobs) <= _MAX_STORED_JOBS:
+                break
+            if self._jobs[jid].status in ("completed", "failed"):
+                self._jobs.pop(jid, None)
+                self._cancel_events.pop(jid, None)
+                self._versions.pop(jid, None)
+                self._recording_jobs.discard(jid)
 
     def _update(
         self,
@@ -113,6 +149,8 @@ class PipelineJobManager:
             job = self._jobs[job_id]
             if status is not None:
                 job.status = status  # type: ignore[assignment]
+                if status in ("completed", "failed"):
+                    self._recording_jobs.discard(job_id)
             if stage is not None:
                 job.stage = stage
             if progress is not None:
@@ -137,8 +175,15 @@ class PipelineJobManager:
                 job.latest_output = latest_output
             if error is not None:
                 job.error = error
+            self._versions[job_id] = self._versions.get(job_id, 0) + 1
 
-    def _spawn(self, label: str, target: Callable[..., None], *args: Any) -> JobStatusResponse:
+    def _spawn(
+        self,
+        label: str,
+        target: Callable[..., None],
+        *args: Any,
+        exclusive_recording: bool = False,
+    ) -> JobStatusResponse:
         job_id = uuid.uuid4().hex[:10]
         initial = JobStatusResponse(
             job_id=job_id,
@@ -148,8 +193,26 @@ class PipelineJobManager:
             logs=[f"已创建{label}任务 ({job_id})"],
         )
         with self._lock:
+            if exclusive_recording:
+                active_rec = next(
+                    (
+                        jid
+                        for jid in self._recording_jobs
+                        if (j := self._jobs.get(jid)) is not None
+                        and j.status in ("queued", "running")
+                    ),
+                    None,
+                )
+                if active_rec is not None:
+                    raise JobConflictError(
+                        f"已有录制任务 ({active_rec}) 正在占用 CS2/录屏设备，"
+                        "请等待完成或手动终止后再启动新录制。"
+                    )
+                self._recording_jobs.add(job_id)
             self._jobs[job_id] = initial
             self._cancel_events[job_id] = threading.Event()
+            self._versions[job_id] = 1
+            self._prune_finished_jobs_locked()
         worker = threading.Thread(target=target, args=(job_id, *args), daemon=True)
         worker.start()
         return initial.model_copy(deep=True)
@@ -163,24 +226,27 @@ class PipelineJobManager:
         dry_run: bool = False,
         output_mp4: str | None = None,
     ) -> JobStatusResponse:
-        job_id = uuid.uuid4().hex[:10]
-        initial = JobStatusResponse(
-            job_id=job_id,
-            status="queued",
-            stage="准备任务",
-            progress=0.0,
-            logs=[f"已创建{'离线演练' if dry_run else '录制与导出'}任务 ({job_id})"],
+        validated_output = (
+            str(
+                require_within_roots(
+                    Path(output_mp4),
+                    (Path(self.config.output_dir), Path(self.config.workspace_dir)),
+                    label="output_mp4",
+                )
+            )
+            if output_mp4
+            else None
         )
-        with self._lock:
-            self._jobs[job_id] = initial
-
-        worker = threading.Thread(
-            target=self._run_worker,
-            args=(job_id, demo_path, player_steamid, clips, dry_run, output_mp4),
-            daemon=True,
+        return self._spawn(
+            "离线演练" if dry_run else "录制与导出",
+            self._run_worker,
+            demo_path,
+            player_steamid,
+            clips,
+            dry_run,
+            validated_output,
+            exclusive_recording=not dry_run,
         )
-        worker.start()
-        return initial.model_copy(deep=True)
 
     def _run_worker(
         self,
@@ -374,6 +440,11 @@ class PipelineJobManager:
         force: bool = False,
         dry_run: bool = False,
     ) -> JobStatusResponse:
+        work_and_out = (Path(self.config.workspace_dir), Path(self.config.output_dir))
+        validated_timelines = [
+            str(require_within_roots(Path(tl), work_and_out, label="timeline_paths"))
+            for tl in timeline_paths
+        ]
         rec_title = (
             "CS2+OBS 自动录制"
             if self.config.recorder.backend == "obs"
@@ -382,10 +453,11 @@ class PipelineJobManager:
         return self._spawn(
             "离线演练录制" if dry_run else rec_title,
             self._run_record_worker,
-            timeline_paths,
+            validated_timelines,
             quit_after_record,
             force,
             dry_run,
+            exclusive_recording=not dry_run,
         )
 
     def _run_record_worker(
@@ -578,22 +650,33 @@ class PipelineJobManager:
         *,
         timeline_paths: list[str],
         bgm_path: str | None = None,
-        style_ref: str = "native",
-        provider: str = "local",
-        mode: str = "deep",
-        timeout_sec: int = 600,
+        style_ref: str | None = None,
+        provider: str | None = None,
+        mode: str | None = None,
+        timeout_sec: int | None = None,
         output_subdir: str | None = None,
     ) -> JobStatusResponse:
         clean_subdir = normalize_output_subdir(output_subdir)
+        work_and_out = (Path(self.config.workspace_dir), Path(self.config.output_dir))
+        validated_timelines = [
+            str(require_within_roots(Path(tl), work_and_out, label="timeline_paths"))
+            for tl in timeline_paths
+        ]
+        eff_style_ref = style_ref or self.config.director.default_style
+        eff_provider = provider or self.config.director.provider
+        eff_mode = mode or self.config.director.mode
+        eff_timeout_sec = (
+            timeout_sec if timeout_sec is not None else self.config.director.timeout_sec
+        )
         return self._spawn(
-            f"AI 导演编排 ({provider}/{mode})",
+            f"AI 导演编排 ({eff_provider}/{eff_mode})",
             self._run_direct_worker,
-            timeline_paths,
+            validated_timelines,
             bgm_path,
-            style_ref,
-            provider,
-            mode,
-            timeout_sec,
+            eff_style_ref,
+            eff_provider,
+            eff_mode,
+            eff_timeout_sec,
             clean_subdir,
         )
 
@@ -704,9 +787,9 @@ class PipelineJobManager:
         director_plan_path: str | None = None,
         timeline_paths: list[str] | None = None,
         quality_preset: str = "share",
-        encoder: str = "h264_nvenc",
-        aspect_ratio: str = "16:9",
-        vertical_layout: str = "blur_pad",
+        encoder: str | None = None,
+        aspect_ratio: str | None = None,
+        vertical_layout: str | None = None,
         snap_beats: bool = True,
         bgm_shift_sec: float = 0.0,
         beat_debug: bool = False,
@@ -715,23 +798,47 @@ class PipelineJobManager:
         output_subdir: str | None = None,
     ) -> JobStatusResponse:
         clean_subdir = normalize_output_subdir(output_subdir)
-        resolve_aspect_targets(aspect_ratio)
-        if vertical_layout not in ("blur_pad", "crop"):
-            raise ValueError(f"无效的竖屏构图模式: {vertical_layout}")
+        eff_encoder = encoder or self.config.render.encoder
+        eff_aspect_ratio = aspect_ratio or self.config.render.aspect_ratio
+        eff_vertical_layout = vertical_layout or self.config.render.vertical_layout
+        resolve_aspect_targets(eff_aspect_ratio)
+        if eff_vertical_layout not in ("blur_pad", "crop"):
+            raise ValueError(f"无效的竖屏构图模式: {eff_vertical_layout}")
+
+        out_and_work = (Path(self.config.output_dir), Path(self.config.workspace_dir))
+        work_and_out = (Path(self.config.workspace_dir), Path(self.config.output_dir))
+        validated_plan = (
+            str(
+                require_within_roots(
+                    Path(director_plan_path), out_and_work, label="director_plan_path"
+                )
+            )
+            if director_plan_path
+            else None
+        )
+        validated_output = (
+            str(require_within_roots(Path(output_mp4), out_and_work, label="output_mp4"))
+            if output_mp4
+            else None
+        )
+        validated_timelines = [
+            str(require_within_roots(Path(tl), work_and_out, label="timeline_paths"))
+            for tl in (timeline_paths or [])
+        ]
         return self._spawn(
             "演练导出" if dry_run else ("节拍核验渲染" if beat_debug else "压制导出"),
             self._run_produce_worker,
-            director_plan_path,
-            timeline_paths or [],
+            validated_plan,
+            validated_timelines,
             quality_preset,
-            encoder,
-            aspect_ratio,
-            vertical_layout,
+            eff_encoder,
+            eff_aspect_ratio,
+            eff_vertical_layout,
             snap_beats,
             bgm_shift_sec,
             beat_debug,
             dry_run,
-            output_mp4,
+            validated_output,
             clean_subdir,
         )
 
@@ -965,6 +1072,9 @@ class PipelineJobManager:
                 out_files.append(out_file)
                 all_cmds.extend(cmds)
 
+            if out_files:
+                # Preserve the primary 16:9 deliverable path when rendering dual aspect ("both").
+                plan.final_output_path = str(out_files[0])
             if not beat_debug and bgm_shift_sec == 0.0:
                 plan.save_json(plan_path)
             out_strs = [str(p.resolve()) for p in out_files]
