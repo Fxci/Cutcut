@@ -510,12 +510,16 @@ def test_ffmpeg_bootstrap_download_extract_fallback_and_cancel(
     assert len(retry_prompts) == 1 and "network reset" in retry_prompts[0]
 
 
-def test_win32_progress_dialog_smoke(tmp_path: Path) -> None:
+def test_win32_progress_dialog_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import ctypes.wintypes as wintypes
     import sys
     import time
 
     if sys.platform != "win32":
         pytest.skip("Win32 progress dialog only runs on Windows")
+
+    # Simulate Python <= 3.13 where ctypes.wintypes lacks HCURSOR
+    monkeypatch.delattr(wintypes, "HCURSOR", raising=False)
 
     from cutcut.composer.ffmpeg_bootstrap import _run_with_win32_progress_dialog
     from cutcut.web.desktop import resolve_icon_path

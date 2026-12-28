@@ -505,7 +505,8 @@ def _run_with_win32_progress_dialog(
     lresult_t = ctypes.c_ssize_t
     wparam_t = ctypes.c_size_t
     lparam_t = ctypes.c_ssize_t
-    wndproc_t = ctypes.WINFUNCTYPE(lresult_t, wintypes.HWND, wintypes.UINT, wparam_t, lparam_t)
+    handle_t = ctypes.c_void_p  # HCURSOR is absent from ctypes.wintypes on Python <= 3.13
+    wndproc_t = ctypes.WINFUNCTYPE(lresult_t, handle_t, wintypes.UINT, wparam_t, lparam_t)
 
     class _INITCOMMONCONTROLSEX(ctypes.Structure):
         _fields_ = [("dwSize", wintypes.DWORD), ("dwICC", wintypes.DWORD)]
@@ -517,23 +518,23 @@ def _run_with_win32_progress_dialog(
             ("lpfnWndProc", wndproc_t),
             ("cbClsExtra", ctypes.c_int),
             ("cbWndExtra", ctypes.c_int),
-            ("hInstance", wintypes.HINSTANCE),
-            ("hIcon", wintypes.HICON),
-            ("hCursor", wintypes.HCURSOR),
-            ("hbrBackground", wintypes.HBRUSH),
+            ("hInstance", handle_t),
+            ("hIcon", handle_t),
+            ("hCursor", handle_t),
+            ("hbrBackground", handle_t),
             ("lpszMenuName", wintypes.LPCWSTR),
             ("lpszClassName", wintypes.LPCWSTR),
-            ("hIconSm", wintypes.HICON),
+            ("hIconSm", handle_t),
         ]
 
     # Explicit 64-bit safe prototypes
     kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
-    kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
+    kernel32.GetModuleHandleW.restype = handle_t
     comctl32.InitCommonControlsEx.argtypes = [ctypes.POINTER(_INITCOMMONCONTROLSEX)]
     comctl32.InitCommonControlsEx.restype = wintypes.BOOL
     user32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
     user32.RegisterClassExW.restype = wintypes.ATOM
-    user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+    user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, handle_t]
     user32.UnregisterClassW.restype = wintypes.BOOL
     user32.CreateWindowExW.argtypes = [
         wintypes.DWORD,
@@ -544,31 +545,31 @@ def _run_with_win32_progress_dialog(
         ctypes.c_int,
         ctypes.c_int,
         ctypes.c_int,
-        wintypes.HWND,
-        wintypes.HMENU,
-        wintypes.HINSTANCE,
+        handle_t,
+        handle_t,
+        handle_t,
         wintypes.LPVOID,
     ]
-    user32.CreateWindowExW.restype = wintypes.HWND
-    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wparam_t, lparam_t]
+    user32.CreateWindowExW.restype = handle_t
+    user32.DefWindowProcW.argtypes = [handle_t, wintypes.UINT, wparam_t, lparam_t]
     user32.DefWindowProcW.restype = lresult_t
-    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wparam_t, lparam_t]
+    user32.SendMessageW.argtypes = [handle_t, wintypes.UINT, wparam_t, lparam_t]
     user32.SendMessageW.restype = lresult_t
-    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wparam_t, lparam_t]
+    user32.PostMessageW.argtypes = [handle_t, wintypes.UINT, wparam_t, lparam_t]
     user32.PostMessageW.restype = wintypes.BOOL
-    user32.SetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
+    user32.SetWindowTextW.argtypes = [handle_t, wintypes.LPCWSTR]
     user32.SetWindowTextW.restype = wintypes.BOOL
-    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.argtypes = [handle_t, ctypes.c_int]
     user32.ShowWindow.restype = wintypes.BOOL
-    user32.UpdateWindow.argtypes = [wintypes.HWND]
+    user32.UpdateWindow.argtypes = [handle_t]
     user32.UpdateWindow.restype = wintypes.BOOL
-    user32.DestroyWindow.argtypes = [wintypes.HWND]
+    user32.DestroyWindow.argtypes = [handle_t]
     user32.DestroyWindow.restype = wintypes.BOOL
-    user32.EnableWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
+    user32.EnableWindow.argtypes = [handle_t, wintypes.BOOL]
     user32.EnableWindow.restype = wintypes.BOOL
     user32.GetMessageW.argtypes = [
         ctypes.POINTER(wintypes.MSG),
-        wintypes.HWND,
+        handle_t,
         wintypes.UINT,
         wintypes.UINT,
     ]
@@ -582,27 +583,27 @@ def _run_with_win32_progress_dialog(
     user32.GetSystemMetrics.argtypes = [ctypes.c_int]
     user32.GetSystemMetrics.restype = ctypes.c_int
     user32.GetSysColorBrush.argtypes = [ctypes.c_int]
-    user32.GetSysColorBrush.restype = wintypes.HBRUSH
-    user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
-    user32.LoadCursorW.restype = wintypes.HCURSOR
+    user32.GetSysColorBrush.restype = handle_t
+    user32.LoadCursorW.argtypes = [handle_t, ctypes.c_void_p]
+    user32.LoadCursorW.restype = handle_t
     user32.LoadImageW.argtypes = [
-        wintypes.HINSTANCE,
+        handle_t,
         wintypes.LPCWSTR,
         wintypes.UINT,
         ctypes.c_int,
         ctypes.c_int,
         wintypes.UINT,
     ]
-    user32.LoadImageW.restype = ctypes.c_void_p
-    user32.DestroyIcon.argtypes = [wintypes.HICON]
+    user32.LoadImageW.restype = handle_t
+    user32.DestroyIcon.argtypes = [handle_t]
     user32.DestroyIcon.restype = wintypes.BOOL
-    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongW.argtypes = [handle_t, ctypes.c_int]
     user32.GetWindowLongW.restype = ctypes.c_long
-    user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+    user32.SetWindowLongW.argtypes = [handle_t, ctypes.c_int, ctypes.c_long]
     user32.SetWindowLongW.restype = ctypes.c_long
-    user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+    user32.SetTimer.argtypes = [handle_t, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
     user32.SetTimer.restype = ctypes.c_size_t
-    user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
+    user32.KillTimer.argtypes = [handle_t, ctypes.c_size_t]
     user32.KillTimer.restype = wintypes.BOOL
     gdi32.CreateFontW.argtypes = [
         ctypes.c_int,
@@ -620,10 +621,10 @@ def _run_with_win32_progress_dialog(
         wintypes.DWORD,
         wintypes.LPCWSTR,
     ]
-    gdi32.CreateFontW.restype = wintypes.HFONT
-    gdi32.SetBkMode.argtypes = [wintypes.HDC, ctypes.c_int]
+    gdi32.CreateFontW.restype = handle_t
+    gdi32.SetBkMode.argtypes = [handle_t, ctypes.c_int]
     gdi32.SetBkMode.restype = ctypes.c_int
-    gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    gdi32.DeleteObject.argtypes = [handle_t]
     gdi32.DeleteObject.restype = wintypes.BOOL
 
     icc = _INITCOMMONCONTROLSEX(ctypes.sizeof(_INITCOMMONCONTROLSEX), 0x00000020 | 0x00004000)
