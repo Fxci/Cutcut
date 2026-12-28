@@ -2,10 +2,28 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
+import threading
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
+
+
+def _atomic_write_text(path: str | Path, text: str) -> Path:
+    """Write UTF-8 text atomically via a unique sibling temp file and os.replace."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
+    return target
 
 TransitionType = Literal[
     "hard_cut",
@@ -80,10 +98,7 @@ class StyleBlueprint(BaseModel):
     )
 
     def save_json(self, path: str | Path) -> Path:
-        target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(self.model_dump_json(indent=2), encoding="utf-8")
-        return target
+        return _atomic_write_text(path, self.model_dump_json(indent=2))
 
     @classmethod
     def load_json(cls, path: str | Path) -> StyleBlueprint:
@@ -163,10 +178,7 @@ class DirectorPlan(BaseModel):
         return sorted([c for c in self.clips if c.keep], key=lambda c: c.order_index)
 
     def save_json(self, path: str | Path) -> Path:
-        target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(self.model_dump_json(indent=2), encoding="utf-8")
-        return target
+        return _atomic_write_text(path, self.model_dump_json(indent=2))
 
     @classmethod
     def load_json(cls, path: str | Path) -> DirectorPlan:

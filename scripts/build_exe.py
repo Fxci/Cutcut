@@ -10,13 +10,17 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 ENTRY_SCRIPT = ROOT_DIR / "src" / "cutcut" / "web" / "desktop.py"
 STATIC_DIR = ROOT_DIR / "src" / "cutcut" / "web" / "static"
+ICON_FILE = STATIC_DIR / "icon.ico"
+STYLES_DIR = ROOT_DIR / "styles"
 CAPTURE_BIN_CANDIDATES = (
     ROOT_DIR / "src" / "cutcut" / "recorder" / "bin" / "cutcut-capture.exe",
     ROOT_DIR
@@ -36,6 +40,54 @@ def find_capture_binary() -> Path | None:
         if candidate.is_file():
             return candidate
     return None
+
+
+def sync_bundle_sidecars(bundle_dir: Path, *, styles_src: Path | None = None) -> list[Path]:
+    """Copy preset `styles/*.json` into a standalone `--onedir` bundle without clobbering edits."""
+    src_dir = styles_src or STYLES_DIR
+    if not src_dir.is_dir():
+        return []
+    dest_styles = bundle_dir / "styles"
+    dest_styles.mkdir(parents=True, exist_ok=True)
+    copied: list[Path] = []
+    for style_file in sorted(src_dir.glob("*.json")):
+        target = dest_styles / style_file.name
+        if not target.exists():
+            shutil.copy2(style_file, target)
+            copied.append(target)
+    return copied
+
+
+def pack_release_zip(
+    bundle_dir: Path,
+    *,
+    version: str,
+    name: str = "Cutcut",
+    output_dir: Path | None = None,
+) -> Path:
+    """Package `dist/Cutcut/` (`Cutcut.exe`, `_internal/`, `styles/`) into a Release zip."""
+    bundle_dir = bundle_dir.resolve()
+    exe_file = bundle_dir / f"{name}.exe"
+    if not exe_file.is_file():
+        raise FileNotFoundError(f"未找到可执行文件：{exe_file}")
+
+    dest_dir = (output_dir or bundle_dir.parent).resolve()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    ver_tag = version if version.startswith("v") else f"v{version}"
+    zip_path = dest_dir / f"{name}-{ver_tag}-win64.zip"
+
+    include_entries = [exe_file, bundle_dir / "_internal", bundle_dir / "styles"]
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for entry in include_entries:
+            if entry.is_file():
+                arcname = f"{name}/{entry.name}"
+                zf.write(entry, arcname=arcname)
+            elif entry.is_dir():
+                for child in sorted(entry.rglob("*")):
+                    if child.is_file():
+                        rel = child.relative_to(bundle_dir).as_posix()
+                        zf.write(child, arcname=f"{name}/{rel}")
+    return zip_path
 
 
 def build_pyinstaller_command(
@@ -92,6 +144,8 @@ def build_pyinstaller_command(
     ]
 
     if sys.platform == "win32":
+        if ICON_FILE.is_file():
+            cmd.extend(["--icon", str(ICON_FILE)])
         cmd.extend(
             [
                 "--collect-all",
@@ -123,11 +177,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--name", default="Cutcut", help="输出应用名称（默认 Cutcut）")
     parser.add_argument(
+        "--zip",
+        action="store_true",
+        help="打包完成后将整个 dist/Cutcut/ 压缩为 dist/Cutcut-vX.Y.Z-win64.zip 便于上传 Release",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="仅打印 PyInstaller 命令，不执行实际打包",
     )
     args = parser.parse_args(argv)
+
+    if args.onefile and args.zip:
+        print("`--zip` 仅适用于默认 `--onedir` 分发目录模式。", file=sys.stderr)
+        return 2
 
     cmd = build_pyinstaller_command(
         onefile=args.onefile,
@@ -160,8 +223,24 @@ def main(argv: list[str] | None = None) -> int:
         if args.onefile
         else ROOT_DIR / "dist" / args.name / f"{args.name}.exe"
     )
+    if not args.onefile:
+        sync_bundle_sidecars(artifact.parent)
+
     print(f"\n打包完成！可执行文件位于: {artifact}")
-    print("直接双击即可启动，会自动识别项目根目录的 cutcut.toml、output/、bgm/ 与 styles/。")
+    if args.zip and not args.onefile:
+        sys.path.insert(0, str(ROOT_DIR / "src"))
+        from cutcut import __version__
+
+        zip_file = pack_release_zip(artifact.parent, version=__version__, name=args.name)
+        print(f"Release 压缩包已生成: {zip_file}")
+    print(
+        "日常使用无需再打开 CMD / PowerShell，"
+        "直接双击 Cutcut.exe（或固定到任务栏 / 发送桌面快捷方式）即可启动。"
+    )
+    print(
+        "在仓库目录下运行会自动读取根目录 cutcut.toml；"
+        "复制到独立目录首次双击会自动生成 cutcut.toml 与默认目录。"
+    )
     return 0
 
 

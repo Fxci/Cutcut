@@ -4,12 +4,14 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Cutcut — CS2 智能高光卡点控台</title>
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
+  <link rel="icon" type="image/x-icon" href="/static/icon.ico" />
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
   <header class="console-top">
     <div class="brand-block">
-      <div class="brand-mark" aria-hidden="true">CC</div>
+      <img class="brand-mark-icon" src="/static/icon.svg" alt="" width="38" height="38" aria-hidden="true" />
       <div class="brand-copy">
         <h1 class="brand-title">Cutcut<span class="brand-sub">CS2 智能卡点控台</span></h1>
       </div>
@@ -187,7 +189,7 @@
               <strong>目标玩家</strong>
               <div class="field-desc">支持游戏名或 SteamID64</div>
             </div>
-            <input id="playerInput" class="input-ctrl mono field-narrow" value="" placeholder="例如 Fxci" />
+            <input id="playerInput" class="input-ctrl mono field-narrow" value="" placeholder="例如 PlayerName" />
           </div>
           <div class="field-row">
             <div>
@@ -205,7 +207,7 @@
               <strong>极速双杀（2.5 秒内 2K）</strong>
               <div class="field-desc">适合补充快节奏连爆短镜头</div>
             </div>
-            <input id="fast2kCheck" class="ctrl-check" type="checkbox" checked />
+            <input id="fast2kCheck" class="ctrl-check" type="checkbox" />
           </div>
           <div class="field-row">
             <div>
@@ -242,6 +244,7 @@
           <div class="filter-bar">
             <div class="filter-pills" id="clipFilterPills">
               <button class="pill-btn active" data-filter="kept" type="button">已选上片（0）</button>
+              <button class="pill-btn" data-filter="favorite" type="button">★ 喜爱（0）</button>
               <button class="pill-btn" data-filter="all" type="button">全部候选（0）</button>
               <button class="pill-btn" data-filter="dropped" type="button">已淘汰（0）</button>
             </div>
@@ -271,7 +274,7 @@
         <div class="module-body editorial-body">
           <div class="editorial-hint-bar">
             <span class="field-desc">
-              点击画面卡片即可在上方监视器预览；点卡片右下按钮或双击画面切换「保留 / 淘汰」并实时保存。录制时自动隐藏 Demo 进度条并禁用鼠标光标捕获。
+              点击画面卡片即可在上方监视器预览；点「☆ 喜爱」锁定喜爱片段（AI 导演不会淘汰），点右下按钮或双击画面切换「保留 / 淘汰」并实时保存。
             </span>
             <span id="saveStateHint" class="pill-tag ok hidden">已保存改动</span>
           </div>

@@ -44,19 +44,31 @@ Cutcut 是一款面向本地 Windows PC（推荐 RTX 5060 / 5070 等支持 NVENC
 
 ## 快速上手
 
-### 1. 安装依赖（需 `uv`，台式机推荐 Python 3.13）
+### 1. 日常免命令行启动（推荐：直接双击 `Cutcut.exe`）
+- **从 GitHub Release 下载（终端用户推荐）**：下载 `Cutcut-vX.Y.Z-win64.zip` 并**整包解压**（保留 `Cutcut.exe`、`_internal/` 与 `styles/` 在同一目录），直接双击 **`Cutcut.exe`** 即可启动；
+  - 首次启动会自动检测系统与本地目录是否存在 `ffmpeg`/`ffprobe`：若新电脑尚未安装，会弹出原生确认窗，点击「确定」即自动下载官方静态版至本地 `bin/` 目录（免管理员权限、不改动系统环境变量，下载约 100 MB、解压仅保留 `ffmpeg.exe` 与 `ffprobe.exe` 约 200~280 MB）；点击「取消」则直接关闭并退出进程。
+- **从源码自行构建（开发者）**：在 Windows 台式机首次拉取代码后执行一次打包，之后**无需再开 CMD 或 PowerShell 执行 `uv run cutcut app`**，直接双击 **`dist\Cutcut\Cutcut.exe`**（或固定到底部任务栏）即可启动：
+```powershell
+# 仅首次构建或更新代码后执行一次（加 --zip 同步生成 Release 压缩包）
+uv sync --python 3.13 --extra dev --extra build --frozen
+uv run --extra build python scripts/build_exe.py --zip
+```
+- 打包产物 `dist\Cutcut\Cutcut.exe` 自动内嵌原生无 OBS 录屏器 `cutcut-capture.exe`、专属多分辨率图标与 `styles/` 预设；
+- 在仓库内双击会自动识别根目录已有 `cutcut.toml` / `video/` / `work/` / `output/` / `bgm/`；将整个 `dist\Cutcut\` 目录复制到其他位置首次双击时，会自动生成默认 `cutcut.toml` 与工作目录，出错时也会弹出原生错误对话框并写入 `cutcut_desktop_error.log` 便于排查。
+
+### 2. 开发 / 命令行环境安装（需 `uv`，台式机推荐 Python 3.13）
 ```powershell
 # 基础 CLI + Web UI + 开发测试
 uv sync --extra dev
 
-# 启用原生桌面窗口（uv run cutcut app，台式机推荐）
+# 启用原生桌面窗口（开发调试用 uv run cutcut app）
 uv sync --python 3.13 --extra dev --extra desktop --frozen
 
-# 如需打包独立 Windows .exe
+# 启用独立 Windows .exe 打包（scripts/build_exe.py）
 uv sync --extra build
 ```
 
-### 2. 初始化配置与环境体检
+### 3. 初始化配置与环境体检
 ```powershell
 uv run cutcut init
 uv run cutcut doctor
@@ -84,7 +96,7 @@ uv run cutcut doctor
 - **系统版本要求**：WASAPI 进程级音频回环（仅录 `cs2.exe` 音频）需要 **Windows 11（或 Windows 10 Build 20348+）**。
   - 若机器为老版 Win10（Build 19045 及以下），请将 `[recorder].audio_mode = "none"`，或改回 `[recorder].backend = "obs"` 使用 OBS 回退模式。
 - **无需安装 Rust**：仓库已预置编译好的 `src/cutcut/recorder/bin/cutcut-capture.exe`（仅依赖纯 Windows 系统 DLL），台式机 `git pull` 后直接可用；如需自行修改并重编译原生捕获器，源码位于 `native/cutcut-capture/`。
-- **FFmpeg 依赖**：原生录屏与成片渲染均需本机 `ffmpeg` 与 `ffprobe`。未安装时运行：
+- **FFmpeg 依赖**：原生录屏与成片渲染均需 `ffmpeg` 与 `ffprobe`。双击 `Cutcut.exe` 时若检测到缺失会弹窗引导一键自动下载到 Cutcut 本地 `bin/` 目录；CLI 模式下也可手动运行：
   ```powershell
   winget install Gyan.FFmpeg
   ```
@@ -147,17 +159,17 @@ Cutcut 默认使用 `[director].provider = "local"`，通过 OpenAI 兼容 HTTP 
 # 1) 启动 Cutcut Studio 控台 / 打包独立 .exe
 uv run cutcut app                                       # 原生桌面窗口（推荐）
 uv run cutcut ui                                        # 浏览器控台
-uv run cutcut ui D:\demos\mirage.dem --player "Fxci"
+uv run cutcut ui D:\demos\mirage.dem --player "PlayerName"
 uv run --extra build python scripts/build_exe.py        # 输出 dist/Cutcut/Cutcut.exe（自动内嵌捕获器）
 
 # 2) v1 / v2B 基础流水线（解析 -> 原生差量录片 -> 原生拼接）
-uv run cutcut analyze D:\demos\demo01.dem -p "Fxci" --fast-2k --markers
+uv run cutcut analyze D:\demos\demo01.dem -p "PlayerName" --fast-2k --markers
 uv run cutcut inspect work\demo01\timeline.json
 uv run cutcut record work\demo01\timeline.json          # 默认差量跳过已录片段，逐段实时保存
 uv run cutcut record work\demo01\timeline.json --force  # 强制覆盖重录全部已选片段
 uv run cutcut render work\demo01\timeline.json
 uv run cutcut render work\demo01\timeline.json --aspect both --vertical-layout blur_pad
-uv run cutcut run D:\demos\demo01.dem -p "Fxci"         # 一键三步全流程
+uv run cutcut run D:\demos\demo01.dem -p "PlayerName"   # 一键三步全流程
 
 # 离线演练（不启动 CS2 / FFmpeg）
 uv run cutcut record work\demo01\timeline.json --dry-run

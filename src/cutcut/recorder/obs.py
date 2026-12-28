@@ -19,6 +19,8 @@ OBSClientProtocol = CaptureClientProtocol
 class OBSRecorderClient:
     """Thin wrapper over `obsws_python.ReqClient` for recording automation."""
 
+    backend_label: str = "OBS"
+
     def __init__(self, config: OBSConfig) -> None:
         self.config = config
         self._client: Any | None = None
@@ -98,6 +100,16 @@ class OBSRecorderClient:
         target = Path(directory).resolve()
         target.mkdir(parents=True, exist_ok=True)
         self._require_client().set_record_directory(str(target))
+
+    def set_target_process(
+        self,
+        pid: int | None = None,
+        process_name: str = "cs2.exe",
+    ) -> None:
+        """No-op: OBS sources bind their capture target in OBS scene settings."""
+
+    def set_next_output_stem(self, stem: str | None) -> None:
+        """No-op: OBS chooses raw filenames and Cutcut relocates after stop."""
 
     def get_record_directory(self) -> str:
         resp = self._require_client().get_record_directory()

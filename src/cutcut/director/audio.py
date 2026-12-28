@@ -5,8 +5,11 @@ from __future__ import annotations
 import re
 import subprocess
 import tempfile
+import threading
 import wave
+from collections import OrderedDict
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -14,8 +17,18 @@ import numpy as np
 from cutcut.director.models import AudioAnalysis, ShotCutSummary
 from cutcut.models import HighlightClip
 
+CONTACT_SHEET_THUMB_WIDTH = 320
+CONTACT_SHEET_THUMB_HEIGHT = 180
+CONTACT_SHEET_LABEL_HEIGHT = 26
+CONTACT_SHEET_PAD = 8
+CONTACT_SHEET_CLIPS_PER_SHEET = 8
+
 _PTS_RE = re.compile(r"pts_time:([0-9]+(?:\.[0-9]+)?)")
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+_STFT_CHUNK_FRAMES = 2048
+_AUDIO_CACHE_MAXSIZE = 8
+_AUDIO_CACHE: OrderedDict[tuple[str, int, int, int], AudioAnalysis] = OrderedDict()
+_AUDIO_CACHE_LOCK = threading.Lock()
 
 BytesRunner = Callable[[list[str]], subprocess.CompletedProcess[bytes]]
 TextRunner = Callable[[list[str]], subprocess.CompletedProcess[str]]
@@ -120,7 +133,7 @@ def analyze_waveform(
     if samples.size == 0 or sample_rate <= 0:
         return AudioAnalysis(audio_path=audio_path, duration_sec=0.0, bpm=120.0)
 
-    x = np.asarray(samples, dtype=np.float32)
+    x = np.ascontiguousarray(samples, dtype=np.float32)
     duration_sec = round(float(x.size) / float(sample_rate), 3)
 
     win_size = 1024
@@ -131,7 +144,7 @@ def analyze_waveform(
     num_frames = 1 + (x.size - win_size) // hop_size
     frame_rate = sample_rate / hop_size
 
-    # Vectorized strided framing + Hann-windowed STFT magnitude
+    # Strided view + chunked Hann-windowed STFT to cap peak RAM while preserving parity
     stride = x.strides[0]
     frames = np.lib.stride_tricks.as_strided(
         x,
@@ -139,14 +152,10 @@ def analyze_waveform(
         strides=(hop_size * stride, stride),
     )
     window = np.hanning(win_size).astype(np.float32)
-    spec = np.abs(np.fft.rfft(frames * window, axis=1))
     freqs = np.fft.rfftfreq(win_size, d=1.0 / sample_rate)
 
     # Log-compressed spectral flux weighted toward kick (40-180Hz) & snare (180-2500Hz)
     # so vocals and hi-hats do not pull beats off the real drum groove.
-    log_spec = np.log1p(10.0 * spec)
-    diff = np.maximum(0.0, np.diff(log_spec, axis=0, prepend=log_spec[:1]))
-
     band_weights = np.zeros_like(freqs, dtype=np.float32)
     bass_mask = (freqs >= 40.0) & (freqs < 180.0)
     mid_mask = (freqs >= 180.0) & (freqs < 2500.0)
@@ -154,9 +163,28 @@ def analyze_waveform(
     band_weights[bass_mask] = 3.0
     band_weights[mid_mask] = 1.2
     band_weights[high_mask] = 0.4
+    has_bass = bool(bass_mask.any())
 
-    flux = diff @ band_weights
-    bass_flux = diff[:, bass_mask].sum(axis=1) if bool(bass_mask.any()) else flux
+    flux = np.empty(num_frames, dtype=np.float32)
+    bass_flux = np.empty(num_frames, dtype=np.float32) if has_bass else flux
+    rms = np.empty(num_frames, dtype=np.float32)
+    bass_rms = np.empty(num_frames, dtype=np.float32) if has_bass else rms
+
+    prev_log: np.ndarray | None = None
+    for start in range(0, num_frames, _STFT_CHUNK_FRAMES):
+        end = min(start + _STFT_CHUNK_FRAMES, num_frames)
+        chunk = frames[start:end]
+        spec_chunk = np.abs(np.fft.rfft(chunk * window, axis=1))
+        log_chunk = np.log1p(10.0 * spec_chunk)
+        prepend = log_chunk[:1] if prev_log is None else prev_log
+        diff_chunk = np.maximum(0.0, np.diff(log_chunk, axis=0, prepend=prepend))
+        prev_log = log_chunk[-1:].copy()
+
+        flux[start:end] = diff_chunk @ band_weights
+        rms[start:end] = np.sqrt(np.mean(chunk**2, axis=1) + 1e-12)
+        if has_bass:
+            bass_flux[start:end] = diff_chunk[:, bass_mask].sum(axis=1)
+            bass_rms[start:end] = np.sqrt(np.mean(spec_chunk[:, bass_mask] ** 2, axis=1) + 1e-12)
 
     smooth_len = max(3, round(frame_rate * 0.4))
     kernel = np.ones(smooth_len, dtype=np.float32) / smooth_len
@@ -209,12 +237,6 @@ def analyze_waveform(
     strong_beats_sec = _select_strong_beats(beat_frames, onset, bass_onset, frame_rate)
 
     # Combined full-band + low-end RMS energy curve for Drop & high-energy windows
-    rms = np.sqrt(np.mean(frames**2, axis=1) + 1e-12)
-    bass_rms = (
-        np.sqrt(np.mean(spec[:, bass_mask] ** 2, axis=1) + 1e-12)
-        if bool(bass_mask.any())
-        else rms
-    )
     rms_norm = rms / max(float(rms.max()), 1e-8)
     bass_norm = bass_rms / max(float(bass_rms.max()), 1e-8)
     energy = 0.55 * rms_norm + 0.45 * bass_norm
@@ -331,12 +353,26 @@ def analyze_audio(
     *,
     ffmpeg_path: str = "ffmpeg",
     sample_rate: int = 22050,
-    runner: BytesRunner = _run_bytes,
+    runner: BytesRunner | None = None,
 ) -> AudioAnalysis:
     """Decode any audio/video file via FFmpeg PCM pipe and extract beats/BPM/drop."""
     path = Path(audio_path)
     if not path.exists():
         raise FileNotFoundError(f"Audio file not found: {path}")
+
+    resolved = path.resolve()
+    use_cache = runner is None or runner is _run_bytes
+    active_runner = _run_bytes if runner is None else runner
+
+    cache_key: tuple[str, int, int, int] | None = None
+    if use_cache:
+        st = resolved.stat()
+        cache_key = (str(resolved), st.st_size, st.st_mtime_ns, sample_rate)
+        with _AUDIO_CACHE_LOCK:
+            cached = _AUDIO_CACHE.get(cache_key)
+            if cached is not None:
+                _AUDIO_CACHE.move_to_end(cache_key)
+                return cached.model_copy(deep=True)
 
     cmd = [
         ffmpeg_path,
@@ -354,13 +390,23 @@ def analyze_audio(
         "f32le",
         "pipe:1",
     ]
-    proc = runner(cmd)
+    proc = active_runner(cmd)
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"FFmpeg audio decode failed for {path}: {err}")
 
-    samples = np.frombuffer(proc.stdout, dtype=np.float32)
-    return analyze_waveform(samples, sample_rate=sample_rate, audio_path=str(path.resolve()))
+    raw = proc.stdout or b""
+    samples = np.frombuffer(raw[: len(raw) - (len(raw) % 4)], dtype=np.float32)
+    result = analyze_waveform(samples, sample_rate=sample_rate, audio_path=str(resolved))
+
+    if cache_key is not None:
+        with _AUDIO_CACHE_LOCK:
+            _AUDIO_CACHE[cache_key] = result.model_copy(deep=True)
+            _AUDIO_CACHE.move_to_end(cache_key)
+            while len(_AUDIO_CACHE) > _AUDIO_CACHE_MAXSIZE:
+                _AUDIO_CACHE.popitem(last=False)
+
+    return result
 
 
 def _parse_duration_from_ffmpeg(stderr: str) -> float:
@@ -377,7 +423,7 @@ def detect_scene_cuts(
     threshold: float = 0.35,
     ffmpeg_path: str = "ffmpeg",
     text_runner: TextRunner = _run_text,
-    bytes_runner: BytesRunner = _run_bytes,
+    bytes_runner: BytesRunner | None = None,
 ) -> ShotCutSummary:
     """Detect editorial shot boundaries and BGM tempo of a reference fragmovie via FFmpeg."""
     path = Path(video_path)
@@ -435,9 +481,9 @@ def build_contact_sheet(
     output_image: str | Path,
     *,
     ffmpeg_path: str = "ffmpeg",
-    thumb_width: int = 320,
-    thumb_height: int = 180,
-    max_clips: int = 8,
+    thumb_width: int = CONTACT_SHEET_THUMB_WIDTH,
+    thumb_height: int = CONTACT_SHEET_THUMB_HEIGHT,
+    max_clips: int = CONTACT_SHEET_CLIPS_PER_SHEET,
     runner: BytesRunner = _run_bytes,
 ) -> Path | None:
     """Extract 3 representative keyframes per clip and stitch a labeled grid for AI Director."""
@@ -451,8 +497,8 @@ def build_contact_sheet(
 
     cols = 3
     rows = len(candidates)
-    label_h = 26
-    pad = 8
+    label_h = CONTACT_SHEET_LABEL_HEIGHT
+    pad = CONTACT_SHEET_PAD
     sheet_w = cols * thumb_width + (cols + 1) * pad
     sheet_h = rows * (thumb_height + label_h) + (rows + 1) * pad
 
@@ -461,7 +507,7 @@ def build_contact_sheet(
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_root = Path(tmp_dir)
-        extracted_any = False
+        tasks: list[tuple[int, int, Path, list[str]]] = []
 
         for row_idx, clip in enumerate(candidates):
             assert clip.recorded_path is not None
@@ -500,20 +546,27 @@ def build_contact_sheet(
                     f"pad={thumb_width}:{thumb_height}:(ow-iw)/2:(oh-ih)/2",
                     str(frame_file),
                 ]
-                proc = runner(cmd)
-                x_left = pad + col_idx * (thumb_width + pad)
-                if proc.returncode == 0 and frame_file.exists():
-                    with Image.open(frame_file) as img:
-                        sheet.paste(img.convert("RGB"), (x_left, y_top + label_h))
-                        extracted_any = True
-                else:
-                    box = [
-                        x_left,
-                        y_top + label_h,
-                        x_left + thumb_width,
-                        y_top + label_h + thumb_height,
-                    ]
-                    draw.rectangle(box, outline=(56, 70, 96), fill=(24, 30, 42))
+                tasks.append((row_idx, col_idx, frame_file, cmd))
+
+        with ThreadPoolExecutor(max_workers=min(6, len(tasks))) as pool:
+            procs = list(pool.map(lambda t: runner(t[3]), tasks))
+
+        extracted_any = False
+        for (row_idx, col_idx, frame_file, _), proc in zip(tasks, procs, strict=True):
+            y_top = pad + row_idx * (thumb_height + label_h + pad)
+            x_left = pad + col_idx * (thumb_width + pad)
+            if proc.returncode == 0 and frame_file.exists():
+                with Image.open(frame_file) as img:
+                    sheet.paste(img.convert("RGB"), (x_left, y_top + label_h))
+                    extracted_any = True
+            else:
+                box = [
+                    x_left,
+                    y_top + label_h,
+                    x_left + thumb_width,
+                    y_top + label_h + thumb_height,
+                ]
+                draw.rectangle(box, outline=(56, 70, 96), fill=(24, 30, 42))
 
         if not extracted_any:
             return None
@@ -529,9 +582,9 @@ def build_contact_sheets(
     output_image: str | Path,
     *,
     ffmpeg_path: str = "ffmpeg",
-    thumb_width: int = 320,
-    thumb_height: int = 180,
-    clips_per_sheet: int = 8,
+    thumb_width: int = CONTACT_SHEET_THUMB_WIDTH,
+    thumb_height: int = CONTACT_SHEET_THUMB_HEIGHT,
+    clips_per_sheet: int = CONTACT_SHEET_CLIPS_PER_SHEET,
     runner: BytesRunner = _run_bytes,
 ) -> list[Path]:
     """Generate one or more paginated contact sheets covering all recorded selected clips."""

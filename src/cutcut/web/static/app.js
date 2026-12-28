@@ -24,13 +24,14 @@
     preset: "share",
     aspectRatio: "16:9",
     verticalLayout: "blur_pad",
-    encoder: "h264_nvenc",
+    encoder: "auto",
     bgmShiftMs: 0,
     snapBeats: true,
     beatDebug: false,
     playTimer: null,
     beatPreviewTimer: null,
     saveHintTimer: null,
+    jobPollTimer: null,
     activeEventSource: null,
     activeJobId: null,
     softTimeoutAckJobId: null,
@@ -100,6 +101,7 @@
             map_name: tc?.source_map_name || ws.timeline?.map_name || "--",
             round_num: dc.round_num ?? tc?.round_num ?? 0,
             keep: Boolean(dc.keep),
+            favorite: Boolean(tc?.favorite),
             order_index: dc.order_index,
             trim_start_sec: dc.trim_start_sec,
             duration_sec: dc.duration_sec,
@@ -130,6 +132,7 @@
           map_name: tc.source_map_name || ws.timeline?.map_name || "--",
           round_num: tc.round_num,
           keep: false,
+          favorite: Boolean(tc.favorite),
           order_index: merged.length + idx + 1,
           trim_start_sec: tc.trim_start_sec || 0,
           duration_sec: tc.duration_sec,
@@ -163,6 +166,7 @@
         map_name: tc.source_map_name || ws.timeline?.map_name || "--",
         round_num: tc.round_num,
         keep: Boolean(tc.selected),
+        favorite: Boolean(tc.favorite),
         order_index: idx + 1,
         trim_start_sec: tc.trim_start_sec || 0,
         duration_sec: tc.duration_sec,
@@ -198,10 +202,7 @@
       .clip_id;
   }
 
-  function getActiveTimelinePaths() {
-    if (state.selectedProjectPaths.size > 0) {
-      return Array.from(state.selectedProjectPaths);
-    }
+  function getCurrentTimelinePaths() {
     if (state.workspace?.source_timeline_paths?.length) {
       return state.workspace.source_timeline_paths;
     }
@@ -209,6 +210,13 @@
       return [state.workspace.timeline_path];
     }
     return [];
+  }
+
+  function getActiveTimelinePaths() {
+    if (state.selectedProjectPaths.size > 0) {
+      return Array.from(state.selectedProjectPaths);
+    }
+    return getCurrentTimelinePaths();
   }
 
   /* ============================================================
@@ -227,11 +235,54 @@
     updateCliPreviews();
   }
 
+  function findClipEl(container, clipId) {
+    if (!container || !clipId) return null;
+    if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+      return container.querySelector(`[data-clip-id="${CSS.escape(clipId)}"]`);
+    }
+    return (
+      Array.from(container.querySelectorAll("[data-clip-id]")).find(
+        (el) => el.dataset.clipId === clipId
+      ) || null
+    );
+  }
+
+  function syncActiveClipHighlight(prevId, nextId) {
+    const targets = [
+      [$("beatPads"), "active"],
+      [$("clipGallery"), "previewing"],
+    ];
+    for (const [container, cls] of targets) {
+      if (!container) continue;
+      if (prevId && prevId !== nextId) {
+        findClipEl(container, prevId)?.classList.remove(cls);
+      }
+      Array.from(container.getElementsByClassName(cls)).forEach((el) => {
+        if (el.dataset.clipId !== nextId) el.classList.remove(cls);
+      });
+      if (nextId) {
+        findClipEl(container, nextId)?.classList.add(cls);
+      }
+    }
+  }
+
+  function stopPlaybackSim() {
+    if (state.playTimer) {
+      clearInterval(state.playTimer);
+      state.playTimer = null;
+    }
+    const btn = $("playSimBtn");
+    if (btn) {
+      btn.textContent = "顺序试看";
+      btn.classList.remove("active");
+    }
+  }
+
   function selectClip(clipId) {
+    const prevId = state.activeClipId;
     state.activeClipId = clipId;
     renderMonitor();
-    renderSequencer();
-    renderClipGallery();
+    syncActiveClipHighlight(prevId, state.activeClipId);
   }
 
   function renderMonitor() {
@@ -272,8 +323,11 @@
       $("monStatus").textContent = "已淘汰";
       $("monStatus").className = "hud-chip warn";
     } else if (isDrop) {
-      $("monStatus").textContent = "Drop 高潮压轴";
+      $("monStatus").textContent = active.favorite ? "★ 喜爱 · Drop 压轴" : "Drop 高潮压轴";
       $("monStatus").className = "hud-chip signal";
+    } else if (active.favorite) {
+      $("monStatus").textContent = "★ 喜爱必留";
+      $("monStatus").className = "hud-chip fav";
     } else {
       $("monStatus").textContent = "保留上片";
       $("monStatus").className = "hud-chip ok";
@@ -373,6 +427,8 @@
     $("seqControlsBar").classList.toggle("hidden", isNative);
     $("seqNativeNotice").classList.toggle("hidden", !isNative);
 
+    updateExportEstimates(estTotal);
+
     if (isNative) return;
 
     const padsEl = $("beatPads");
@@ -449,8 +505,6 @@
     padsEl.querySelectorAll(".beat-pad").forEach((btn) => {
       btn.addEventListener("click", () => selectClip(btn.dataset.clipId));
     });
-
-    updateExportEstimates(estTotal);
   }
 
   /* ============================================================
@@ -567,6 +621,7 @@
   function renderClipGallery() {
     const clips = getUnifiedClips();
     const kept = clips.filter((c) => c.keep);
+    const favorites = clips.filter((c) => c.favorite);
     const dropped = clips.filter((c) => !c.keep);
 
     const pills = $("clipFilterPills").querySelectorAll(".pill-btn");
@@ -574,6 +629,7 @@
       const f = btn.dataset.filter;
       btn.classList.toggle("active", f === state.clipFilter);
       if (f === "kept") btn.textContent = `已选上片（${kept.length}）`;
+      if (f === "favorite") btn.textContent = `★ 喜爱（${favorites.length}）`;
       if (f === "all") btn.textContent = `全部候选（${clips.length}）`;
       if (f === "dropped") btn.textContent = `已淘汰（${dropped.length}）`;
     });
@@ -581,9 +637,11 @@
     const filtered =
       state.clipFilter === "kept"
         ? kept
-        : state.clipFilter === "dropped"
-          ? dropped
-          : clips;
+        : state.clipFilter === "favorite"
+          ? favorites
+          : state.clipFilter === "dropped"
+            ? dropped
+            : clips;
 
     const grid = $("clipGallery");
     if (filtered.length === 0) {
@@ -620,14 +678,19 @@
                <span>${c.recorded ? "暂无缩略图" : "待录制原片"}</span>
              </div>`;
 
+        const flagCls = !c.keep ? "off" : c.favorite ? "fav" : "";
+        const flagText = !c.keep ? "已淘汰" : c.favorite ? "★ 喜爱必留" : "保留上片";
+
         return `
           <article
-            class="clip-card ${c.keep ? "" : "dropped"} ${isPreview ? "previewing" : ""}"
+            class="clip-card ${c.keep ? "" : "dropped"} ${c.favorite ? "favorited" : ""} ${
+              isPreview ? "previewing" : ""
+            }"
             data-clip-id="${esc(c.clip_id)}"
           >
             <div class="clip-img-wrap">
               ${thumbHtml}
-              <span class="clip-flag ${c.keep ? "" : "off"}">${c.keep ? "保留上片" : "已淘汰"}</span>
+              <span class="clip-flag ${flagCls}">${flagText}</span>
             </div>
             <div class="clip-info">
               <div class="clip-name">${esc(c.title)}</div>
@@ -635,11 +698,19 @@
               <div class="clip-note">${esc(c.reason || "等待 AI 导演分析画面与节奏。")}</div>
               <div class="clip-card-foot">
                 ${recPill}
-                <button
-                  class="clip-toggle-btn"
-                  type="button"
-                  data-toggle-id="${esc(c.clip_id)}"
-                >${c.keep ? "改为淘汰" : "恢复上片"}</button>
+                <div class="clip-card-actions">
+                  <button
+                    class="clip-fav-btn ${c.favorite ? "active" : ""}"
+                    type="button"
+                    data-fav-id="${esc(c.clip_id)}"
+                    title="标记为喜爱片段，AI 导演编排时不会淘汰该片段"
+                  >${c.favorite ? "★ 已喜爱" : "☆ 喜爱"}</button>
+                  <button
+                    class="clip-toggle-btn"
+                    type="button"
+                    data-toggle-id="${esc(c.clip_id)}"
+                  >${c.keep ? "改为淘汰" : "恢复上片"}</button>
+                </div>
               </div>
             </div>
           </article>
@@ -651,6 +722,12 @@
       card.addEventListener("click", () => selectClip(card.dataset.clipId));
       card.addEventListener("dblclick", () => toggleClipKeep(card.dataset.clipId));
     });
+    grid.querySelectorAll(".clip-fav-btn").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        toggleClipFavorite(btn.dataset.favId);
+      });
+    });
     grid.querySelectorAll(".clip-toggle-btn").forEach((btn) => {
       btn.addEventListener("click", (ev) => {
         ev.stopPropagation();
@@ -659,27 +736,9 @@
     });
   }
 
-  async function toggleClipKeep(clipId) {
+  async function saveClipState(tlSelected, tlFavorites) {
     const ws = state.workspace;
     if (!ws) return;
-
-    const tlSelected = {};
-    if (ws.plan?.clips) {
-      const target = ws.plan.clips.find((c) => c.clip_id === clipId);
-      if (target) target.keep = !target.keep;
-    } else if (ws.timeline?.clips) {
-      const target = ws.timeline.clips.find((c) => c.clip_id === clipId);
-      if (target) {
-        target.selected = !target.selected;
-        tlSelected[clipId] = target.selected;
-      }
-    }
-
-    renderClipGallery();
-    renderMonitor();
-    renderSequencer();
-    renderStep3Summary();
-
     try {
       await apiJson("/api/studio/plan/save", {
         method: "POST",
@@ -688,6 +747,7 @@
           source_timeline_paths: ws.source_timeline_paths || [],
           director_plan_path: ws.director_plan_path,
           timeline_selected: tlSelected,
+          timeline_favorites: tlFavorites,
           plan: ws.plan || null,
         }),
       });
@@ -701,6 +761,94 @@
     } catch (err) {
       showErrorBanner(`保存选片状态失败：${err.message}`);
     }
+  }
+
+  async function toggleClipFavorite(clipId) {
+    const ws = state.workspace;
+    if (!ws) return;
+
+    const baseId = clipId.replace(/__s\d+$/, "");
+    const tlClips = ws.timeline?.clips || [];
+    const tlTarget = tlClips.find((c) => c.clip_id === clipId) || tlClips.find((c) => c.clip_id === baseId);
+    if (!tlTarget) return;
+
+    const nextFav = !Boolean(tlTarget.favorite);
+    tlTarget.favorite = nextFav;
+    const tlFavorites = { [tlTarget.clip_id]: nextFav };
+    const tlSelected = {};
+
+    if (nextFav) {
+      if (!tlTarget.selected) {
+        tlTarget.selected = true;
+        tlSelected[tlTarget.clip_id] = true;
+      }
+      if (ws.plan?.clips) {
+        const planTarget = ws.plan.clips.find((c) => c.clip_id === clipId);
+        if (planTarget) {
+          planTarget.keep = true;
+        } else {
+          const matching = ws.plan.clips.filter(
+            (c) => c.clip_id.replace(/__s\d+$/, "") === tlTarget.clip_id
+          );
+          if (matching.length > 0 && !matching.some((c) => c.keep)) {
+            matching[0].keep = true;
+          }
+        }
+      }
+    }
+
+    renderClipGallery();
+    renderMonitor();
+    renderSequencer();
+    renderStep3Summary();
+    await saveClipState(tlSelected, tlFavorites);
+  }
+
+  async function toggleClipKeep(clipId) {
+    const ws = state.workspace;
+    if (!ws) return;
+
+    const baseId = clipId.replace(/__s\d+$/, "");
+    const tlClips = ws.timeline?.clips || [];
+    const tlTarget = tlClips.find((c) => c.clip_id === clipId) || tlClips.find((c) => c.clip_id === baseId);
+    const tlSelected = {};
+    const tlFavorites = {};
+
+    if (ws.plan?.clips) {
+      const target = ws.plan.clips.find((c) => c.clip_id === clipId);
+      if (target) {
+        target.keep = !target.keep;
+        if (!target.keep && tlTarget?.favorite) {
+          const anyKept = ws.plan.clips.some(
+            (c) => c.keep && c.clip_id.replace(/__s\d+$/, "") === tlTarget.clip_id
+          );
+          if (!anyKept) {
+            tlTarget.favorite = false;
+            tlFavorites[tlTarget.clip_id] = false;
+          }
+        }
+      } else if (tlTarget) {
+        tlTarget.selected = !tlTarget.selected;
+        tlSelected[tlTarget.clip_id] = tlTarget.selected;
+        if (!tlTarget.selected && tlTarget.favorite) {
+          tlTarget.favorite = false;
+          tlFavorites[tlTarget.clip_id] = false;
+        }
+      }
+    } else if (tlTarget) {
+      tlTarget.selected = !tlTarget.selected;
+      tlSelected[tlTarget.clip_id] = tlTarget.selected;
+      if (!tlTarget.selected && tlTarget.favorite) {
+        tlTarget.favorite = false;
+        tlFavorites[tlTarget.clip_id] = false;
+      }
+    }
+
+    renderClipGallery();
+    renderMonitor();
+    renderSequencer();
+    renderStep3Summary();
+    await saveClipState(tlSelected, tlFavorites);
   }
 
   /* ============================================================
@@ -992,14 +1140,23 @@
     $("jobLogBox").textContent = msg;
   }
 
-  function watchJob(job, { onComplete, mirrorExport = false } = {}) {
+  function clearJobWatchers() {
     if (state.activeEventSource) {
       state.activeEventSource.close();
       state.activeEventSource = null;
     }
+    if (state.jobPollTimer) {
+      clearTimeout(state.jobPollTimer);
+      state.jobPollTimer = null;
+    }
+  }
+
+  function watchJob(job, { onComplete, mirrorExport = false } = {}) {
+    clearJobWatchers();
 
     state.activeJobId = job.job_id;
     state.softTimeoutAckJobId = null;
+    let finalized = false;
 
     const banner = $("jobBanner");
     banner.classList.remove("hidden");
@@ -1034,13 +1191,16 @@
       if (st.status === "completed" || st.status === "failed") {
         timeoutModal.classList.remove("open");
         cancelBtn.classList.add("hidden");
+        cancelBtn.disabled = false;
+        cancelBtn.textContent = "手动终止进程";
         if (state.activeJobId === st.job_id) {
           state.activeJobId = null;
         }
       }
 
       if (mirrorExport) {
-        $("exportPct").textContent = st.status === "completed" ? "完成" : `${pct}%`;
+        $("exportPct").textContent =
+          st.status === "completed" ? "完成" : st.status === "failed" ? "失败" : `${pct}%`;
         $("exportProg").style.width = `${pct}%`;
         const lastLog = (st.logs || [])[st.logs.length - 1] || st.stage || "";
         $("exportLog").textContent = st.final_output_path
@@ -1049,24 +1209,91 @@
       }
     };
 
+    const finalize = async (st) => {
+      if (finalized) return;
+      finalized = true;
+      clearJobWatchers();
+      applyStatus(st);
+      if (st.status === "completed" && onComplete) {
+        try {
+          await onComplete(st);
+        } catch (err) {
+          showErrorBanner(`任务已完成，但刷新界面状态失败：${err.message}`);
+        }
+      }
+    };
+
+    const handleUnreachable = (err) => {
+      if (finalized || state.activeJobId !== job.job_id) return;
+      finalized = true;
+      clearJobWatchers();
+      timeoutModal.classList.remove("open");
+      cancelBtn.classList.add("hidden");
+      cancelBtn.disabled = false;
+      cancelBtn.textContent = "手动终止进程";
+      if (state.activeJobId === job.job_id) {
+        state.activeJobId = null;
+      }
+      const detail = err?.message || "服务暂不可达";
+      const msg = `实时进度流已断开，且无法查询任务状态：${detail}`;
+      $("jobLed").className = "job-led failed";
+      $("jobStage").textContent = "连接中断";
+      const logBox = $("jobLogBox");
+      logBox.textContent = logBox.textContent ? `${logBox.textContent}\n${msg}` : msg;
+      logBox.scrollTop = logBox.scrollHeight;
+      if (mirrorExport) {
+        $("exportPct").textContent = "中断";
+        $("exportLog").textContent = msg;
+      }
+    };
+
+    const pollAfterDisconnect = async () => {
+      if (finalized || state.activeJobId !== job.job_id) return;
+      try {
+        const st = await apiJson(`/api/jobs/${encodeURIComponent(job.job_id)}`);
+        if (finalized || state.activeJobId !== job.job_id) return;
+        if (st.status === "completed" || st.status === "failed") {
+          await finalize(st);
+          return;
+        }
+        applyStatus(st);
+        $("jobStage").textContent = `${st.stage || st.status}（连接中断，已切换轮询）`;
+        state.jobPollTimer = setTimeout(pollAfterDisconnect, 1500);
+      } catch (err) {
+        handleUnreachable(err);
+      }
+    };
+
+    if (job.status === "completed" || job.status === "failed") {
+      finalize(job);
+      return;
+    }
     applyStatus(job);
 
     const es = new EventSource(`/api/jobs/${encodeURIComponent(job.job_id)}/events`);
     state.activeEventSource = es;
     es.onmessage = async (ev) => {
-      const st = JSON.parse(ev.data);
-      applyStatus(st);
+      if (finalized || state.activeJobId !== job.job_id) return;
+      let st;
+      try {
+        st = JSON.parse(ev.data);
+      } catch {
+        return;
+      }
       if (st.status === "completed" || st.status === "failed") {
-        es.close();
-        state.activeEventSource = null;
-        if (st.status === "completed" && onComplete) {
-          await onComplete(st);
-        }
+        await finalize(st);
+      } else {
+        applyStatus(st);
       }
     };
     es.onerror = () => {
+      const isCurrent = state.activeEventSource === es;
       es.close();
-      state.activeEventSource = null;
+      if (isCurrent) {
+        state.activeEventSource = null;
+      }
+      if (!isCurrent || finalized || state.activeJobId !== job.job_id) return;
+      pollAfterDisconnect();
     };
   }
 
@@ -1093,6 +1320,7 @@
    * Workspace Loading & Bootstrap
    * ============================================================ */
   async function loadWorkspace({ timelinePaths = [], directorPlanPath = null } = {}) {
+    stopPlaybackSim();
     const ws = await apiJson("/api/studio/load-workspace", {
       method: "POST",
       body: JSON.stringify({
@@ -1136,13 +1364,18 @@
     renderStyles();
     renderBgmSelect();
     renderSavedPlansSelect();
-    renderClipGallery();
     renderMonitor();
+    renderClipGallery();
     renderSequencer();
     renderStep3Summary();
     updateCliPreviews();
 
-    if (ws.plan && state.snapBeats) {
+    const hasInitialAlignments =
+      Array.isArray(ws.alignments) &&
+      ws.alignments.length > 0 &&
+      state.bgmShiftMs === 0 &&
+      !state.snapBeats;
+    if (ws.plan && !hasInitialAlignments) {
       scheduleBeatPreview();
     }
   }
@@ -1153,17 +1386,24 @@
       .forEach((btn) => btn.classList.toggle("active", btn.dataset.val === val));
   }
 
-  async function refreshBootstrap() {
+  async function refreshBootstrap({ preserveSelection } = {}) {
+    const hadBootstrap = Boolean(state.bootstrap);
     const boot = await apiJson("/api/bootstrap");
     state.bootstrap = boot;
     state.defaultStyle = boot.director_defaults?.default_style || "native";
-    state.selectedStyle = state.defaultStyle;
+    const availableStyles = new Set((boot.styles || []).map((s) => s.name));
+    const shouldPreserveStyle =
+      (preserveSelection ?? (hadBootstrap && Boolean(state.workspace))) &&
+      Boolean(state.selectedStyle) &&
+      availableStyles.has(state.selectedStyle);
+    if (!shouldPreserveStyle) {
+      state.selectedStyle = state.defaultStyle;
+    }
     state.provider = ["local", "codex", "agy", "rule"].includes(boot.director_defaults?.provider)
       ? boot.director_defaults.provider
       : "local";
     state.mode = boot.director_defaults?.mode === "fast" ? "fast" : "deep";
     state.timeoutSec = boot.director_defaults?.timeout_sec || 600;
-    state.encoder = boot.render_defaults?.encoder || "h264_nvenc";
     state.aspectRatio = ["16:9", "9:16", "both"].includes(boot.render_defaults?.aspect_ratio)
       ? boot.render_defaults.aspect_ratio
       : "16:9";
@@ -1179,9 +1419,8 @@
     $("timeoutSelect").value = String(state.timeoutSec);
     const encSel = $("encoderSelect");
     const allowedEnc = new Set(Array.from(encSel.options).map((o) => o.value));
-    state.encoder = allowedEnc.has(boot.render_defaults?.encoder)
-      ? boot.render_defaults.encoder
-      : "auto";
+    const defaultEnc = boot.render_defaults?.encoder || "auto";
+    state.encoder = allowedEnc.has(defaultEnc) ? defaultEnc : "auto";
     encSel.value = state.encoder;
     syncSwitch("providerSwitch", state.provider);
     syncSwitch("modeSwitch", state.mode);
@@ -1284,7 +1523,7 @@
         });
         watchJob(job, {
           onComplete: async (st) => {
-            await refreshBootstrap();
+            await refreshBootstrap({ preserveSelection: true });
             const tls =
               st.result_data?.timeline_paths?.length > 0
                 ? st.result_data.timeline_paths
@@ -1331,14 +1570,10 @@
         });
         watchJob(job, {
           onComplete: async () => {
-            await refreshBootstrap();
+            await refreshBootstrap({ preserveSelection: true });
             if (state.workspace) {
-              const reloadPaths =
-                state.workspace.source_timeline_paths?.length > 0
-                  ? state.workspace.source_timeline_paths
-                  : [state.workspace.timeline_path];
               await loadWorkspace({
-                timelinePaths: reloadPaths,
+                timelinePaths: getCurrentTimelinePaths(),
                 directorPlanPath: state.workspace.director_plan_path,
               });
             }
@@ -1360,14 +1595,12 @@
     $("prevClipBtn").addEventListener("click", () => stepClip(-1));
     $("nextClipBtn").addEventListener("click", () => stepClip(1));
     $("playSimBtn").addEventListener("click", () => {
-      const btn = $("playSimBtn");
       if (state.playTimer) {
-        clearInterval(state.playTimer);
-        state.playTimer = null;
-        btn.textContent = "顺序试看";
-        btn.classList.remove("active");
+        stopPlaybackSim();
         return;
       }
+      if (!getUnifiedClips().some((c) => c.keep)) return;
+      const btn = $("playSimBtn");
       btn.textContent = "停止试看";
       btn.classList.add("active");
       stepClip(1);
@@ -1480,7 +1713,7 @@
         });
         watchJob(job, {
           onComplete: async (st) => {
-            await refreshBootstrap();
+            await refreshBootstrap({ preserveSelection: true });
             if (st.director_plan_path) {
               await loadWorkspace({ directorPlanPath: st.director_plan_path });
             }
@@ -1622,6 +1855,7 @@
         showErrorBanner("请填写风格名称和至少 1 个参考视频路径或目录。");
         return;
       }
+      const useAfter = $("styleUseAfterCheck").checked;
       $("importStyleModal").classList.remove("open");
       try {
         const job = await apiJson("/api/jobs/style-import", {
@@ -1630,15 +1864,15 @@
             video_paths: paths,
             style_name: styleName,
             provider: $("styleImportProvider").value,
-            use_after: $("styleUseAfterCheck").checked,
+            use_after: useAfter,
           }),
         });
         watchJob(job, {
           onComplete: async () => {
-            await refreshBootstrap();
+            await refreshBootstrap({ preserveSelection: !useAfter });
             if (state.workspace) {
               await loadWorkspace({
-                timelinePaths: [state.workspace.timeline_path],
+                timelinePaths: getCurrentTimelinePaths(),
                 directorPlanPath: state.workspace.director_plan_path,
               });
             }
@@ -1646,6 +1880,19 @@
         });
       } catch (err) {
         showErrorBanner(`启动风格提取失败：${err.message}`);
+      }
+    });
+
+    window.addEventListener("beforeunload", () => {
+      stopPlaybackSim();
+      clearJobWatchers();
+      if (state.beatPreviewTimer) {
+        clearTimeout(state.beatPreviewTimer);
+        state.beatPreviewTimer = null;
+      }
+      if (state.saveHintTimer) {
+        clearTimeout(state.saveHintTimer);
+        state.saveHintTimer = null;
       }
     });
   }

@@ -5,12 +5,12 @@
   "status": "ready",
   "effects_enabled": true,
   "source_videos": [
-    "D:\\expansion tools\\Cutcut\\references\\beat_sync\\01.mp4",
-    "D:\\expansion tools\\Cutcut\\references\\beat_sync\\02.mp4",
-    "D:\\expansion tools\\Cutcut\\references\\beat_sync\\03.mp4",
-    "D:\\expansion tools\\Cutcut\\references\\beat_sync\\04.mp4",
-    "D:\\expansion tools\\Cutcut\\references\\beat_sync\\05.mp4",
-    "D:\\expansion tools\\Cutcut\\references\\beat_sync\\06.mp4"
+    "references/beat_sync/01.mp4",
+    "references/beat_sync/02.mp4",
+    "references/beat_sync/03.mp4",
+    "references/beat_sync/04.mp4",
+    "references/beat_sync/05.mp4",
+    "references/beat_sync/06.mp4"
   ],
   "avg_shot_sec": 1.08,
   "hard_cut_ratio": 0.92,

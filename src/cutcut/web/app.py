@@ -17,10 +17,11 @@ from fastapi.staticfiles import StaticFiles
 
 from cutcut import __version__
 from cutcut.config import CutcutConfig
+from cutcut.director.audio import analyze_audio
 from cutcut.director.producer import align_plan_to_beats, compute_clip_beat_alignments
-from cutcut.director.styles import list_styles, set_default_style_in_config
+from cutcut.director.styles import list_styles, normalize_style_name, set_default_style_in_config
 from cutcut.models import HighlightClip, TimelinePlan
-from cutcut.web.jobs import PipelineJobManager
+from cutcut.web.jobs import JobConflictError, PipelineJobManager
 from cutcut.web.schemas import (
     AnalyzeBatchRequest,
     BeatPreviewRequest,
@@ -47,7 +48,7 @@ from cutcut.web.schemas import (
     StyleImportRequest,
     StyleUseRequest,
 )
-from cutcut.web.service import MatchTimelineService
+from cutcut.web.service import MatchTimelineService, require_within_roots
 
 
 def _resolve_static_dir() -> Path:
@@ -98,6 +99,13 @@ def create_app(
     def index_page() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
 
+    @app.get("/favicon.ico", include_in_schema=False)
+    def favicon_ico() -> FileResponse:
+        ico = STATIC_DIR / "icon.ico"
+        if not ico.is_file():
+            raise HTTPException(status_code=404, detail="Favicon unavailable")
+        return FileResponse(ico, media_type="image/x-icon")
+
     @app.get("/api/bootstrap")
     def bootstrap() -> dict[str, Any]:
         demos = svc.list_local_demos()
@@ -144,42 +152,83 @@ def create_app(
         thumb = svc.resolve_clip_thumbnail(project, clip_id)
         if thumb is None:
             raise HTTPException(status_code=404, detail="Thumbnail unavailable")
-        return FileResponse(thumb, media_type="image/jpeg")
+        return FileResponse(
+            thumb,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
 
     @app.post("/api/studio/plan/save")
     def save_studio_plan(req: SaveStudioPlanRequest) -> dict[str, Any]:
         try:
-            tl_path = Path(req.timeline_path).resolve()
-            if tl_path.exists() and req.timeline_selected:
+            work_and_out = (Path(cfg.workspace_dir), Path(cfg.output_dir))
+            out_and_work = (Path(cfg.output_dir), Path(cfg.workspace_dir))
+            tl_path = require_within_roots(
+                Path(req.timeline_path), work_and_out, label="timeline_path"
+            )
+            validated_sources = [
+                require_within_roots(Path(src), work_and_out, label="source_timeline_paths")
+                for src in req.source_timeline_paths
+            ]
+            validated_plan_path = (
+                require_within_roots(
+                    Path(req.director_plan_path), out_and_work, label="director_plan_path"
+                )
+                if req.director_plan_path
+                else None
+            )
+
+            if tl_path.exists() and (req.timeline_selected or req.timeline_favorites):
                 tl = TimelinePlan.load_json(tl_path)
                 for c in tl.clips:
                     if c.clip_id in req.timeline_selected:
                         c.selected = bool(req.timeline_selected[c.clip_id])
+                    if c.clip_id in req.timeline_favorites:
+                        fav_val = bool(req.timeline_favorites[c.clip_id])
+                        c.favorite = fav_val
+                        if fav_val and c.clip_id not in req.timeline_selected:
+                            c.selected = True
                 tl.save_json(tl_path)
 
-            # Persist per-clip selection back to source match timelines when previewing
-            # multiple matches in memory without a materialized work/compilation_* folder.
-            if req.timeline_selected and len(req.source_timeline_paths) > 1:
-                updates_by_tl: dict[Path, dict[str, bool]] = {}
+            # Persist per-clip selection & favorite flags back to source match timelines when
+            # previewing multiple matches in memory without a materialized compilation folder.
+            if (req.timeline_selected or req.timeline_favorites) and len(validated_sources) > 1:
+                sel_by_tl: dict[Path, dict[str, bool]] = {}
+                fav_by_tl: dict[Path, dict[str, bool]] = {}
                 for merged_cid, sel_val in req.timeline_selected.items():
                     match = re.match(r"^m(\d+)_(.+)$", merged_cid)
                     if not match:
                         continue
                     m_idx = int(match.group(1))
                     orig_cid = match.group(2)
-                    if 1 <= m_idx <= len(req.source_timeline_paths):
-                        src_tl = Path(req.source_timeline_paths[m_idx - 1]).resolve()
-                        updates_by_tl.setdefault(src_tl, {})[orig_cid] = bool(sel_val)
-                for src_tl, cid_map in updates_by_tl.items():
+                    if 1 <= m_idx <= len(validated_sources):
+                        src_tl = validated_sources[m_idx - 1]
+                        sel_by_tl.setdefault(src_tl, {})[orig_cid] = bool(sel_val)
+                for merged_cid, fav_val in req.timeline_favorites.items():
+                    match = re.match(r"^m(\d+)_(.+)$", merged_cid)
+                    if not match:
+                        continue
+                    m_idx = int(match.group(1))
+                    orig_cid = match.group(2)
+                    if 1 <= m_idx <= len(validated_sources):
+                        src_tl = validated_sources[m_idx - 1]
+                        fav_by_tl.setdefault(src_tl, {})[orig_cid] = bool(fav_val)
+                for src_tl in dict.fromkeys([*sel_by_tl.keys(), *fav_by_tl.keys()]):
                     if src_tl.exists() and src_tl != tl_path:
                         src_plan = TimelinePlan.load_json(src_tl)
+                        sel_map = sel_by_tl.get(src_tl, {})
+                        fav_map = fav_by_tl.get(src_tl, {})
                         for c in src_plan.clips:
-                            if c.clip_id in cid_map:
-                                c.selected = cid_map[c.clip_id]
+                            if c.clip_id in sel_map:
+                                c.selected = sel_map[c.clip_id]
+                            if c.clip_id in fav_map:
+                                c.favorite = fav_map[c.clip_id]
+                                if c.favorite and c.clip_id not in sel_map:
+                                    c.selected = True
                         src_plan.save_json(src_tl)
             saved_plan = None
-            if req.plan is not None and req.director_plan_path:
-                saved_plan = str(req.plan.save_json(Path(req.director_plan_path)).resolve())
+            if req.plan is not None and validated_plan_path is not None:
+                saved_plan = str(req.plan.save_json(validated_plan_path).resolve())
             return {"ok": True, "timeline_path": str(tl_path), "director_plan_path": saved_plan}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -191,8 +240,33 @@ def create_app(
             max(0.0, plan_copy.bgm_start_offset_sec + req.bgm_shift_sec), 3
         )
         if req.snap_beats:
-            beats = [c.target_beat_sec for c in plan_copy.active_clips if c.target_beat_sec]
-            rows = align_plan_to_beats(plan_copy, beats, fps=req.fps)
+            beats: list[float] = []
+            strong_beats: list[float] | None = None
+            if plan_copy.bgm_path:
+                bgm_file = Path(plan_copy.bgm_path)
+                if bgm_file.exists():
+                    try:
+                        analysis = analyze_audio(
+                            bgm_file,
+                            ffmpeg_path=cfg.render.ffmpeg_path,
+                        )
+                        beats = list(analysis.beats_sec)
+                        strong_beats = list(analysis.strong_beats_sec) or None
+                    except Exception:
+                        beats = []
+                        strong_beats = None
+            if not beats:
+                beats = [
+                    c.target_beat_sec
+                    for c in plan_copy.active_clips
+                    if c.target_beat_sec is not None
+                ]
+            rows = align_plan_to_beats(
+                plan_copy,
+                beats,
+                fps=req.fps,
+                strong_beats_sec=strong_beats,
+            )
         else:
             rows = compute_clip_beat_alignments(plan_copy, fps=req.fps)
         return [StudioBeatAlignmentItem(**asdict(r)) for r in rows]
@@ -200,8 +274,9 @@ def create_app(
     @app.post("/api/styles/use")
     def use_style(req: StyleUseRequest) -> dict[str, Any]:
         try:
+            clean_name = normalize_style_name(req.style_name)
             bp, cfg_file = set_default_style_in_config(
-                req.style_name, styles_dir=cfg.director.styles_dir
+                clean_name, styles_dir=cfg.director.styles_dir
             )
             cfg.director.default_style = bp.name
             return {"style": bp.model_dump(), "config_path": str(cfg_file.resolve())}
@@ -216,12 +291,17 @@ def create_app(
 
     @app.post("/api/jobs/record", response_model=JobStatusResponse)
     def start_record_job(req: RecordWorkspaceRequest) -> JobStatusResponse:
-        return jobs.start_record_job(
-            timeline_paths=req.timeline_paths,
-            quit_after_record=req.quit_after_record,
-            force=req.force,
-            dry_run=req.dry_run,
-        )
+        try:
+            return jobs.start_record_job(
+                timeline_paths=req.timeline_paths,
+                quit_after_record=req.quit_after_record,
+                force=req.force,
+                dry_run=req.dry_run,
+            )
+        except JobConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/jobs/direct", response_model=JobStatusResponse)
     def start_direct_job(req: DirectWorkspaceRequest) -> JobStatusResponse:
@@ -359,13 +439,18 @@ def create_app(
 
     @app.post("/api/jobs/run", response_model=JobStatusResponse)
     def start_pipeline_job(req: RunPipelineRequest) -> JobStatusResponse:
-        return jobs.start_job(
-            demo_path=req.demo_path,
-            player_steamid=req.player_steamid,
-            clips=req.clips,
-            dry_run=req.dry_run,
-            output_mp4=req.output_mp4,
-        )
+        try:
+            return jobs.start_job(
+                demo_path=req.demo_path,
+                player_steamid=req.player_steamid,
+                clips=req.clips,
+                dry_run=req.dry_run,
+                output_mp4=req.output_mp4,
+            )
+        except JobConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/jobs/{job_id}", response_model=JobStatusResponse)
     def get_job_status(job_id: str) -> JobStatusResponse:
@@ -382,22 +467,24 @@ def create_app(
         return status
 
     @app.get("/api/jobs/{job_id}/events")
-    async def stream_job_events(job_id: str) -> StreamingResponse:
+    async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
         if jobs.get_job(job_id) is None:
             raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
 
         async def event_stream() -> AsyncGenerator[str, None]:
-            last_payload = ""
+            last_version = -1
             while True:
-                status = jobs.get_job(job_id)
-                if status is None:
+                if await request.is_disconnected():
                     break
-                payload = json.dumps(status.model_dump(), ensure_ascii=False)
-                if payload != last_payload:
-                    last_payload = payload
+                status, version, exists = jobs.get_job_if_changed(job_id, last_version)
+                if not exists:
+                    break
+                if status is not None:
+                    last_version = version
+                    payload = json.dumps(status.model_dump(), ensure_ascii=False)
                     yield f"data: {payload}\n\n"
-                if status.status in ("completed", "failed"):
-                    break
+                    if status.status in ("completed", "failed"):
+                        break
                 await asyncio.sleep(0.25)
 
         return StreamingResponse(event_stream(), media_type="text/event-stream")

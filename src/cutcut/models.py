@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import glob
 import hashlib
+import os
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
@@ -127,6 +130,7 @@ class HighlightClip(BaseModel):
     kill_markers: list[KillMarker] = Field(default_factory=list)
     source: Literal["auto", "manual"] = "auto"
     selected: bool = True
+    favorite: bool = False
     source_match_index: int = 1
     source_map_name: str = ""
 
@@ -162,7 +166,14 @@ class TimelinePlan(BaseModel):
     def save_json(self, path: str | Path) -> Path:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(self.model_dump_json(indent=2), encoding="utf-8")
+        tmp = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            tmp.write_text(self.model_dump_json(indent=2), encoding="utf-8")
+            os.replace(tmp, target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+            raise
         return target
 
     @classmethod

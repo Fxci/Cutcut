@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import bz2
 import contextlib
+import os
 import re
 import shutil
 import socket
 import subprocess
+import threading
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
 from urllib.parse import quote
@@ -19,6 +22,13 @@ from cutcut.composer.ffmpeg import inspect_ffmpeg
 from cutcut.config import CutcutConfig, HighlightRulesConfig
 from cutcut.demo.detector import detect_highlights
 from cutcut.demo.parser import parse_demo
+from cutcut.director.audio import (
+    CONTACT_SHEET_CLIPS_PER_SHEET,
+    CONTACT_SHEET_LABEL_HEIGHT,
+    CONTACT_SHEET_PAD,
+    CONTACT_SHEET_THUMB_HEIGHT,
+    CONTACT_SHEET_THUMB_WIDTH,
+)
 from cutcut.director.bridge import probe_director_runtimes
 from cutcut.director.local_llm import probe_local_llm
 from cutcut.director.models import DirectorPlan
@@ -50,17 +60,57 @@ from cutcut.web.schemas import (
     WorkspaceProjectItem,
 )
 
+_DECOMPRESS_LOCKS_GUARD = threading.Lock()
+_DECOMPRESS_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def require_within_roots(
+    path: Path | str,
+    roots: tuple[Path, ...],
+    *,
+    label: str = "路径",
+) -> Path:
+    """Resolve `path` and verify it lies inside at least one allowed root directory."""
+    if not str(path).strip():
+        raise ValueError(f"{label}不能为空。")
+    resolved = Path(path).resolve()
+    for root in roots:
+        if resolved.is_relative_to(root.resolve()):
+            return resolved
+    allowed = ", ".join(str(r.resolve()) for r in roots)
+    raise ValueError(f"{label}越界，仅允许访问配置的工作/输出目录 ({allowed}): {path}")
+
+
+def _decompress_lock(target: Path) -> threading.Lock:
+    key = target.resolve()
+    with _DECOMPRESS_LOCKS_GUARD:
+        lock = _DECOMPRESS_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _DECOMPRESS_LOCKS[key] = lock
+        return lock
+
 
 def _ensure_decompressed_demo(path: Path) -> Path:
     """Transparently decompress `.dem.bz2` archives next to the archive if needed."""
     if path.suffix.lower() != ".bz2":
         return path
     target = path.with_suffix("")  # foo.dem.bz2 -> foo.dem
-    if target.exists() and target.stat().st_size > 0:
+    with _decompress_lock(target):
+        if target.exists() and target.stat().st_size > 0:
+            return target
+        tmp = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with bz2.open(path, "rb") as src, tmp.open("wb") as dst:
+                shutil.copyfileobj(src, dst, length=1024 * 1024)
+            if tmp.stat().st_size == 0:
+                raise OSError(f"Decompressed demo archive is empty: {path}")
+            os.replace(tmp, target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+            raise
         return target
-    with bz2.open(path, "rb") as src, target.open("wb") as dst:
-        shutil.copyfileobj(src, dst, length=1024 * 1024)
-    return target
 
 
 class MatchTimelineService:
@@ -77,6 +127,28 @@ class MatchTimelineService:
         self._parser_fn = parser_fn
         self._max_cached = max_cached_matches
         self._cache: OrderedDict[str, MatchData] = OrderedDict()
+        self._cache_lock = threading.RLock()
+        self._match_locks_guard = threading.Lock()
+        self._match_locks: dict[str, threading.Lock] = {}
+        self._thumb_locks_guard = threading.Lock()
+        self._thumb_locks: dict[tuple[str, str], threading.Lock] = {}
+        self._thumb_ffmpeg_sem = threading.Semaphore(3)
+
+    def _get_match_lock(self, cache_key: str) -> threading.Lock:
+        with self._match_locks_guard:
+            lock = self._match_locks.get(cache_key)
+            if lock is None:
+                lock = threading.Lock()
+                self._match_locks[cache_key] = lock
+            return lock
+
+    def _get_thumb_lock(self, key: tuple[str, str]) -> threading.Lock:
+        with self._thumb_locks_guard:
+            lock = self._thumb_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._thumb_locks[key] = lock
+            return lock
 
     def list_local_demos(self, extra_dirs: list[Path] | None = None) -> list[DemoFileItem]:
         """Discover `.dem` and `.dem.bz2` files in common workspace/CS2 directories."""
@@ -124,15 +196,26 @@ class MatchTimelineService:
 
         effective_path = _ensure_decompressed_demo(raw_path)
         cache_key = str(effective_path.resolve())
-        if cache_key in self._cache:
-            self._cache.move_to_end(cache_key)
-            return self._cache[cache_key]
+        with self._cache_lock:
+            cached = self._cache.get(cache_key)
+            if cached is not None:
+                self._cache.move_to_end(cache_key)
+                return cached
 
-        match = self._parser_fn(effective_path)
-        self._cache[cache_key] = match
-        while len(self._cache) > self._max_cached:
-            self._cache.popitem(last=False)
-        return match
+        with self._get_match_lock(cache_key):
+            with self._cache_lock:
+                cached = self._cache.get(cache_key)
+                if cached is not None:
+                    self._cache.move_to_end(cache_key)
+                    return cached
+
+            match = self._parser_fn(effective_path)
+            with self._cache_lock:
+                self._cache[cache_key] = match
+                self._cache.move_to_end(cache_key)
+                while len(self._cache) > self._max_cached:
+                    self._cache.popitem(last=False)
+            return match
 
     def default_timeline_path(self, demo_path: str | Path) -> Path:
         stem = Path(demo_path).stem
@@ -528,6 +611,7 @@ class MatchTimelineService:
             score=max(first.score, second.score),
             source="manual",
             selected=first.selected or second.selected,
+            favorite=first.favorite or second.favorite,
         )
         return self.recalculate_clip(match, merged)
 
@@ -582,10 +666,15 @@ class MatchTimelineService:
             target_players=[player_name] if player_name else [],
             clips=normalized,
         )
-        target = (
+        raw_target = (
             Path(output_path)
             if output_path is not None
             else self.default_timeline_path(match.demo_path)
+        )
+        target = require_within_roots(
+            raw_target,
+            (Path(self.config.workspace_dir), Path(self.config.output_dir)),
+            label="output_path",
         )
         saved = plan.save_json(target)
         return saved, plan
@@ -829,9 +918,7 @@ class MatchTimelineService:
         for root_raw in (self.config.workspace_dir, self.config.output_dir):
             root_path = Path(root_raw).resolve()
             candidate = (root_path / project_rel).resolve()
-            try:
-                candidate.relative_to(root_path)
-            except ValueError:
+            if not candidate.is_relative_to(root_path):
                 continue
             if (candidate / "timeline.json").exists():
                 project_dir = candidate
@@ -848,218 +935,282 @@ class MatchTimelineService:
         if cached.exists() and cached.stat().st_size > 0:
             return cached
 
-        tl = TimelinePlan.load_json(tl_file)
-        lookup_id = re.sub(r"__s\d+$", "", clip_id)
-        clip_idx = next(
-            (i for i, c in enumerate(tl.clips) if c.clip_id in (clip_id, lookup_id)),
-            None,
-        )
-        clip = tl.clips[clip_idx] if clip_idx is not None else None
-        if clip is None:
+        with self._get_thumb_lock((str(project_dir), safe_id)):
+            if cached.exists() and cached.stat().st_size > 0:
+                return cached
+
+            tl = TimelinePlan.load_json(tl_file)
+            lookup_id = re.sub(r"__s\d+$", "", clip_id)
+            clip = next((c for c in tl.clips if c.clip_id in (clip_id, lookup_id)), None)
+            if clip is None:
+                return None
+
+            # Match `build_contact_sheets` index basis: selected recorded clips on disk;
+            # fall back to selected clips (then all clips) for offline synthetic sheets.
+            recorded_selected = [
+                c
+                for c in tl.clips
+                if c.selected and c.recorded_path and Path(c.recorded_path).exists()
+            ]
+            if recorded_selected:
+                sheet_idx = next(
+                    (
+                        i
+                        for i, c in enumerate(recorded_selected)
+                        if c.clip_id in (clip_id, lookup_id)
+                    ),
+                    None,
+                )
+            else:
+                selected_clips = [c for c in tl.clips if c.selected]
+                sheet_idx = next(
+                    (
+                        i
+                        for i, c in enumerate(selected_clips)
+                        if c.clip_id in (clip_id, lookup_id)
+                    ),
+                    None,
+                )
+                if sheet_idx is None:
+                    sheet_idx = next(
+                        (i for i, c in enumerate(tl.clips) if c.clip_id in (clip_id, lookup_id)),
+                        None,
+                    )
+
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            tmp = cache_dir / f".{safe_id}.{os.getpid()}.{threading.get_ident()}.tmp.jpg"
+
+            # Tier 1: Crop directly from existing contact sheet (works 100% offline without FFmpeg)
+            if sheet_idx is not None:
+                page_num = sheet_idx // CONTACT_SHEET_CLIPS_PER_SHEET + 1
+                row = sheet_idx % CONTACT_SHEET_CLIPS_PER_SHEET
+                sheet_path = project_dir / f"director_contact_sheet_p{page_num}.jpg"
+                if not sheet_path.exists() and page_num == 1:
+                    sheet_path = project_dir / "director_contact_sheet.jpg"
+                if sheet_path.exists():
+                    col_step = CONTACT_SHEET_THUMB_WIDTH + CONTACT_SHEET_PAD
+                    row_step = (
+                        CONTACT_SHEET_THUMB_HEIGHT
+                        + CONTACT_SHEET_LABEL_HEIGHT
+                        + CONTACT_SHEET_PAD
+                    )
+                    try:
+                        import numpy as np
+                        from PIL import Image
+
+                        with Image.open(sheet_path) as sheet:
+                            best_crop = None
+                            best_score = -1.0
+                            for col in (1, 2, 0):
+                                x = CONTACT_SHEET_PAD + col * col_step
+                                y = CONTACT_SHEET_PAD + row * row_step + CONTACT_SHEET_LABEL_HEIGHT
+                                if (
+                                    x + CONTACT_SHEET_THUMB_WIDTH <= sheet.width
+                                    and y + CONTACT_SHEET_THUMB_HEIGHT <= sheet.height
+                                ):
+                                    crop = sheet.crop(
+                                        (
+                                            x,
+                                            y,
+                                            x + CONTACT_SHEET_THUMB_WIDTH,
+                                            y + CONTACT_SHEET_THUMB_HEIGHT,
+                                        )
+                                    )
+                                    arr = np.asarray(crop, dtype=np.float32)
+                                    score = float(arr.std()) + 0.3 * float(arr.mean())
+                                    if col == 1 and arr.std() > 28 and arr.mean() > 25:
+                                        best_crop = crop
+                                        break
+                                    if score > best_score:
+                                        best_score = score
+                                        best_crop = crop
+                            if best_crop is not None:
+                                best_crop.save(tmp, format="JPEG", quality=80)
+                                os.replace(tmp, cached)
+                                return cached
+                    except Exception:
+                        with contextlib.suppress(OSError):
+                            tmp.unlink(missing_ok=True)
+
+            # Tier 2: Extract 1 keyframe via FFmpeg from local recorded MP4
+            if clip.recorded_path and Path(clip.recorded_path).exists():
+                ffmpeg_exe = shutil.which(self.config.render.ffmpeg_path)
+                if ffmpeg_exe:
+                    ts = max(0.0, clip.trim_start_sec) + (
+                        clip.kill_markers[0].offset_sec
+                        if clip.kill_markers
+                        else clip.duration_sec * 0.5
+                    )
+                    with self._thumb_ffmpeg_sem:
+                        try:
+                            proc = subprocess.run(
+                                [
+                                    ffmpeg_exe,
+                                    "-y",
+                                    "-hide_banner",
+                                    "-loglevel",
+                                    "error",
+                                    "-ss",
+                                    f"{ts:.3f}",
+                                    "-i",
+                                    str(clip.recorded_path),
+                                    "-vframes",
+                                    "1",
+                                    "-vf",
+                                    "scale=384:216:force_original_aspect_ratio=decrease,"
+                                    "pad=384:216:(ow-iw)/2:(oh-ih)/2",
+                                    "-f",
+                                    "image2",
+                                    str(tmp),
+                                ],
+                                capture_output=True,
+                                check=False,
+                                timeout=10,
+                            )
+                            if proc.returncode == 0 and tmp.exists() and tmp.stat().st_size > 0:
+                                os.replace(tmp, cached)
+                                return cached
+                        except subprocess.TimeoutExpired:
+                            return None
+                        finally:
+                            with contextlib.suppress(OSError):
+                                tmp.unlink(missing_ok=True)
+
             return None
-
-        cache_dir.mkdir(parents=True, exist_ok=True)
-
-        # Tier 1: Crop directly from existing contact sheet (works 100% offline without FFmpeg)
-        if clip_idx is not None:
-            page_num = clip_idx // 8 + 1
-            row = clip_idx % 8
-            sheet_path = project_dir / f"director_contact_sheet_p{page_num}.jpg"
-            if not sheet_path.exists() and page_num == 1:
-                sheet_path = project_dir / "director_contact_sheet.jpg"
-            if sheet_path.exists():
-                try:
-                    import numpy as np
-                    from PIL import Image
-
-                    with Image.open(sheet_path) as sheet:
-                        best_crop = None
-                        best_score = -1.0
-                        for col in (1, 2, 0):
-                            x = 8 + col * 328
-                            y = 8 + row * 214 + 26
-                            if x + 320 <= sheet.width and y + 180 <= sheet.height:
-                                crop = sheet.crop((x, y, x + 320, y + 180))
-                                arr = np.asarray(crop, dtype=np.float32)
-                                score = float(arr.std()) + 0.3 * float(arr.mean())
-                                if col == 1 and arr.std() > 28 and arr.mean() > 25:
-                                    best_crop = crop
-                                    break
-                                if score > best_score:
-                                    best_score = score
-                                    best_crop = crop
-                        if best_crop is not None:
-                            best_crop.save(cached, format="JPEG", quality=80)
-                            return cached
-                except Exception:
-                    pass
-
-        # Tier 2: Extract 1 keyframe via FFmpeg from local recorded MP4
-        if clip.recorded_path and Path(clip.recorded_path).exists():
-            ffmpeg_exe = shutil.which(self.config.render.ffmpeg_path)
-            if ffmpeg_exe:
-                ts = max(0.0, clip.trim_start_sec) + (
-                    clip.kill_markers[0].offset_sec
-                    if clip.kill_markers
-                    else clip.duration_sec * 0.5
-                )
-                proc = subprocess.run(
-                    [
-                        ffmpeg_exe,
-                        "-y",
-                        "-hide_banner",
-                        "-loglevel",
-                        "error",
-                        "-ss",
-                        f"{ts:.3f}",
-                        "-i",
-                        str(clip.recorded_path),
-                        "-vframes",
-                        "1",
-                        "-vf",
-                        "scale=384:216:force_original_aspect_ratio=decrease,"
-                        "pad=384:216:(ow-iw)/2:(oh-ih)/2",
-                        str(cached),
-                    ],
-                    capture_output=True,
-                    check=False,
-                    timeout=10,
-                )
-                if proc.returncode == 0 and cached.exists():
-                    return cached
-
-        return None
 
     def run_doctor_diagnostics(self) -> DoctorReportResponse:
         """Run live local environment checks mirroring `cutcut doctor`."""
-        items: list[DoctorCheckItem] = []
 
-        ff = inspect_ffmpeg(self.config.render.ffmpeg_path)
-        if ff.available:
-            enc_list = ", ".join(ff.encoders) if ff.encoders else "仅基础编码器"
-            items.append(
-                DoctorCheckItem(
+        def _probe_ffmpeg() -> DoctorCheckItem:
+            ff = inspect_ffmpeg(self.config.render.ffmpeg_path)
+            if ff.available:
+                enc_list = ", ".join(ff.encoders) if ff.encoders else "仅基础编码器"
+                return DoctorCheckItem(
                     key="ffmpeg",
                     label="FFmpeg + 硬件编码",
                     status="ok" if ff.has_nvenc else "warn",
                     detail=f"可用编码器: {enc_list}",
                 )
-            )
-        else:
-            items.append(
-                DoctorCheckItem(
-                    key="ffmpeg",
-                    label="FFmpeg + 硬件编码",
-                    status="offline",
-                    detail="未在 PATH 中找到 ffmpeg（本机若为开发机可正常离线编辑与预览）",
-                )
+            return DoctorCheckItem(
+                key="ffmpeg",
+                label="FFmpeg + 硬件编码",
+                status="offline",
+                detail="未在 PATH 中找到 ffmpeg（本机若为开发机可正常离线编辑与预览）",
             )
 
-        cs2_exe = Path(self.config.cs2.exe_path)
-        items.append(
-            DoctorCheckItem(
-                key="cs2",
-                label=f"CS2 客户端 ({self.config.cs2.region or '默认区服'})",
-                status="ok" if cs2_exe.exists() else "warn",
-                detail=(
+        def _probe_cs2() -> DoctorCheckItem:
+            cs2_exe = Path(self.config.cs2.exe_path)
+            csgo_dir = Path(self.config.cs2.csgo_dir)
+            exe_ok = cs2_exe.exists()
+            dir_ok = csgo_dir.exists()
+            if exe_ok and dir_ok:
+                detail = (
                     f"已就绪 · spec_mode={self.config.cs2.spec_mode} · "
                     f"录完退出={'开' if self.config.cs2.quit_after_record else '关'}"
-                    if cs2_exe.exists()
-                    else f"未检测到 {cs2_exe}（请在 cutcut.toml 配置实际路径）"
-                ),
+                )
+            else:
+                missing: list[str] = []
+                if not exe_ok:
+                    missing.append(str(cs2_exe))
+                if not dir_ok:
+                    missing.append(str(csgo_dir))
+                detail = f"未检测到 {'、'.join(missing)}（请在 cutcut.toml 配置实际路径）"
+            return DoctorCheckItem(
+                key="cs2",
+                label=f"CS2 客户端 ({self.config.cs2.region or '默认区服'})",
+                status="ok" if (exe_ok and dir_ok) else "warn",
+                detail=detail,
             )
-        )
 
-        if self.config.recorder.backend == "obs":
-            obs_open = False
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-                sock.settimeout(0.35)
-                obs_open = sock.connect_ex((self.config.obs.host, self.config.obs.port)) == 0
-            if obs_open:
-                obs_client = OBSRecorderClient(self.config.obs)
-                try:
-                    obs_client.connect()
-                    rec_dir = obs_client.get_record_directory()
-                    cursor_warns = obs_client.cursor_sources()
-                    extra = (
-                        " · 录制时将自动关闭 cs2.exe 捕获光标"
-                        if any(t for _, _, t in cursor_warns)
-                        else ""
-                    )
-                    items.append(
-                        DoctorCheckItem(
+        def _probe_recorder() -> DoctorCheckItem:
+            if self.config.recorder.backend == "obs":
+                obs_open = False
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                    sock.settimeout(0.35)
+                    obs_open = sock.connect_ex((self.config.obs.host, self.config.obs.port)) == 0
+                if obs_open:
+                    obs_client = OBSRecorderClient(self.config.obs)
+                    try:
+                        obs_client.connect()
+                        rec_dir = obs_client.get_record_directory()
+                        cursor_warns = obs_client.cursor_sources()
+                        extra = (
+                            " · 录制时将自动关闭 cs2.exe 捕获光标"
+                            if any(t for _, _, t in cursor_warns)
+                            else ""
+                        )
+                        return DoctorCheckItem(
                             key="obs",
                             label="OBS Studio WebSocket",
                             status="ok",
                             detail=f"已连接 {self.config.obs.host}:{self.config.obs.port} "
                             f"(目录: {rec_dir}){extra}",
                         )
-                    )
-                except Exception as exc:
-                    items.append(
-                        DoctorCheckItem(
+                    except Exception as exc:
+                        return DoctorCheckItem(
                             key="obs",
                             label="OBS Studio WebSocket",
                             status="warn",
                             detail=f"端口开放但连接失败: {exc}",
                         )
-                    )
-                finally:
-                    obs_client.close()
-            else:
-                items.append(
-                    DoctorCheckItem(
-                        key="obs",
-                        label="OBS Studio WebSocket",
-                        status="offline",
-                        detail=(
-                            f"{self.config.obs.host}:{self.config.obs.port} "
-                            "未监听（请启动 OBS 并开启 WebSocket）"
-                        ),
-                    )
+                    finally:
+                        obs_client.close()
+                return DoctorCheckItem(
+                    key="obs",
+                    label="OBS Studio WebSocket",
+                    status="offline",
+                    detail=(
+                        f"{self.config.obs.host}:{self.config.obs.port} "
+                        "未监听（请启动 OBS 并开启 WebSocket）"
+                    ),
                 )
-        else:
             native_diag = inspect_native_capture(self.config.recorder)
-            items.append(
-                DoctorCheckItem(
-                    key="recorder",
-                    label="原生录屏 (WGC + WASAPI)",
-                    status="ok" if native_diag.available else "offline",
-                    detail=native_diag.detail,
-                )
+            return DoctorCheckItem(
+                key="recorder",
+                label="原生录屏 (WGC + WASAPI)",
+                status="ok" if native_diag.available else "offline",
+                detail=native_diag.detail,
             )
 
-        if self.config.director.provider == "local":
-            local_st = probe_local_llm(self.config.director)
-            if local_st.online and local_st.model_found:
-                dir_status = "ok"
-            elif local_st.online or self.config.director.local_server_cmd:
-                dir_status = "warn"
-            else:
-                dir_status = "offline"
-            items.append(
-                DoctorCheckItem(
+        def _probe_director() -> DoctorCheckItem:
+            if self.config.director.provider == "local":
+                local_st = probe_local_llm(self.config.director)
+                if local_st.online and local_st.model_found:
+                    dir_status = "ok"
+                elif local_st.online or self.config.director.local_server_cmd:
+                    dir_status = "warn"
+                else:
+                    dir_status = "offline"
+                return DoctorCheckItem(
                     key="director",
                     label=f"本地小模型导演 ({local_st.model})",
                     status=dir_status,
                     detail=local_st.detail,
                 )
-            )
-        else:
             runtimes = probe_director_runtimes(self.config.director)
             avail = [f"{name} ({rt.mode})" for name, rt in runtimes.items() if rt is not None]
-            items.append(
-                DoctorCheckItem(
-                    key="director",
-                    label="AI 导演 CLI (Codex / AGY)",
-                    status="ok" if avail else "warn",
-                    detail=(
-                        f"已检测到: {', '.join(avail)} · 默认模式 {self.config.director.mode}"
-                        if avail
-                        else "未检测到 agy/codex CLI，可切换本地小模型或使用本地 rule 规则卡点"
-                    ),
-                )
+            return DoctorCheckItem(
+                key="director",
+                label="AI 导演 CLI (Codex / AGY)",
+                status="ok" if avail else "warn",
+                detail=(
+                    f"已检测到: {', '.join(avail)} · 默认模式 {self.config.director.mode}"
+                    if avail
+                    else "未检测到 agy/codex CLI，可切换本地小模型或使用本地 rule 规则卡点"
+                ),
             )
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            fut_ffmpeg = pool.submit(_probe_ffmpeg)
+            fut_recorder = pool.submit(_probe_recorder)
+            fut_director = pool.submit(_probe_director)
+            cs2_item = _probe_cs2()
+            items = [
+                fut_ffmpeg.result(),
+                cs2_item,
+                fut_recorder.result(),
+                fut_director.result(),
+            ]
 
         ok_count = sum(1 for it in items if it.status == "ok")
         return DoctorReportResponse(ok_count=ok_count, total_count=len(items), items=items)

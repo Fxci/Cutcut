@@ -124,8 +124,8 @@ def test_detect_scene_cuts_parses_ffmpeg_stderr(tmp_path: Path) -> None:
 
 
 def test_win_to_wsl_path_and_runtime_resolution() -> None:
-    expected_wsl = "/mnt/d/Play/Cutcut/output/plan.json"
-    assert win_to_wsl_path(r"D:\Play\Cutcut\output\plan.json") == expected_wsl
+    expected_wsl = "/mnt/d/Cutcut/output/plan.json"
+    assert win_to_wsl_path(r"D:\Cutcut\output\plan.json") == expected_wsl
     assert win_to_wsl_path("/mnt/c/already/posix") == "/mnt/c/already/posix"
 
     # Auto mode: Windows native wins when present (desktop gaming PC scenario)
@@ -143,7 +143,7 @@ def test_win_to_wsl_path_and_runtime_resolution() -> None:
 
     def fake_wsl_runner(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
         wsl_calls.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0, stdout="/home/fxci/.local/bin/agy\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="/home/user/.local/bin/agy\n", stderr="")
 
     rt_wsl = resolve_cli_runtime(
         "agy",
@@ -154,7 +154,7 @@ def test_win_to_wsl_path_and_runtime_resolution() -> None:
     assert rt_wsl is not None
     assert rt_wsl.mode == "wsl"
     assert rt_wsl.wsl_distro == "Ubuntu-22.04"
-    assert rt_wsl.executable == "/home/fxci/.local/bin/agy"
+    assert rt_wsl.executable == "/home/user/.local/bin/agy"
     assert "-d" in wsl_calls[0] and "Ubuntu-22.04" in wsl_calls[0]
 
 
@@ -1792,3 +1792,706 @@ def test_target_duration_culling_allows_ai_elimination_and_caps_rule_plan(tmp_pa
     reconciled = _reconcile_ai_plan(raw_ai, tl, rule_plan, style, provider="codex")
     assert len(reconciled.active_clips) == 10
     assert len([c for c in reconciled.clips if not c.keep]) == 10
+
+
+def test_toml_injection_rejected_and_atomic_save_json(tmp_path: Path) -> None:
+    styles_dir = tmp_path / "styles"
+    ensure_style_library(styles_dir)
+
+    evil_style = tmp_path / "evil_style.json"
+    evil_bp = StyleBlueprint(name='evil"\n[render]\nencoder = "pwned')
+    evil_bp.save_json(evil_style)
+    # Atomic save leaves no sibling temp files behind
+    assert not list(tmp_path.glob("*.tmp"))
+
+    cfg_path = tmp_path / "cutcut.toml"
+    original_toml = 'workspace_dir = "work"\n[director]\ndefault_style = "native"\n'
+    cfg_path.write_text(original_toml, encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        set_default_style_in_config(str(evil_style), config_path=cfg_path, styles_dir=styles_dir)
+    assert cfg_path.read_text(encoding="utf-8") == original_toml
+
+    plan = DirectorPlan(demo_path="demo.dem")
+    plan_path = plan.save_json(tmp_path / "director_plan.json")
+    assert plan_path.exists()
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_extract_json_payload_scans_prose_braces_and_reexports() -> None:
+    from cutcut.director import bridge
+
+    assert extract_json_payload('Note {style}:\n{"a": 1}') == {"a": 1}
+    assert extract_json_payload('Prefix {x} and {y}:\n{"a": 1}\nFooter {z}') == {"a": 1}
+    assert callable(bridge._terminate_process_tree)
+    assert callable(bridge.extract_json_payload)
+    assert callable(bridge.to_openai_strict_schema)
+    assert callable(bridge._default_runner)
+    assert issubclass(bridge.UserCancelledError, RuntimeError)
+
+
+def test_reconcile_ai_plan_null_fields_clamping_and_seek_lead_in(tmp_path: Path) -> None:
+    from cutcut.director.engine import _build_rule_director_plan, _reconcile_ai_plan
+    from cutcut.models import HighlightClip, KillMarker, TimelinePlan
+
+    tl = TimelinePlan(
+        demo_path="demo.dem",
+        map_name="de_mirage",
+        target_players=["Fxci"],
+        clips=[
+            HighlightClip(
+                clip_id="c01",
+                round_num=1,
+                player_steamid="76561198000000001",
+                player_name="Fxci",
+                start_tick=100,
+                end_tick=484,
+                duration_sec=6.0,
+                trim_start_sec=1.5,
+                round_kill_count=3,
+                clip_kill_count=3,
+                score=40.0,
+                recorded_path=str(tmp_path / "c01.mp4"),
+                kill_markers=[KillMarker(tick=228, offset_sec=2.0, victim_name="A")],
+            ),
+            HighlightClip(
+                clip_id="c02",
+                round_num=2,
+                player_steamid="76561198000000001",
+                player_name="Fxci",
+                start_tick=1000,
+                end_tick=1768,
+                duration_sec=12.0,
+                trim_start_sec=2.5,
+                round_kill_count=2,
+                clip_kill_count=2,
+                score=35.0,
+                recorded_path=str(tmp_path / "c02.mp4"),
+                kill_markers=[KillMarker(tick=1192, offset_sec=3.0, victim_name="B")],
+            ),
+        ],
+    )
+    style = StyleBlueprint(
+        name="reconcile_edge",
+        effects_enabled=True,
+        min_clip_speed=0.95,
+        max_clip_speed=1.05,
+        min_keep_ratio=0.75,
+        outro_slowmo_sec=1.0,
+        outro_slowmo_speed=0.5,
+    )
+    baseline = _build_rule_director_plan(tl, style)
+
+    # 1. `clips: None` raises ValueError cleanly instead of TypeError
+    with pytest.raises(ValueError, match="candidate clip_id"):
+        _reconcile_ai_plan({"clips": None}, tl, baseline, style, provider="local")
+
+    # 2. Null/out-of-range numeric fields are safely coerced/clamped and >8s restored clip
+    # preserves orig.trim_start_sec (2.5s seek lead-in).
+    raw_messy = {
+        "bgm_volume": 9.5,
+        "game_volume": -1.0,
+        "bgm_start_offset_sec": None,
+        "intro": {"enabled": True, "duration_sec": 99.0, "fade_sec": 5.0},
+        "outro": {"enabled": True, "duration_sec": -2.0, "fade_sec": -1.0},
+        "clips": [
+            {
+                "clip_id": "c01",
+                "keep": True,
+                "order_index": None,
+                "trim_start_sec": None,
+                "duration_sec": 5.0,
+                "speed": None,
+                "target_beat_sec": None,
+                "tail_slowmo_sec": 9.0,
+                "tail_slowmo_speed": 0.05,
+                "kill_offsets_sec": [2.0],
+            },
+            {
+                "clip_id": "c02",
+                "keep": False,
+                "order_index": None,
+                "trim_start_sec": 0.0,
+                "duration_sec": 12.0,
+                "speed": None,
+                "reason": "为了控时跳过",
+            },
+        ],
+    }
+    plan = _reconcile_ai_plan(raw_messy, tl, baseline, style, provider="local")
+    assert plan.bgm_volume == 1.5
+    assert plan.game_volume == 0.0
+    assert plan.intro.duration_sec == 10.0
+    assert plan.outro.duration_sec == 0.0
+
+    c01 = next(c for c in plan.active_clips if c.clip_id == "c01")
+    c02 = next(c for c in plan.active_clips if c.clip_id == "c02")
+    assert 0.95 <= c01.speed <= 1.05
+    assert 0.0 <= c01.tail_slowmo_sec <= 6.0
+    assert 0.25 <= c01.tail_slowmo_speed <= 1.0
+    # Restored >8s clip c02 preserves orig.trim_start_sec (2.5s) + burst offset (3.0 - 2.0 = 1.0s)
+    assert c02.trim_start_sec >= 2.5
+    assert c02.trim_start_sec == pytest.approx(3.5)
+    assert c02.duration_sec == pytest.approx(4.2)
+
+
+def test_default_runner_cancel_reaps_subprocess_and_parallel_probe(monkeypatch) -> None:
+    import threading
+
+    from cutcut.director import bridge
+
+    spawned: list[subprocess.Popen[str]] = []
+    real_popen = subprocess.Popen
+
+    def _tracking_popen(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        if args and isinstance(args[0], list) and args[0] and args[0][0] == sys.executable:
+            spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(bridge.subprocess, "Popen", _tracking_popen)
+    cancel_ev = threading.Event()
+    timer = threading.Timer(0.15, cancel_ev.set)
+    timer.start()
+    try:
+        with pytest.raises(bridge.UserCancelledError):
+            _default_runner(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                input_text="payload",
+                timeout=10,
+                cancel_event=cancel_ev,
+            )
+    finally:
+        timer.cancel()
+
+    assert len(spawned) == 1
+    assert spawned[0].poll() is not None
+
+    # Already-exited process must no-op without invoking taskkill
+    from cutcut.director import llm_utils
+
+    taskkill_called = False
+
+    def _fail_if_taskkill(*_a, **_kw):
+        nonlocal taskkill_called
+        taskkill_called = True
+        raise AssertionError("taskkill should not run on an already-exited process")
+
+    monkeypatch.setattr(llm_utils.subprocess, "run", _fail_if_taskkill)
+    llm_utils.terminate_process_tree(spawned[0])
+    assert taskkill_called is False
+
+    runtimes = bridge.probe_director_runtimes(
+        DirectorConfig(execution_env="native"),
+        which_fn=lambda n: f"C:\\bin\\{n}.exe" if n == "codex" else None,
+    )
+    assert set(runtimes.keys()) == {"agy", "codex"}
+    assert runtimes["agy"] is None
+    assert runtimes["codex"] is not None and runtimes["codex"].executable == r"C:\bin\codex.exe"
+
+
+def test_analyze_audio_pcm_guard_cache_and_chunked_stft_parity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from cutcut.director import audio as audio_mod
+
+    # 1. Non-multiple-of-4 PCM bytes never raise ValueError in np.frombuffer
+    dummy_audio = tmp_path / "song.mp3"
+    dummy_audio.write_bytes(b"fake-mp3-bytes")
+    raw_pcm = np.zeros(22050, dtype=np.float32).tobytes() + b"\x01\x02\x03"
+    assert len(raw_pcm) % 4 == 3
+    res_odd = audio_mod.analyze_audio(
+        dummy_audio,
+        runner=lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout=raw_pcm, stderr=b""),
+    )
+    assert res_odd.duration_sec == 1.0
+
+    # 2. LRU cache hit avoids re-invoking default runner and returns isolated deep copy
+    with audio_mod._AUDIO_CACHE_LOCK:
+        audio_mod._AUDIO_CACHE.clear()
+    calls = 0
+
+    def _counting_run_bytes(cmd: list[str]) -> subprocess.CompletedProcess[bytes]:
+        nonlocal calls
+        calls += 1
+        return subprocess.CompletedProcess(cmd, 0, stdout=raw_pcm, stderr=b"")
+
+    monkeypatch.setattr(audio_mod, "_run_bytes", _counting_run_bytes)
+    first = audio_mod.analyze_audio(dummy_audio)
+    first.beats_sec.append(999.0)
+    second = audio_mod.analyze_audio(dummy_audio)
+    assert calls == 1
+    assert 999.0 not in second.beats_sec
+
+    # 3. Chunked STFT across >2048 frames matches single-shot STFT numerically
+    sr = 22050
+    dur = 35.0  # ~3010 frames -> crosses the 2048-frame chunk boundary
+    n = int(sr * dur)
+    samples = np.zeros(n, dtype=np.float32)
+    step = 60.0 / 120.0
+    t = 0.25
+    while t < dur - 0.1:
+        idx = int(t * sr)
+        amp = 1.0 if t >= 18.0 else 0.3
+        click_len = min(800, n - idx)
+        env = np.exp(-np.linspace(0, 7, click_len, dtype=np.float32))
+        tone = np.sin(2 * np.pi * 100.0 * np.arange(click_len) / sr).astype(np.float32)
+        samples[idx : idx + click_len] += amp * env * tone
+        t += step
+
+    chunked_res = analyze_waveform(samples, sample_rate=sr, audio_path="parity.mp3")
+    monkeypatch.setattr(audio_mod, "_STFT_CHUNK_FRAMES", 100000)
+    unchunked_res = analyze_waveform(samples, sample_rate=sr, audio_path="parity.mp3")
+    assert chunked_res.bpm == unchunked_res.bpm
+    assert chunked_res.drop_sec == unchunked_res.drop_sec
+    assert chunked_res.beats_sec == unchunked_res.beats_sec
+    assert chunked_res.strong_beats_sec == unchunked_res.strong_beats_sec
+
+
+def test_producer_silent_clip_injection_all_branches_and_produce(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cutcut.composer import ffmpeg as ffmpeg_mod
+
+    src = tmp_path / "silent.mp4"
+    src.write_bytes(b"video-only")
+    out = tmp_path / "prep.mp4"
+
+    # 1. Normal 16:9 (speed == 1.0 and speed != 1.0)
+    prod_16 = DirectorProducer(RenderConfig(encoder="h264_nvenc", fps=60))
+    for speed in (1.0, 1.25):
+        cmd = prod_16.build_prepare_clip_command(
+            src,
+            out,
+            trim_start_sec=0.5,
+            duration_sec=4.0,
+            speed=speed,
+            encoder="h264_nvenc",
+            has_audio=False,
+        )
+        joined = " ".join(cmd)
+        assert "anullsrc=channel_layout=stereo:sample_rate=48000" in joined
+        assert "-map" in cmd and "1:a" in cmd
+        assert "0:a" not in joined
+
+    # 2. 9:16 blur_pad (speed == 1.0 and speed != 1.0)
+    prod_blur = DirectorProducer(
+        RenderConfig(encoder="h264_nvenc", fps=60),
+        aspect_ratio="9:16",
+        vertical_layout="blur_pad",
+    )
+    cmd_blur_1x = prod_blur.build_prepare_clip_command(
+        src,
+        out,
+        trim_start_sec=0.5,
+        duration_sec=4.0,
+        speed=1.0,
+        encoder="h264_nvenc",
+        has_audio=False,
+    )
+    assert "anullsrc=channel_layout=stereo:sample_rate=48000" in " ".join(cmd_blur_1x)
+    assert "1:a" in cmd_blur_1x
+    assert "0:a" not in " ".join(cmd_blur_1x)
+
+    cmd_blur_fast = prod_blur.build_prepare_clip_command(
+        src,
+        out,
+        trim_start_sec=0.5,
+        duration_sec=4.0,
+        speed=1.2,
+        encoder="h264_nvenc",
+        has_audio=False,
+    )
+    fc_blur_fast = cmd_blur_fast[cmd_blur_fast.index("-filter_complex") + 1]
+    assert "anullsrc=channel_layout=stereo:sample_rate=48000" in " ".join(cmd_blur_fast)
+    assert "[1:a]atempo=1.200000[aout]" in fc_blur_fast
+    assert "0:a" not in " ".join(cmd_blur_fast)
+
+    # 3. tail_slowmo in both linear 16:9 and complex 9:16 blur_pad
+    for prod in (prod_16, prod_blur):
+        cmd_slow = prod.build_prepare_clip_command(
+            src,
+            out,
+            trim_start_sec=0.5,
+            duration_sec=5.0,
+            speed=1.02,
+            encoder="h264_nvenc",
+            tail_slowmo_sec=0.8,
+            tail_slowmo_speed=0.5,
+            has_audio=False,
+        )
+        fc_slow = cmd_slow[cmd_slow.index("-filter_complex") + 1]
+        assert "anullsrc=channel_layout=stereo:sample_rate=48000" in " ".join(cmd_slow)
+        assert "[1:a]asplit=2[as1][as2]" in fc_slow
+        assert "0:a" not in " ".join(cmd_slow)
+
+    # 4. Non-dry-run produce() auto-detects silent MP4 via mocked ffprobe
+    monkeypatch.setattr(
+        ffmpeg_mod,
+        "default_ffmpeg_runner",
+        lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+    )
+
+    def _fake_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        if "-show_entries" in cmd:
+            payload = json.dumps(
+                {
+                    "streams": [
+                        {"codec_type": "video", "duration": "3.0"},
+                        {"codec_type": "audio", "duration": "3.0"},
+                    ]
+                }
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout=payload, stderr="")
+        dest = Path(cmd[-1])
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"mp4")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    plan = DirectorPlan(
+        demo_path="silent.dem",
+        intro=IntroCardSpec(enabled=False, duration_sec=0.0, fade_sec=0.0),
+        outro=OutroCardSpec(enabled=False, duration_sec=0.0, fade_sec=0.0),
+        clips=[
+            DirectedClipSpec(
+                clip_id="c1",
+                source_path=str(src),
+                order_index=0,
+                duration_sec=3.0,
+                transition_after="flash_black",
+                transition_duration_sec=0.2,
+            ),
+            DirectedClipSpec(
+                clip_id="c2",
+                source_path=str(src),
+                order_index=1,
+                duration_sec=3.0,
+                transition_after="hard_cut",
+                transition_duration_sec=0.0,
+            ),
+        ],
+    )
+    prod_run = DirectorProducer(RenderConfig(encoder="libx264", fps=60), runner=_fake_runner)
+    _, cmds = prod_run.produce(plan, tmp_path / "out.mp4", work_dir=tmp_path / "stage")
+    for prep_cmd in cmds[:2]:
+        joined = " ".join(prep_cmd)
+        assert "anullsrc=channel_layout=stereo:sample_rate=48000" in joined
+        assert "1:a" in prep_cmd
+        assert "0:a" not in joined
+
+
+@pytest.mark.skipif(
+    not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="requires FFmpeg"
+)
+def test_producer_renders_real_video_only_mp4_with_blur_pad_and_slowmo(tmp_path: Path) -> None:
+    silent_src = tmp_path / "video_only.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x90:r=60:d=3",
+            "-an",
+            "-c:v",
+            "libx264",
+            str(silent_src),
+        ],
+        check=True,
+    )
+    plan = DirectorPlan(
+        demo_path="silent_real.dem",
+        intro=IntroCardSpec(enabled=False, duration_sec=0.0, fade_sec=0.0),
+        outro=OutroCardSpec(enabled=False, duration_sec=0.0, fade_sec=0.0),
+        clips=[
+            DirectedClipSpec(
+                clip_id="s1",
+                source_path=str(silent_src),
+                order_index=0,
+                trim_start_sec=0.2,
+                duration_sec=1.2,
+                speed=1.2,
+                transition_after="flash_black",
+                transition_duration_sec=0.15,
+            ),
+            DirectedClipSpec(
+                clip_id="s2",
+                source_path=str(silent_src),
+                order_index=1,
+                trim_start_sec=0.2,
+                duration_sec=1.5,
+                speed=1.0,
+                tail_slowmo_sec=0.5,
+                tail_slowmo_speed=0.5,
+                transition_after="hard_cut",
+                transition_duration_sec=0.0,
+            ),
+        ],
+    )
+    prod = DirectorProducer(
+        RenderConfig(encoder="libx264", fps=60),
+        width=90,
+        height=160,
+        aspect_ratio="9:16",
+        vertical_layout="blur_pad",
+    )
+    out_mp4, _ = prod.produce(plan, tmp_path / "silent_merged.mp4", work_dir=tmp_path / "stage")
+    assert out_mp4.exists()
+    assert prod._video_duration(out_mp4, check_audio=True) > 2.5
+
+
+def test_producer_sanitizes_traversal_clip_ids_inside_staging(tmp_path: Path) -> None:
+    plan = DirectorPlan(
+        demo_path="evil.dem",
+        intro=IntroCardSpec(enabled=False, duration_sec=0.0, fade_sec=0.0),
+        outro=OutroCardSpec(enabled=False, duration_sec=0.0, fade_sec=0.0),
+        clips=[
+            DirectedClipSpec(
+                clip_id="../../escape",
+                source_path=str(tmp_path / "raw1.mp4"),
+                order_index=0,
+                duration_sec=3.0,
+            ),
+            DirectedClipSpec(
+                clip_id="../../..",
+                source_path=str(tmp_path / "raw2.mp4"),
+                order_index=1,
+                duration_sec=3.0,
+            ),
+        ],
+    )
+    staging = tmp_path / "director_stage"
+    prod = DirectorProducer(RenderConfig(encoder="libx264", fps=60))
+    _, cmds = prod.produce(plan, tmp_path / "out.mp4", work_dir=staging, dry_run=True)
+
+    staging_root = staging.resolve()
+    prep_outputs = [Path(cmd[-1]) for cmd in cmds[:2]]
+    assert len({p.name for p in prep_outputs}) == 2
+    for p in prep_outputs:
+        assert p.resolve().is_relative_to(staging_root)
+        assert ".." not in p.name
+
+
+def test_xfade_boundary_parity_and_beat_alignment_strong_beats_with_tail_slowmo(
+    tmp_path: Path,
+) -> None:
+    import re
+
+    from cutcut.director.producer import _clip_output_duration_sec
+
+    plan = DirectorPlan(
+        demo_path="parity.dem",
+        intro=IntroCardSpec(enabled=True, duration_sec=1.15, fade_sec=0.2),
+        outro=OutroCardSpec(enabled=True, duration_sec=1.8, fade_sec=0.2),
+        clips=[
+            DirectedClipSpec(
+                clip_id="c1",
+                source_path=str(tmp_path / "c1.mp4"),
+                order_index=0,
+                duration_sec=3.33,
+                speed=1.03,
+                transition_after="hard_cut",
+                transition_duration_sec=0.0,
+            ),
+            DirectedClipSpec(
+                clip_id="c2",
+                source_path=str(tmp_path / "c2.mp4"),
+                order_index=1,
+                duration_sec=4.17,
+                speed=0.97,
+                transition_after="whip_left",
+                transition_duration_sec=0.22,
+            ),
+            DirectedClipSpec(
+                clip_id="c3",
+                source_path=str(tmp_path / "c3.mp4"),
+                order_index=2,
+                duration_sec=4.8,
+                speed=1.0,
+                tail_slowmo_sec=0.9,
+                tail_slowmo_speed=0.5,
+                transition_after="crossfade",
+                transition_duration_sec=0.3,
+            ),
+        ],
+    )
+
+    alignments = compute_clip_beat_alignments(plan, fps=60)
+    assert len(alignments) == 3
+
+    prod = DirectorProducer(RenderConfig(encoder="libx264", fps=60))
+    segments = [
+        (tmp_path / "00_intro.mp4", plan.intro.duration_sec, "flash_black", 0.25),
+        *[
+            (
+                tmp_path / f"{c.clip_id}.mp4",
+                _clip_output_duration_sec(c, fps=60),
+                c.transition_after,
+                c.transition_duration_sec,
+            )
+            for c in plan.active_clips
+        ],
+        (tmp_path / "99_outro.mp4", plan.outro.duration_sec, "hard_cut", 0.0),
+    ]
+    merge_cmd = prod.build_transition_merge_command(segments, tmp_path / "merged.mp4", "libx264")
+    fc = merge_cmd[merge_cmd.index("-filter_complex") + 1]
+    xfade_offsets = [float(m) for m in re.findall(r"offset=([0-9]+\.[0-9]+)", fc)]
+    # 5 segments (intro + 3 clips + outro) => 4 boundaries; first 3 are the 3 clip start times
+    assert len(xfade_offsets) == 4
+    for row, offset in zip(alignments, xfade_offsets[:3], strict=True):
+        assert row.start_sec == pytest.approx(round(offset, 4), abs=1e-6)
+
+    # align_plan_to_beats: prefers strong_beats_sec within max_shift_sec AND respects tail_slowmo
+    beats = [1.0, 1.5, 2.0, 2.18, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0]
+    strong_beats = [2.0, 4.0]
+    plan_align = DirectorPlan(
+        demo_path="beats.dem",
+        bgm_path=str(tmp_path / "bgm.mp3"),
+        bgm_start_offset_sec=0.0,
+        bgm_volume=0.8,
+        intro=IntroCardSpec(enabled=False, duration_sec=0.0, fade_sec=0.0),
+        outro=OutroCardSpec(enabled=False, duration_sec=0.0, fade_sec=0.0),
+        clips=[
+            DirectedClipSpec(
+                clip_id="prefer_strong",
+                source_path=str(tmp_path / "p1.mp4"),
+                order_index=0,
+                trim_start_sec=2.0,
+                duration_sec=4.0,
+                speed=1.0,
+                # kill at 2.15s is closer to weak beat 2.18 (+0.03s) than strong beat 2.0 (-0.15s),
+                # but strong beat 2.0 is within max_shift_sec=0.25 so it must lock to 2.0.
+                kill_offsets_sec=[2.15],
+                transition_after="hard_cut",
+                transition_duration_sec=0.0,
+            ),
+            DirectedClipSpec(
+                clip_id="slowmo_guard",
+                source_path=str(tmp_path / "p2.mp4"),
+                order_index=1,
+                trim_start_sec=2.0,
+                duration_sec=5.0,
+                speed=1.0,
+                tail_slowmo_sec=1.5,
+                tail_slowmo_speed=0.5,
+                # normal_limit = 3.5s, kill at 3.30s -> cannot shift negative beyond -0.05s
+                # because kill_offset - shift must stay <= normal_limit - 0.15 = 3.35s!
+                kill_offsets_sec=[3.30],
+                transition_after="hard_cut",
+                transition_duration_sec=0.0,
+            ),
+        ],
+    )
+    # Clip 2 starts at 4.0s, kill_bgm=7.30s; strong beat at 7.50s (+0.20s -> shift -0.20s)
+    beats_ext = [*beats, 7.50]
+    strong_ext = [*strong_beats, 7.50]
+    aligned = align_plan_to_beats(
+        plan_align, beats_ext, strong_beats_sec=strong_ext, fps=60, max_shift_sec=0.25
+    )
+    assert aligned[0].target_beat_sec == 2.0
+    assert aligned[0].error_ms is not None and abs(aligned[0].error_ms) <= 2.0
+    # Second clip's negative shift is clamped by tail_slowmo normal_limit guard
+    c2 = plan_align.active_clips[1]
+    assert c2.kill_offsets_sec[-1] <= (c2.duration_sec - c2.tail_slowmo_sec - 0.15) + 1e-6
+    assert aligned[1].applied_shift_sec == pytest.approx(-0.05, abs=0.005)
+
+
+def test_favorite_clips_protected_from_rule_culling_and_ai_elimination(tmp_path: Path) -> None:
+    from cutcut.director.engine import (
+        _build_director_brief,
+        _build_director_prompt,
+        _build_rule_director_plan,
+        _reconcile_ai_plan,
+    )
+
+    match = build_sample_match()
+    plan = detect_highlights(match, players_filter=["Fxci"])
+    assert len(plan.clips) >= 3
+    plan.clips = plan.clips[:3]
+    for idx, c in enumerate(plan.clips):
+        c.recorded_path = str(tmp_path / f"clip{idx + 1:02d}.mp4")
+        c.duration_sec = 8.0
+        c.selected = True
+    # Mark lowest-scoring clip as favorite so budget culling would otherwise drop it
+    plan.clips[0].score = 100.0
+    plan.clips[1].score = 90.0
+    plan.clips[2].score = 5.0
+    plan.clips[2].favorite = True
+
+    style = StyleBlueprint(
+        name="tight_budget",
+        effects_enabled=True,
+        intro_duration_sec=0.0,
+        outro_duration_sec=0.0,
+        min_keep_ratio=0.0,
+        target_min_duration_sec=10.0,
+        target_max_duration_sec=16.0,
+    )
+
+    # 1. Rule director locks favorite clip even when score is lowest and duration budget is tight
+    rule_plan = _build_rule_director_plan(plan, style)
+    kept_rule_ids = {c.clip_id for c in rule_plan.active_clips}
+    assert plan.clips[2].clip_id in kept_rule_ids
+    assert plan.clips[0].clip_id in kept_rule_ids
+    assert plan.clips[1].clip_id not in kept_rule_ids
+
+    # 2. Brief & prompt expose favorite flag and inject hard constraint only when favorites exist
+    brief = _build_director_brief(plan, style, None)
+    assert brief["candidate_clips"][2]["favorite"] is True
+    assert brief["candidate_clips"][0]["favorite"] is False
+    prompt = _build_director_prompt(brief, include_schema=False)
+    assert "喜爱片段严禁淘汰" in prompt
+    assert plan.clips[2].clip_id in prompt
+
+    no_fav_plan = plan.model_copy(deep=True)
+    for c in no_fav_plan.clips:
+        c.favorite = False
+    prompt_no_fav = _build_director_prompt(
+        _build_director_brief(no_fav_plan, style, None), include_schema=False
+    )
+    assert "喜爱片段严禁淘汰" not in prompt_no_fav
+
+    # 3. _reconcile_ai_plan force-keeps favorite clips when AI drops (even with defect reason)
+    #    OR completely omits them, while respecting sub-clip splits where one sub-clip is kept.
+    plan.clips[1].favorite = True
+    plan.clips[0].favorite = True
+    baseline = _build_rule_director_plan(plan, style)
+    raw_ai_plan = {
+        "reasoning_summary": "AI 精简淘汰",
+        "clips": [
+            # Favorite clip 0 split into s1 (kept) & s2 (dropped) -> s1 satisfies protection
+            {
+                "clip_id": f"{plan.clips[0].clip_id}__s1",
+                "keep": True,
+                "order_index": 0,
+                "duration_sec": 3.0,
+                "reason": "保留精彩段",
+            },
+            {
+                "clip_id": f"{plan.clips[0].clip_id}__s2",
+                "keep": False,
+                "order_index": 1,
+                "duration_sec": 2.0,
+                "reason": "跳过空窗",
+            },
+            # Favorite clip 1 explicitly dropped by AI with defect reason -> must still be kept!
+            {
+                "clip_id": plan.clips[1].clip_id,
+                "keep": False,
+                "order_index": 2,
+                "duration_sec": 4.0,
+                "reason": "黑屏测试",
+            },
+            # Favorite clip 2 completely omitted by AI -> must be auto-added as keep=True!
+        ],
+    }
+    reconciled = _reconcile_ai_plan(raw_ai_plan, plan, baseline, style, provider="local")
+    kept_by_id = {c.clip_id: c for c in reconciled.active_clips}
+    assert f"{plan.clips[0].clip_id}__s1" in kept_by_id
+    assert f"{plan.clips[0].clip_id}__s2" not in kept_by_id
+    assert plan.clips[1].clip_id in kept_by_id
+    assert plan.clips[2].clip_id in kept_by_id
+    assert kept_by_id[plan.clips[2].clip_id].source_path == plan.clips[2].recorded_path
+    assert "强制保留 2 段用户喜爱片段" in reconciled.reasoning_summary

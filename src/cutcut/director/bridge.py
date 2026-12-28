@@ -8,106 +8,32 @@ import re
 import shlex
 import shutil
 import subprocess
-import sys
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 from cutcut.config import DirectorConfig
+from cutcut.director.llm_utils import (
+    UserCancelledError,
+    extract_json_payload,
+    terminate_process_tree,
+    to_openai_strict_schema,
+)
 
-
-class UserCancelledError(RuntimeError):
-    """Raised when a running director CLI process is manually terminated by the user."""
-
+_terminate_process_tree = terminate_process_tree
 
 RunnerFn = Callable[..., subprocess.CompletedProcess[str]]
 
 _DRIVE_RE = re.compile(r"^([A-Za-z]):[\\/](.*)$")
-_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", re.DOTALL | re.IGNORECASE)
-_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 _AGY_STDIN_INSTRUCTION = (
     "Follow all instructions, constraints, and data provided via stdin strictly, "
     "and return ONLY the required JSON object."
 )
-_STRICT_UNSUPPORTED_KEYS = frozenset(
-    {
-        "default",
-        "minimum",
-        "maximum",
-        "exclusiveMinimum",
-        "exclusiveMaximum",
-        "multipleOf",
-        "minLength",
-        "maxLength",
-        "pattern",
-        "format",
-        "minItems",
-        "maxItems",
-        "uniqueItems",
-    }
-)
-
-
-def to_openai_strict_schema(schema: dict[str, Any]) -> dict[str, Any]:
-    """Convert a Pydantic JSON Schema into OpenAI Strict Structured Outputs schema.
-
-    OpenAI `--output-schema` strict mode requires:
-    - Every object schema sets `"additionalProperties": false`
-    - Every key in `"properties"` appears in `"required"`
-    - No sibling keywords alongside `"$ref"`
-    - Unsupported validation keywords (`default`, `minimum`, `maximum`, etc.) removed
-    """
-
-    def _transform(node: Any) -> Any:
-        if isinstance(node, list):
-            return [_transform(item) for item in node]
-        if not isinstance(node, dict):
-            return node
-
-        # OpenAI strict mode forbids sibling keywords next to `$ref`
-        if "$ref" in node:
-            return {"$ref": node["$ref"]}
-
-        # Preserve numeric bounds in description before stripping unsupported keywords
-        bound_parts: list[str] = []
-        for k in ("minimum", "exclusiveMinimum", "maximum", "exclusiveMaximum"):
-            if k in node:
-                bound_parts.append(f"{k}={node[k]}")
-
-        out: dict[str, Any] = {}
-        for key, val in node.items():
-            if key in _STRICT_UNSUPPORTED_KEYS:
-                continue
-            if key in ("$defs", "definitions") and isinstance(val, dict):
-                out[key] = {dk: _transform(dv) for dk, dv in val.items()}
-            elif key == "properties" and isinstance(val, dict):
-                out[key] = {pk: _transform(pv) for pk, pv in val.items()}
-            elif key in ("items", "additionalProperties") and isinstance(val, dict):
-                out[key] = _transform(val)
-            elif key in ("anyOf", "oneOf", "allOf") and isinstance(val, list):
-                out[key] = [_transform(item) for item in val]
-            else:
-                out[key] = val
-
-        if bound_parts:
-            bounds_note = f"({', '.join(bound_parts)})"
-            existing_desc = str(out.get("description", "")).strip()
-            out["description"] = f"{existing_desc} {bounds_note}".strip()
-
-        if out.get("type") == "object" or "properties" in out:
-            out["type"] = "object"
-            props = out.get("properties")
-            if isinstance(props, dict):
-                out["required"] = list(props.keys())
-            out["additionalProperties"] = False
-
-        return out
-
-    return _transform(schema)
 
 
 @dataclass
@@ -135,23 +61,6 @@ def _coerce_text(data: str | bytes | None) -> str:
     return data
 
 
-def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
-    """Kill the spawned CLI and any Windows `.CMD` grandchild processes."""
-    if sys.platform == "win32":
-        try:
-            subprocess.run(
-                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                capture_output=True,
-                check=False,
-                timeout=10,
-            )
-            return
-        except Exception:
-            pass
-    with contextlib.suppress(OSError):
-        proc.kill()
-
-
 def _default_runner(
     cmd: list[str],
     *,
@@ -163,6 +72,9 @@ def _default_runner(
     on_soft_timeout: Callable[[float, str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    if cancel_event is not None and cancel_event.is_set():
+        raise UserCancelledError("任务已被用户手动终止。")
+
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE if input_text is not None else None,
@@ -185,7 +97,7 @@ def _default_runner(
         try:
             stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
         except subprocess.TimeoutExpired as exc:
-            _terminate_process_tree(proc)
+            terminate_process_tree(proc)
             try:
                 out_tail, err_tail = proc.communicate(timeout=5)
             except Exception:
@@ -198,6 +110,13 @@ def _default_runner(
                 output=merged_out,
                 stderr=merged_err,
             ) from exc
+        finally:
+            if proc.poll() is None:
+                terminate_process_tree(proc)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    with contextlib.suppress(BrokenPipeError, OSError, ValueError):
+                        stream.close()
         return subprocess.CompletedProcess(cmd, proc.returncode, stdout=stdout, stderr=stderr)
 
     # Streaming + soft-timeout + cancellable path (deadlock-free on Windows pipes)
@@ -211,9 +130,11 @@ def _default_runner(
         try:
             if input_text is not None:
                 proc.stdin.write(input_text)
-            proc.stdin.close()
-        except OSError:
+        except (BrokenPipeError, OSError, ValueError):
             pass
+        finally:
+            with contextlib.suppress(BrokenPipeError, OSError, ValueError):
+                proc.stdin.close()
 
     def _drain(stream: Any, target: list[str], *, emit: bool) -> None:
         if stream is None:
@@ -245,47 +166,52 @@ def _default_runner(
     start_ts = time.monotonic()
     soft_fired = False
 
-    while proc.poll() is None:
-        if cancel_event is not None and cancel_event.is_set():
-            _terminate_process_tree(proc)
-            t_out.join(timeout=2.0)
-            t_err.join(timeout=2.0)
-            raise UserCancelledError("任务已被用户手动终止。")
+    try:
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                terminate_process_tree(proc)
+                raise UserCancelledError("任务已被用户手动终止。")
 
-        elapsed = time.monotonic() - start_ts
-        if timeout is not None and elapsed >= timeout:
-            if not soft_timeout:
-                _terminate_process_tree(proc)
-                t_out.join(timeout=2.0)
-                t_err.join(timeout=2.0)
-                with buf_lock:
-                    merged_out = "".join(stdout_chunks)
-                    merged_err = "".join(stderr_chunks)
-                raise subprocess.TimeoutExpired(
-                    cmd,
-                    timeout,
-                    output=merged_out,
-                    stderr=merged_err,
-                )
-            if not soft_fired:
-                soft_fired = True
-                with buf_lock:
-                    err_text = "".join(stderr_chunks).strip()
-                    out_text = "".join(stdout_chunks).strip()
-                src_tail = err_text or out_text
-                tail = src_tail[-1500:] if len(src_tail) > 1500 else src_tail
-                if on_soft_timeout is not None:
-                    with contextlib.suppress(Exception):
-                        on_soft_timeout(elapsed, tail)
+            elapsed = time.monotonic() - start_ts
+            if timeout is not None and elapsed >= timeout:
+                if not soft_timeout:
+                    terminate_process_tree(proc)
+                    t_out.join(timeout=2.0)
+                    t_err.join(timeout=2.0)
+                    with buf_lock:
+                        merged_out = "".join(stdout_chunks)
+                        merged_err = "".join(stderr_chunks)
+                    raise subprocess.TimeoutExpired(
+                        cmd,
+                        timeout,
+                        output=merged_out,
+                        stderr=merged_err,
+                    )
+                if not soft_fired:
+                    soft_fired = True
+                    with buf_lock:
+                        err_text = "".join(stderr_chunks).strip()
+                        out_text = "".join(stdout_chunks).strip()
+                    src_tail = err_text or out_text
+                    tail = src_tail[-1500:] if len(src_tail) > 1500 else src_tail
+                    if on_soft_timeout is not None:
+                        with contextlib.suppress(Exception):
+                            on_soft_timeout(elapsed, tail)
 
-        if cancel_event is not None:
-            cancel_event.wait(0.2)
-        else:
-            time.sleep(0.2)
+            if cancel_event is not None:
+                cancel_event.wait(0.2)
+            else:
+                time.sleep(0.2)
+    finally:
+        if proc.poll() is None:
+            terminate_process_tree(proc)
+        t_in.join(timeout=1.0)
+        if proc.stdin is not None and not t_in.is_alive():
+            with contextlib.suppress(BrokenPipeError, OSError, ValueError):
+                proc.stdin.close()
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
 
-    t_in.join(timeout=1.0)
-    t_out.join(timeout=2.0)
-    t_err.join(timeout=2.0)
     with buf_lock:
         stdout_str = "".join(stdout_chunks)
         stderr_str = "".join(stderr_chunks)
@@ -293,7 +219,7 @@ def _default_runner(
 
 
 def win_to_wsl_path(path: str | Path) -> str:
-    """Convert a Windows path (`D:\\Play\\Cutcut`) into its WSL2 `/mnt/d/...` equivalent."""
+    """Convert a Windows path (`D:\\Cutcut`) into its WSL2 `/mnt/d/...` equivalent."""
     raw = str(path).strip()
     if raw.startswith("/"):
         return raw
@@ -311,19 +237,20 @@ def _probe_wsl_cli(
     distro: str,
     *,
     which_fn: Callable[[str], str | None] = shutil.which,
-    runner: RunnerFn = _default_runner,
+    runner: RunnerFn | None = None,
 ) -> CLIRuntime | None:
     wsl_exe = which_fn("wsl") or which_fn("wsl.exe")
     if not wsl_exe:
         return None
 
+    active_runner = runner or _default_runner
     cmd = [wsl_exe]
     if distro.strip():
         cmd.extend(["-d", distro.strip()])
     cmd.extend(["-e", "bash", "-lc", f"command -v {shlex.quote(cli_name)}"])
 
     try:
-        proc = runner(cmd, timeout=10)
+        proc = active_runner(cmd, timeout=10)
     except Exception:
         return None
 
@@ -346,7 +273,7 @@ def resolve_cli_runtime(
     config: DirectorConfig,
     *,
     which_fn: Callable[[str], str | None] = shutil.which,
-    runner: RunnerFn = _default_runner,
+    runner: RunnerFn | None = None,
 ) -> CLIRuntime | None:
     """Resolve `agy` or `codex` across Windows native PATH and configured WSL2 distro."""
     env = config.execution_env
@@ -373,60 +300,20 @@ def probe_director_runtimes(
     config: DirectorConfig,
     *,
     which_fn: Callable[[str], str | None] = shutil.which,
-    runner: RunnerFn = _default_runner,
+    runner: RunnerFn | None = None,
 ) -> dict[str, CLIRuntime | None]:
-    """Probe availability of both `agy` and `codex` for `cutcut doctor`."""
-    return {
-        "agy": resolve_cli_runtime("agy", config, which_fn=which_fn, runner=runner),
-        "codex": resolve_cli_runtime("codex", config, which_fn=which_fn, runner=runner),
-    }
-
-
-def _try_parse_json(text: str) -> Any | None:
-    stripped = _THINK_RE.sub("", text).strip()
-    if not stripped:
-        return None
-    try:
-        return json.loads(stripped)
-    except json.JSONDecodeError:
-        pass
-
-    fence = _FENCE_RE.search(stripped)
-    if fence:
-        try:
-            return json.loads(fence.group(1))
-        except json.JSONDecodeError:
-            pass
-
-    start = stripped.find("{")
-    end = stripped.rfind("}")
-    if start != -1 and end > start:
-        try:
-            return json.loads(stripped[start : end + 1])
-        except json.JSONDecodeError:
-            pass
-    return None
-
-
-def extract_json_payload(raw_text: str) -> dict[str, Any]:
-    """Extract a JSON object from direct JSON, fenced markdown, or `agy --output-format json`."""
-    parsed = _try_parse_json(raw_text)
-    if isinstance(parsed, dict):
-        # Unwrap common headless CLI JSON envelopes (e.g. agy --output-format json)
-        for wrapper_key in ("response", "result", "output_text", "text", "content"):
-            inner = parsed.get(wrapper_key)
-            if isinstance(inner, dict):
-                return inner
-            if isinstance(inner, str):
-                inner_parsed = _try_parse_json(inner)
-                if isinstance(inner_parsed, dict):
-                    return inner_parsed
-        return parsed
-
-    raise ValueError(
-        "AI Director CLI did not return a valid JSON object. "
-        f"Raw output preview: {raw_text[:300]!r}"
-    )
+    """Probe availability of both `agy` and `codex` concurrently for `cutcut doctor`."""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_agy = pool.submit(
+            resolve_cli_runtime, "agy", config, which_fn=which_fn, runner=runner
+        )
+        fut_codex = pool.submit(
+            resolve_cli_runtime, "codex", config, which_fn=which_fn, runner=runner
+        )
+        return {
+            "agy": fut_agy.result(),
+            "codex": fut_codex.result(),
+        }
 
 
 def _write_cli_log(
@@ -550,14 +437,15 @@ def run_cli_director_prompt(
     media_files: list[Path] | None = None,
     output_schema: dict[str, Any] | None = None,
     which_fn: Callable[[str], str | None] = shutil.which,
-    runner: RunnerFn = _default_runner,
+    runner: RunnerFn | None = None,
     soft_timeout: bool = False,
     on_output_line: Callable[[str], None] | None = None,
     on_soft_timeout: Callable[[float, str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Execute a structured JSON prompt via `agy` or `codex` (Windows native or WSL2)."""
-    runtime = resolve_cli_runtime(provider, config, which_fn=which_fn, runner=runner)
+    active_runner = runner or _default_runner
+    runtime = resolve_cli_runtime(provider, config, which_fn=which_fn, runner=active_runner)
     if runtime is None:
         raise RuntimeError(
             f"未检测到 `{provider}` CLI（execution_env={config.execution_env}, "
@@ -636,7 +524,7 @@ def run_cli_director_prompt(
         )
 
     try:
-        proc = runner(cmd, **run_kwargs)
+        proc = active_runner(cmd, **run_kwargs)
     except UserCancelledError:
         raise
     except subprocess.TimeoutExpired as exc:

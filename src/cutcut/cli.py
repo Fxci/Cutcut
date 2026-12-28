@@ -20,6 +20,7 @@ from cutcut.composer.ffmpeg import (
     inspect_ffmpeg,
     resolve_aspect_targets,
 )
+from cutcut.composer.ffmpeg_bootstrap import activate_local_ffmpeg
 from cutcut.config import EXAMPLE_TOML, CutcutConfig
 from cutcut.demo.detector import detect_highlights
 from cutcut.demo.parser import parse_demo
@@ -62,10 +63,12 @@ console = Console()
 
 def _load_config(config_path: Path | None) -> CutcutConfig:
     try:
-        return CutcutConfig.load(config_path)
+        cfg = CutcutConfig.load(config_path)
     except FileNotFoundError as exc:
         console.print(f"[red]配置加载失败:[/red] {exc}")
         raise typer.Exit(code=1) from exc
+    activate_local_ffmpeg(cfg.render)
+    return cfg
 
 
 def _render_timeline_table(plan: TimelinePlan, *, show_markers: bool = False) -> None:
@@ -87,7 +90,13 @@ def _render_timeline_table(plan: TimelinePlan, *, show_markers: bool = False) ->
         table.add_column("击杀偏移 (s)")
 
     for idx, clip in enumerate(plan.clips, start=1):
-        status = "[green]√[/green]" if clip.selected else "[dim]×[/dim]"
+        status = (
+            "[green]√[/green][yellow]★[/yellow]"
+            if clip.selected and clip.favorite
+            else "[green]√[/green]"
+            if clip.selected
+            else "[dim]×[/dim]"
+        )
         row = [
             str(idx),
             status,

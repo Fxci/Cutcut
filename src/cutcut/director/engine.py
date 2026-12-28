@@ -9,14 +9,13 @@ import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from cutcut.config import CutcutConfig
 from cutcut.director.audio import analyze_audio, build_contact_sheets, detect_scene_cuts
-from cutcut.director.bridge import RunnerFn, _default_runner, run_cli_director_prompt
+from cutcut.director.bridge import RunnerFn, run_cli_director_prompt
 from cutcut.director.local_llm import (
     HttpRequesterFn,
-    _default_http_requester,
     build_local_director_schema,
     run_local_llm_prompt,
 )
@@ -45,9 +44,7 @@ ProviderName = Literal["local", "agy", "codex", "manual", "rule"]
 DirectorMode = Literal["deep", "fast"]
 _MAX_BRIEF_BEATS = 1500
 _MAX_LOCAL_BRIEF_BEATS = 200
-_VALID_TRANSITIONS: frozenset[str] = frozenset(
-    {"hard_cut", "flash_black", "flash_white", "zoom_blur", "whip_left", "crossfade"}
-)
+_VALID_TRANSITIONS: frozenset[str] = frozenset(get_args(TransitionType))
 _SUBCLIP_SUFFIX_RE = re.compile(r"__s\d+$")
 _HARD_DEFECT_KEYWORDS = (
     "黑屏",
@@ -188,8 +185,8 @@ def extract_style_blueprint(
     provider: Literal["local", "agy", "codex", "manual"] | None = None,
     output_path: str | Path | None = None,
     which_fn: Callable[[str], str | None] | None = None,
-    cli_runner: RunnerFn = _default_runner,
-    local_http_requester: HttpRequesterFn = _default_http_requester,
+    cli_runner: RunnerFn | None = None,
+    local_http_requester: HttpRequesterFn | None = None,
     analyze_video_fn: Callable[[str | Path], ShotCutSummary] | None = None,
 ) -> tuple[StyleBlueprint, Path, Path | None]:
     """Extract a reusable StyleBlueprint from 1..N reference CS2 fragmovie MP4s.
@@ -329,6 +326,7 @@ def _build_rule_director_plan(
     effects_on = style.effects_enabled
 
     # 1. Cull lower-scoring clips first when the style specifies a max target duration
+    #    (user-favorited clips are always locked in and never culled).
     dropped_clips: list[HighlightClip] = []
     if effects_on and style.target_max_duration_sec is not None:
         card_overhead = (
@@ -342,12 +340,12 @@ def _build_rule_director_plan(
         )
         gameplay_budget = max(10.0, style.target_max_duration_sec - card_overhead)
         if sum(c.duration_sec for c in selected) > gameplay_budget:
+            chosen_ids: set[str] = {c.clip_id for c in selected if c.favorite}
+            acc_dur = sum(c.duration_sec for c in selected if c.clip_id in chosen_ids)
             ranked = sorted(
-                selected,
+                (c for c in selected if c.clip_id not in chosen_ids),
                 key=lambda c: (-c.score, c.source_match_index, c.round_num, c.start_tick),
             )
-            chosen_ids: set[str] = set()
-            acc_dur = 0.0
             for c in ranked:
                 if not chosen_ids or acc_dur + c.duration_sec <= gameplay_budget:
                     chosen_ids.add(c.clip_id)
@@ -581,6 +579,7 @@ def _build_director_brief(
             "headshot_count": c.headshot_count,
             "clutch_vs": c.clutch_vs,
             "score": c.score,
+            "favorite": c.favorite,
             "tags": c.tags,
             "kill_markers": [m.model_dump() for m in c.kill_markers],
         }
@@ -617,6 +616,7 @@ def _build_director_prompt(
     *,
     mode: DirectorMode = "deep",
     include_schema: bool = True,
+    include_tail_slowmo_rule: bool = True,
 ) -> str:
     brief_str = json.dumps(brief, indent=2, ensure_ascii=False)
     style_bp = brief.get("style_blueprint", {}) or {}
@@ -625,10 +625,21 @@ def _build_director_prompt(
     min_keep_ratio = float(style_bp.get("min_keep_ratio", 0.75))
     target_min_dur = style_bp.get("target_min_duration_sec")
     target_max_dur = style_bp.get("target_max_duration_sec")
-    cand_count = len(brief.get("candidate_clips", []))
+    cand_clips = brief.get("candidate_clips", [])
+    cand_count = len(cand_clips)
+    fav_ids = [str(c["clip_id"]) for c in cand_clips if c.get("favorite")]
     min_keep_count = min(cand_count, max(1, math.ceil(cand_count * min_keep_ratio)))
     slowmo_sec = float(style_bp.get("outro_slowmo_sec", 0.0))
     slowmo_spd = float(style_bp.get("outro_slowmo_speed", 0.5))
+
+    favorite_rule = (
+        "   - **喜爱片段严禁淘汰（最高优先级硬约束）**：用户已将以下片段标记为喜爱"
+        f"（`favorite: true`）：`{', '.join(fav_ids)}`。"
+        "这些片段**必须保留（`keep: true`）且不得遗漏**；"
+        "如需控制总时长，请优先淘汰其他非喜爱片段；\n"
+        if fav_ids
+        else ""
+    )
 
     if target_min_dur is not None or target_max_dur is not None:
         lo_s = float(target_min_dur) if target_min_dur is not None else 60.0
@@ -674,17 +685,21 @@ def _build_director_prompt(
             "实战直接踩进鼓点；"
         )
 
-    slowmo_rule = (
-        f"6. **结尾慢动作收尾**：请为最后一个保留片段在末杀之后约 0.2s 衔接约 {slowmo_sec:.1f}s "
-        f"切刀/胜利画面（末杀后总尾声约 {slowmo_sec + 0.25:.1f}s），并设置 `tail_slowmo_sec`"
-        f"（约 {slowmo_sec:.1f}s）与 `tail_slowmo_speed`（{slowmo_spd:.2f}），其余常规片段保持 "
-        "`tail_slowmo_sec = 0.0`、`tail_slowmo_speed = 1.0`；\n"
-        if slowmo_sec > 0.0
-        else (
+    if not include_tail_slowmo_rule:
+        slowmo_rule = ""
+    elif slowmo_sec > 0.0:
+        slowmo_rule = (
+            f"6. **结尾慢动作收尾**：请为最后一个保留片段在末杀之后约 0.2s 衔接约 "
+            f"{slowmo_sec:.1f}s 切刀/胜利画面（末杀后总尾声约 {slowmo_sec + 0.25:.1f}s），"
+            f"并设置 `tail_slowmo_sec`（约 {slowmo_sec:.1f}s）与 `tail_slowmo_speed`"
+            f"（{slowmo_spd:.2f}），其余常规片段保持 "
+            "`tail_slowmo_sec = 0.0`、`tail_slowmo_speed = 1.0`；\n"
+        )
+    else:
+        slowmo_rule = (
             "6. **常规片段不启用尾段慢放**："
             "保持 `tail_slowmo_sec = 0.0`、`tail_slowmo_speed = 1.0`；\n"
         )
-    )
 
     if mode == "fast":
         mode_block = (
@@ -714,6 +729,7 @@ def _build_director_prompt(
         "（以及附带的关键帧联系表图像，如有），输出完整的剪辑决策方案（DirectorPlan JSON）。\n\n"
         "编排原则与硬性约束：\n"
         f"{curation_header}"
+        f"{favorite_rule}"
         "   - **单杀段时长预算**：常规单杀片段控制在 **`2.0~3.2s`**"
         "（前摇 `0.9~1.4s`、后摇 `0.5~0.9s`；副歌/Drop 高能段收紧到 "
         "`0.6~1.0s` 前摇 + `0.4~0.7s` 后摇），不要套用千篇一律的 2.2s+1.6s 模板；\n"
@@ -754,6 +770,322 @@ def _build_director_prompt(
     )
 
 
+def _coerce_float(
+    value: Any,
+    default: float,
+    *,
+    lo: float | None = None,
+    hi: float | None = None,
+) -> float:
+    if value is None or isinstance(value, bool):
+        num = default
+    else:
+        try:
+            num = float(value)
+            if not math.isfinite(num):
+                num = default
+        except (TypeError, ValueError):
+            num = default
+    if lo is not None:
+        num = max(lo, num)
+    if hi is not None:
+        num = min(hi, num)
+    return num
+
+
+def _coerce_int(
+    value: Any,
+    default: int,
+    *,
+    lo: int | None = None,
+    hi: int | None = None,
+) -> int:
+    if value is None or isinstance(value, bool):
+        num = default
+    else:
+        try:
+            fval = float(value)
+            num = round(fval) if math.isfinite(fval) else default
+        except (TypeError, ValueError):
+            num = default
+    if lo is not None:
+        num = max(lo, num)
+    if hi is not None:
+        num = min(hi, num)
+    return num
+
+
+def _coerce_optional_nonneg_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or num < 0.0:
+        return None
+    return round(num, 3)
+
+
+def _sanitize_ai_clip(
+    item: dict[str, Any],
+    *,
+    idx: int,
+    final_cid: str,
+    orig: HighlightClip,
+    base_spec: DirectedClipSpec | None,
+    timeline_plan: TimelinePlan,
+    style: StyleBlueprint,
+) -> dict[str, Any]:
+    merged = dict(item)
+    merged["clip_id"] = final_cid
+    # Always trust local recorded path rather than AI-hallucinated paths
+    merged["source_path"] = orig.recorded_path or (
+        base_spec.source_path if base_spec else f"{orig.clip_id}.mp4"
+    )
+    merged["source_match_index"] = orig.source_match_index
+    merged["source_map_name"] = orig.source_map_name or timeline_plan.map_name
+    merged["round_num"] = _coerce_int(merged.get("round_num"), orig.round_num, lo=0)
+    merged["title"] = str(merged.get("title") or orig.title)
+    merged["keep"] = True if merged.get("keep") is None else bool(merged.get("keep"))
+    merged["order_index"] = _coerce_int(merged.get("order_index"), idx, lo=0)
+
+    base_trim = max(0.0, orig.trim_start_sec)
+    trim_start = round(_coerce_float(merged.get("trim_start_sec"), base_trim, lo=0.0), 3)
+    merged["trim_start_sec"] = trim_start
+
+    default_dur = orig.duration_sec
+    if merged.get("duration_sec") is None and merged.get("trim_end_sec") is not None:
+        trim_end = _coerce_float(
+            merged.get("trim_end_sec"),
+            trim_start + orig.duration_sec,
+            lo=trim_start + 0.5,
+        )
+        default_dur = max(0.5, trim_end - trim_start)
+    merged.pop("trim_end_sec", None)
+    merged["duration_sec"] = round(
+        _coerce_float(merged.get("duration_sec"), default_dur, lo=0.5), 3
+    )
+
+    raw_kills = merged.get("kill_offsets_sec")
+    if isinstance(raw_kills, list):
+        merged["kill_offsets_sec"] = [
+            k
+            for raw_k in raw_kills
+            if (k := _coerce_optional_nonneg_float(raw_k)) is not None
+        ]
+    else:
+        merged["kill_offsets_sec"] = [m.offset_sec for m in orig.kill_markers]
+
+    merged["score"] = _coerce_float(merged.get("score"), orig.score)
+    raw_tags = merged.get("tags")
+    merged["tags"] = (
+        [str(t) for t in raw_tags if t is not None]
+        if isinstance(raw_tags, list)
+        else list(orig.tags)
+    )
+    merged["reason"] = "" if merged.get("reason") is None else str(merged.get("reason"))
+    merged["target_beat_sec"] = _coerce_optional_nonneg_float(merged.get("target_beat_sec"))
+
+    # Coerce non-canonical transition names sometimes emitted by smaller local models
+    raw_trans = str(merged.get("transition_after") or "hard_cut").strip().lower()
+    if raw_trans not in _VALID_TRANSITIONS:
+        merged["transition_after"] = (
+            "hard_cut" if raw_trans in ("cut", "none", "") else "flash_black"
+        )
+    else:
+        merged["transition_after"] = raw_trans
+    default_tdur = 0.0 if merged["transition_after"] == "hard_cut" else 0.25
+    merged["transition_duration_sec"] = round(
+        _coerce_float(merged.get("transition_duration_sec"), default_tdur, lo=0.0, hi=1.5),
+        3,
+    )
+
+    # Enforce style speed bounds & zero-effect native invariants
+    if not style.effects_enabled:
+        merged["speed"] = 1.0
+        merged["tail_slowmo_sec"] = 0.0
+        merged["tail_slowmo_speed"] = 1.0
+        merged["transition_after"] = "hard_cut"
+        merged["transition_duration_sec"] = 0.0
+        merged["target_beat_sec"] = None
+        merged["trim_start_sec"] = base_trim
+    else:
+        raw_speed = _coerce_float(merged.get("speed"), 1.0, lo=0.5, hi=2.0)
+        merged["speed"] = round(
+            max(style.min_clip_speed, min(style.max_clip_speed, raw_speed)), 4
+        )
+        merged["tail_slowmo_sec"] = round(
+            _coerce_float(merged.get("tail_slowmo_sec"), 0.0, lo=0.0, hi=6.0), 3
+        )
+        merged["tail_slowmo_speed"] = round(
+            _coerce_float(merged.get("tail_slowmo_speed"), 1.0, lo=0.25, hi=1.0), 4
+        )
+
+    return merged
+
+
+def _enforce_favorite_clips(
+    sanitized_clips: list[dict[str, Any]],
+    clips_by_id: dict[str, HighlightClip],
+    baseline_by_id: dict[str, DirectedClipSpec],
+    timeline_plan: TimelinePlan,
+    style: StyleBlueprint,
+) -> int:
+    """Guarantee every user-favorited clip stays kept even if AI dropped or omitted it."""
+    fav_originals = [c for c in clips_by_id.values() if c.favorite]
+    if not fav_originals:
+        return 0
+
+    kept_items = [c for c in sanitized_clips if c.get("keep", True)]
+    kept_base_ids = {_base_clip_id(str(c["clip_id"])) for c in kept_items}
+    enforced: list[dict[str, Any]] = []
+
+    for orig in fav_originals:
+        if orig.clip_id in kept_base_ids:
+            continue
+
+        existing_dropped = next(
+            (
+                c
+                for c in sanitized_clips
+                if _base_clip_id(str(c["clip_id"])) == orig.clip_id and not c.get("keep", True)
+            ),
+            None,
+        )
+        if existing_dropped is not None:
+            prev_reason = str(existing_dropped.get("reason", "")).strip()
+            existing_dropped["keep"] = True
+            existing_dropped["reason"] = (
+                f"用户喜爱片段强制保留（原说明：{prev_reason}）"
+                if prev_reason
+                else "用户喜爱片段强制保留"
+            )
+            enforced.append(existing_dropped)
+        else:
+            base_spec = baseline_by_id.get(orig.clip_id)
+            seed: dict[str, Any] = (
+                base_spec.model_dump()
+                if base_spec is not None
+                else {"clip_id": orig.clip_id}
+            )
+            seed["keep"] = True
+            seed["transition_after"] = "hard_cut"
+            seed["transition_duration_sec"] = 0.0
+            seed["reason"] = "用户喜爱片段强制保留（AI 遗漏自动补回）"
+            added = _sanitize_ai_clip(
+                seed,
+                idx=len(sanitized_clips),
+                final_cid=orig.clip_id,
+                orig=orig,
+                base_spec=base_spec,
+                timeline_plan=timeline_plan,
+                style=style,
+            )
+            sanitized_clips.append(added)
+            enforced.append(added)
+        kept_base_ids.add(orig.clip_id)
+
+    if enforced:
+        kept_ordered = sorted(kept_items, key=lambda c: int(c.get("order_index", 0)))
+        if len(kept_ordered) >= 1:
+            new_kept = [*kept_ordered[:-1], *enforced, kept_ordered[-1]]
+        else:
+            new_kept = enforced
+        still_dropped = [c for c in sanitized_clips if not c.get("keep", True)]
+        for idx, item in enumerate([*new_kept, *still_dropped]):
+            item["order_index"] = idx
+    return len(enforced)
+
+
+def _restore_min_keep_clips(
+    sanitized_clips: list[dict[str, Any]],
+    clips_by_id: dict[str, HighlightClip],
+    style: StyleBlueprint,
+) -> int:
+    """Enforce minimum keep ratio across distinct source clips (never restoring hard defects)."""
+    if not (style.effects_enabled and style.min_keep_ratio > 0.0):
+        return 0
+
+    distinct_present = {_base_clip_id(str(c["clip_id"])) for c in sanitized_clips}
+    min_keep_target = min(
+        len(distinct_present), max(1, math.ceil(len(distinct_present) * style.min_keep_ratio))
+    )
+    kept_items = [c for c in sanitized_clips if c.get("keep", True)]
+    kept_base_ids = {_base_clip_id(str(c["clip_id"])) for c in kept_items}
+    if len(kept_base_ids) >= min_keep_target:
+        return 0
+
+    dropped_by_base: dict[str, dict[str, Any]] = {}
+    for c in sanitized_clips:
+        bc = _base_clip_id(str(c["clip_id"]))
+        if (
+            not c.get("keep", True)
+            and bc not in kept_base_ids
+            and bc not in dropped_by_base
+            and not _is_hard_defect_reason(str(c.get("reason", "")))
+        ):
+            dropped_by_base[bc] = c
+    dropped_pool = list(dropped_by_base.values())
+    dropped_pool.sort(key=lambda c: (-float(c.get("score", 0.0)), int(c.get("order_index", 0))))
+    needed = min_keep_target - len(kept_base_ids)
+    max_dur_cap = style.target_max_duration_sec
+    current_dur = sum(
+        float(c.get("duration_sec", 0.0)) / max(float(c.get("speed", 1.0)), 0.1)
+        for c in kept_items
+    )
+    restored: list[dict[str, Any]] = []
+    for item in dropped_pool:
+        if len(restored) >= needed:
+            break
+        orig = clips_by_id[_base_clip_id(str(item["clip_id"]))]
+        est_dur = min(orig.duration_sec, 6.0) if orig.duration_sec > 8.0 else orig.duration_sec
+        if max_dur_cap is not None and current_dur + est_dur > max_dur_cap:
+            continue
+        current_dur += est_dur
+        restored.append(item)
+
+    for item in restored:
+        orig = clips_by_id[_base_clip_id(str(item["clip_id"]))]
+        item["keep"] = True
+        item["speed"] = 1.0
+        item["transition_after"] = "hard_cut"
+        item["transition_duration_sec"] = 0.0
+        # Compact overly long (>8s) restored clips around their densest kill burst while
+        # preserving orig.trim_start_sec (seek lead-in offset in the recorded source file).
+        if orig.duration_sec > 8.0 and orig.kill_markers:
+            base_trim = max(0.0, orig.trim_start_sec)
+            first_k = orig.kill_markers[0].offset_sec
+            burst_end = first_k
+            for m in orig.kill_markers[1:]:
+                if m.offset_sec - burst_end <= 4.5:
+                    burst_end = m.offset_sec
+                else:
+                    break
+            trim_s = round(max(0.0, first_k - 2.0), 3)
+            trim_e = round(min(orig.duration_sec, burst_end + 2.2), 3)
+            item["trim_start_sec"] = round(base_trim + trim_s, 3)
+            item["duration_sec"] = round(max(1.5, trim_e - trim_s), 3)
+            item["kill_offsets_sec"] = [
+                round(m.offset_sec - trim_s, 3)
+                for m in orig.kill_markers
+                if trim_s <= m.offset_sec <= trim_e
+            ]
+        item["reason"] = f"按风格保底保留率自动补回高光（原说明：{item.get('reason', '')}）"
+
+    if restored:
+        kept_ordered = sorted(kept_items, key=lambda c: int(c.get("order_index", 0)))
+        # Keep original finale clip at the very end for closing slow-motion
+        if len(kept_ordered) >= 1:
+            new_kept = [*kept_ordered[:-1], *restored, kept_ordered[-1]]
+        else:
+            new_kept = restored
+        still_dropped = [c for c in sanitized_clips if not c.get("keep", True)]
+        for idx, item in enumerate([*new_kept, *still_dropped]):
+            item["order_index"] = idx
+    return len(restored)
+
+
 def _reconcile_ai_plan(
     raw_plan: dict[str, Any],
     timeline_plan: TimelinePlan,
@@ -765,9 +1097,13 @@ def _reconcile_ai_plan(
     clips_by_id: dict[str, HighlightClip] = {c.clip_id: c for c in timeline_plan.selected_clips}
     baseline_by_id: dict[str, DirectedClipSpec] = {c.clip_id: c for c in baseline.clips}
 
+    raw_clips = raw_plan.get("clips") or []
+    if not isinstance(raw_clips, list):
+        raw_clips = []
+
     sanitized_clips: list[dict[str, Any]] = []
     used_ids: set[str] = set()
-    for idx, item in enumerate(raw_plan.get("clips", [])):
+    for idx, item in enumerate(raw_clips):
         if not isinstance(item, dict):
             continue
         raw_cid = str(item.get("clip_id", "")).strip()
@@ -785,139 +1121,25 @@ def _reconcile_ai_plan(
             final_cid = f"{base_cid}__s{seq}"
         used_ids.add(final_cid)
 
-        orig = clips_by_id[base_cid]
-        base_spec = baseline_by_id.get(base_cid)
-        merged = dict(item)
-        merged["clip_id"] = final_cid
-        # Always trust local recorded path rather than AI-hallucinated paths
-        merged["source_path"] = orig.recorded_path or (
-            base_spec.source_path if base_spec else f"{base_cid}.mp4"
+        sanitized_clips.append(
+            _sanitize_ai_clip(
+                item,
+                idx=idx,
+                final_cid=final_cid,
+                orig=clips_by_id[base_cid],
+                base_spec=baseline_by_id.get(base_cid),
+                timeline_plan=timeline_plan,
+                style=style,
+            )
         )
-        merged["source_match_index"] = orig.source_match_index
-        merged["source_map_name"] = orig.source_map_name or timeline_plan.map_name
-        merged.setdefault("round_num", orig.round_num)
-        merged.setdefault("title", orig.title)
-        merged.setdefault("order_index", idx)
-        merged.setdefault("trim_start_sec", max(0.0, orig.trim_start_sec))
-        merged["trim_start_sec"] = max(0.0, float(merged["trim_start_sec"] or 0.0))
-        merged.setdefault("duration_sec", orig.duration_sec)
-        merged["duration_sec"] = max(0.5, float(merged["duration_sec"] or orig.duration_sec))
-        merged.setdefault("kill_offsets_sec", [m.offset_sec for m in orig.kill_markers])
-        merged.setdefault("score", orig.score)
-        merged.setdefault("tags", list(orig.tags))
-
-        # Coerce non-canonical transition names sometimes emitted by smaller local models
-        raw_trans = str(merged.get("transition_after") or "hard_cut").strip().lower()
-        if raw_trans not in _VALID_TRANSITIONS:
-            merged["transition_after"] = (
-                "hard_cut" if raw_trans in ("cut", "none", "") else "flash_black"
-            )
-        else:
-            merged["transition_after"] = raw_trans
-        default_tdur = 0.0 if merged["transition_after"] == "hard_cut" else 0.25
-        raw_tdur = merged.get("transition_duration_sec", default_tdur)
-        merged["transition_duration_sec"] = round(max(0.0, min(1.5, float(raw_tdur or 0.0))), 3)
-
-        # Enforce style speed bounds & zero-effect native invariants
-        if not style.effects_enabled:
-            merged["speed"] = 1.0
-            merged["tail_slowmo_sec"] = 0.0
-            merged["tail_slowmo_speed"] = 1.0
-            merged["transition_after"] = "hard_cut"
-            merged["transition_duration_sec"] = 0.0
-            merged["target_beat_sec"] = None
-            merged["trim_start_sec"] = max(0.0, orig.trim_start_sec)
-        else:
-            raw_speed = float(merged.get("speed", 1.0))
-            merged["speed"] = round(
-                max(style.min_clip_speed, min(style.max_clip_speed, raw_speed)), 4
-            )
-            merged.setdefault("tail_slowmo_sec", 0.0)
-            merged.setdefault("tail_slowmo_speed", 1.0)
-
-        sanitized_clips.append(merged)
 
     if not sanitized_clips:
         raise ValueError("AI 返回的 DirectorPlan 未包含任何有效的 candidate clip_id。")
 
-    # Enforce minimum keep ratio across distinct source clips (never restoring hard defects)
-    restored_count = 0
-    if style.effects_enabled and style.min_keep_ratio > 0.0:
-        distinct_present = {_base_clip_id(str(c["clip_id"])) for c in sanitized_clips}
-        min_keep_target = min(
-            len(distinct_present), max(1, math.ceil(len(distinct_present) * style.min_keep_ratio))
-        )
-        kept_items = [c for c in sanitized_clips if c.get("keep", True)]
-        kept_base_ids = {_base_clip_id(str(c["clip_id"])) for c in kept_items}
-        if len(kept_base_ids) < min_keep_target:
-            dropped_by_base: dict[str, dict[str, Any]] = {}
-            for c in sanitized_clips:
-                bc = _base_clip_id(str(c["clip_id"]))
-                if (
-                    not c.get("keep", True)
-                    and bc not in kept_base_ids
-                    and bc not in dropped_by_base
-                    and not _is_hard_defect_reason(str(c.get("reason", "")))
-                ):
-                    dropped_by_base[bc] = c
-            dropped_pool = list(dropped_by_base.values())
-            dropped_pool.sort(
-                key=lambda c: (-float(c.get("score", 0.0)), int(c.get("order_index", 0)))
-            )
-            needed = min_keep_target - len(kept_base_ids)
-            max_dur_cap = style.target_max_duration_sec
-            current_dur = sum(
-                float(c.get("duration_sec", 0.0)) / max(float(c.get("speed", 1.0)), 0.1)
-                for c in kept_items
-            )
-            restored: list[dict[str, Any]] = []
-            for item in dropped_pool:
-                if len(restored) >= needed:
-                    break
-                orig = clips_by_id[_base_clip_id(str(item["clip_id"]))]
-                est_dur = (
-                    min(orig.duration_sec, 6.0) if orig.duration_sec > 8.0 else orig.duration_sec
-                )
-                if max_dur_cap is not None and current_dur + est_dur > max_dur_cap:
-                    continue
-                current_dur += est_dur
-                restored.append(item)
-            for item in restored:
-                orig = clips_by_id[_base_clip_id(str(item["clip_id"]))]
-                item["keep"] = True
-                item["speed"] = 1.0
-                item["transition_after"] = "hard_cut"
-                item["transition_duration_sec"] = 0.0
-                # Compact overly long (>8s) restored clips around their densest kill burst
-                if orig.duration_sec > 8.0 and orig.kill_markers:
-                    first_k = orig.kill_markers[0].offset_sec
-                    burst_end = first_k
-                    for m in orig.kill_markers[1:]:
-                        if m.offset_sec - burst_end <= 4.5:
-                            burst_end = m.offset_sec
-                        else:
-                            break
-                    trim_s = round(max(0.0, first_k - 2.0), 3)
-                    trim_e = round(min(orig.duration_sec, burst_end + 2.2), 3)
-                    item["trim_start_sec"] = trim_s
-                    item["duration_sec"] = round(max(1.5, trim_e - trim_s), 3)
-                    item["kill_offsets_sec"] = [
-                        round(m.offset_sec - trim_s, 3)
-                        for m in orig.kill_markers
-                        if trim_s <= m.offset_sec <= trim_e
-                    ]
-                item["reason"] = f"按风格保底保留率自动补回高光（原说明：{item.get('reason', '')}）"
-            restored_count = len(restored)
-            if restored_count > 0:
-                kept_ordered = sorted(kept_items, key=lambda c: int(c.get("order_index", 0)))
-                # Keep original finale clip at the very end for closing slow-motion
-                if len(kept_ordered) >= 1:
-                    new_kept = [*kept_ordered[:-1], *restored, kept_ordered[-1]]
-                else:
-                    new_kept = restored
-                still_dropped = [c for c in sanitized_clips if not c.get("keep", True)]
-                for idx, item in enumerate([*new_kept, *still_dropped]):
-                    item["order_index"] = idx
+    enforced_fav_count = _enforce_favorite_clips(
+        sanitized_clips, clips_by_id, baseline_by_id, timeline_plan, style
+    )
+    restored_count = _restore_min_keep_clips(sanitized_clips, clips_by_id, style)
 
     if not style.effects_enabled and style.ordering_strategy == "chronological":
         sanitized_clips.sort(
@@ -939,18 +1161,49 @@ def _reconcile_ai_plan(
     payload["style_name"] = baseline.style_name
     payload["provider"] = provider
     payload["bgm_path"] = baseline.bgm_path
-    payload.setdefault("bgm_start_offset_sec", baseline.bgm_start_offset_sec)
-    payload["bgm_start_offset_sec"] = max(0.0, float(payload["bgm_start_offset_sec"] or 0.0))
-    payload.setdefault("bgm_volume", baseline.bgm_volume)
-    payload.setdefault("game_volume", baseline.game_volume)
-    payload.setdefault("duck_on_kills", baseline.duck_on_kills)
+    payload["bgm_start_offset_sec"] = round(
+        _coerce_float(payload.get("bgm_start_offset_sec"), baseline.bgm_start_offset_sec, lo=0.0),
+        3,
+    )
+    payload["bgm_volume"] = round(
+        _coerce_float(payload.get("bgm_volume"), baseline.bgm_volume, lo=0.0, hi=1.5), 4
+    )
+    payload["game_volume"] = round(
+        _coerce_float(payload.get("game_volume"), baseline.game_volume, lo=0.0, hi=2.0), 4
+    )
+    payload["duck_on_kills"] = (
+        baseline.duck_on_kills
+        if payload.get("duck_on_kills") is None
+        else bool(payload.get("duck_on_kills"))
+    )
+    payload["reasoning_summary"] = (
+        "" if payload.get("reasoning_summary") is None else str(payload.get("reasoning_summary"))
+    )
     for card_key, base_card in (("intro", baseline.intro), ("outro", baseline.outro)):
         raw_card = payload.get(card_key)
         merged_card = base_card.model_dump()
         if isinstance(raw_card, dict):
             merged_card.update({k: v for k, v in raw_card.items() if v is not None})
+        merged_card["enabled"] = bool(merged_card.get("enabled", base_card.enabled))
+        merged_card["duration_sec"] = round(
+            _coerce_float(
+                merged_card.get("duration_sec"), base_card.duration_sec, lo=0.0, hi=10.0
+            ),
+            3,
+        )
+        merged_card["fade_sec"] = round(
+            _coerce_float(merged_card.get("fade_sec"), base_card.fade_sec, lo=0.0, hi=2.0),
+            3,
+        )
+        merged_card["title"] = str(merged_card.get("title") or base_card.title)
+        merged_card["subtitle"] = str(merged_card.get("subtitle") or "")
+        merged_card["accent_color"] = str(merged_card.get("accent_color") or base_card.accent_color)
         payload[card_key] = merged_card
     payload["clips"] = sanitized_clips
+    if enforced_fav_count > 0:
+        prev_note = str(payload.get("reasoning_summary", "")).strip()
+        fav_note = f"（已强制保留 {enforced_fav_count} 段用户喜爱片段）"
+        payload["reasoning_summary"] = f"{prev_note} {fav_note}".strip()
     if restored_count > 0:
         prev_note = str(payload.get("reasoning_summary", "")).strip()
         extra = (
@@ -1008,8 +1261,8 @@ def generate_director_plan(
     timeout_sec: int | None = None,
     work_dir: str | Path | None = None,
     which_fn: Callable[[str], str | None] | None = None,
-    cli_runner: RunnerFn = _default_runner,
-    local_http_requester: HttpRequesterFn = _default_http_requester,
+    cli_runner: RunnerFn | None = None,
+    local_http_requester: HttpRequesterFn | None = None,
     bgm_analyzer: Callable[[str | Path], AudioAnalysis] | None = None,
     soft_timeout: bool = False,
     on_output_line: Callable[[str], None] | None = None,
@@ -1101,6 +1354,7 @@ def generate_director_plan(
         brief,
         mode="fast" if active_provider == "local" else director_cfg.mode,
         include_schema=active_provider not in ("codex", "local"),
+        include_tail_slowmo_rule=active_provider != "local",
     )
 
     if active_provider == "manual":
