@@ -2396,3 +2396,102 @@ def test_xfade_boundary_parity_and_beat_alignment_strong_beats_with_tail_slowmo(
     c2 = plan_align.active_clips[1]
     assert c2.kill_offsets_sec[-1] <= (c2.duration_sec - c2.tail_slowmo_sec - 0.15) + 1e-6
     assert aligned[1].applied_shift_sec == pytest.approx(-0.05, abs=0.005)
+
+
+def test_favorite_clips_protected_from_rule_culling_and_ai_elimination(tmp_path: Path) -> None:
+    from cutcut.director.engine import (
+        _build_director_brief,
+        _build_director_prompt,
+        _build_rule_director_plan,
+        _reconcile_ai_plan,
+    )
+
+    match = build_sample_match()
+    plan = detect_highlights(match, players_filter=["Fxci"])
+    assert len(plan.clips) >= 3
+    plan.clips = plan.clips[:3]
+    for idx, c in enumerate(plan.clips):
+        c.recorded_path = str(tmp_path / f"clip{idx + 1:02d}.mp4")
+        c.duration_sec = 8.0
+        c.selected = True
+    # Mark lowest-scoring clip as favorite so budget culling would otherwise drop it
+    plan.clips[0].score = 100.0
+    plan.clips[1].score = 90.0
+    plan.clips[2].score = 5.0
+    plan.clips[2].favorite = True
+
+    style = StyleBlueprint(
+        name="tight_budget",
+        effects_enabled=True,
+        intro_duration_sec=0.0,
+        outro_duration_sec=0.0,
+        min_keep_ratio=0.0,
+        target_min_duration_sec=10.0,
+        target_max_duration_sec=16.0,
+    )
+
+    # 1. Rule director locks favorite clip even when score is lowest and duration budget is tight
+    rule_plan = _build_rule_director_plan(plan, style)
+    kept_rule_ids = {c.clip_id for c in rule_plan.active_clips}
+    assert plan.clips[2].clip_id in kept_rule_ids
+    assert plan.clips[0].clip_id in kept_rule_ids
+    assert plan.clips[1].clip_id not in kept_rule_ids
+
+    # 2. Brief & prompt expose favorite flag and inject hard constraint only when favorites exist
+    brief = _build_director_brief(plan, style, None)
+    assert brief["candidate_clips"][2]["favorite"] is True
+    assert brief["candidate_clips"][0]["favorite"] is False
+    prompt = _build_director_prompt(brief, include_schema=False)
+    assert "喜爱片段严禁淘汰" in prompt
+    assert plan.clips[2].clip_id in prompt
+
+    no_fav_plan = plan.model_copy(deep=True)
+    for c in no_fav_plan.clips:
+        c.favorite = False
+    prompt_no_fav = _build_director_prompt(
+        _build_director_brief(no_fav_plan, style, None), include_schema=False
+    )
+    assert "喜爱片段严禁淘汰" not in prompt_no_fav
+
+    # 3. _reconcile_ai_plan force-keeps favorite clips when AI drops (even with defect reason)
+    #    OR completely omits them, while respecting sub-clip splits where one sub-clip is kept.
+    plan.clips[1].favorite = True
+    plan.clips[0].favorite = True
+    baseline = _build_rule_director_plan(plan, style)
+    raw_ai_plan = {
+        "reasoning_summary": "AI 精简淘汰",
+        "clips": [
+            # Favorite clip 0 split into s1 (kept) & s2 (dropped) -> s1 satisfies protection
+            {
+                "clip_id": f"{plan.clips[0].clip_id}__s1",
+                "keep": True,
+                "order_index": 0,
+                "duration_sec": 3.0,
+                "reason": "保留精彩段",
+            },
+            {
+                "clip_id": f"{plan.clips[0].clip_id}__s2",
+                "keep": False,
+                "order_index": 1,
+                "duration_sec": 2.0,
+                "reason": "跳过空窗",
+            },
+            # Favorite clip 1 explicitly dropped by AI with defect reason -> must still be kept!
+            {
+                "clip_id": plan.clips[1].clip_id,
+                "keep": False,
+                "order_index": 2,
+                "duration_sec": 4.0,
+                "reason": "黑屏测试",
+            },
+            # Favorite clip 2 completely omitted by AI -> must be auto-added as keep=True!
+        ],
+    }
+    reconciled = _reconcile_ai_plan(raw_ai_plan, plan, baseline, style, provider="local")
+    kept_by_id = {c.clip_id: c for c in reconciled.active_clips}
+    assert f"{plan.clips[0].clip_id}__s1" in kept_by_id
+    assert f"{plan.clips[0].clip_id}__s2" not in kept_by_id
+    assert plan.clips[1].clip_id in kept_by_id
+    assert plan.clips[2].clip_id in kept_by_id
+    assert kept_by_id[plan.clips[2].clip_id].source_path == plan.clips[2].recorded_path
+    assert "强制保留 2 段用户喜爱片段" in reconciled.reasoning_summary

@@ -130,6 +130,7 @@ class HighlightClip(BaseModel):
     kill_markers: list[KillMarker] = Field(default_factory=list)
     source: Literal["auto", "manual"] = "auto"
     selected: bool = True
+    favorite: bool = False
     source_match_index: int = 1
     source_map_name: str = ""
 

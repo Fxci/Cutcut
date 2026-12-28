@@ -171,17 +171,23 @@ def create_app(
                 else None
             )
 
-            if tl_path.exists() and req.timeline_selected:
+            if tl_path.exists() and (req.timeline_selected or req.timeline_favorites):
                 tl = TimelinePlan.load_json(tl_path)
                 for c in tl.clips:
                     if c.clip_id in req.timeline_selected:
                         c.selected = bool(req.timeline_selected[c.clip_id])
+                    if c.clip_id in req.timeline_favorites:
+                        fav_val = bool(req.timeline_favorites[c.clip_id])
+                        c.favorite = fav_val
+                        if fav_val and c.clip_id not in req.timeline_selected:
+                            c.selected = True
                 tl.save_json(tl_path)
 
-            # Persist per-clip selection back to source match timelines when previewing
-            # multiple matches in memory without a materialized work/compilation_* folder.
-            if req.timeline_selected and len(validated_sources) > 1:
-                updates_by_tl: dict[Path, dict[str, bool]] = {}
+            # Persist per-clip selection & favorite flags back to source match timelines when
+            # previewing multiple matches in memory without a materialized compilation folder.
+            if (req.timeline_selected or req.timeline_favorites) and len(validated_sources) > 1:
+                sel_by_tl: dict[Path, dict[str, bool]] = {}
+                fav_by_tl: dict[Path, dict[str, bool]] = {}
                 for merged_cid, sel_val in req.timeline_selected.items():
                     match = re.match(r"^m(\d+)_(.+)$", merged_cid)
                     if not match:
@@ -190,13 +196,28 @@ def create_app(
                     orig_cid = match.group(2)
                     if 1 <= m_idx <= len(validated_sources):
                         src_tl = validated_sources[m_idx - 1]
-                        updates_by_tl.setdefault(src_tl, {})[orig_cid] = bool(sel_val)
-                for src_tl, cid_map in updates_by_tl.items():
+                        sel_by_tl.setdefault(src_tl, {})[orig_cid] = bool(sel_val)
+                for merged_cid, fav_val in req.timeline_favorites.items():
+                    match = re.match(r"^m(\d+)_(.+)$", merged_cid)
+                    if not match:
+                        continue
+                    m_idx = int(match.group(1))
+                    orig_cid = match.group(2)
+                    if 1 <= m_idx <= len(validated_sources):
+                        src_tl = validated_sources[m_idx - 1]
+                        fav_by_tl.setdefault(src_tl, {})[orig_cid] = bool(fav_val)
+                for src_tl in dict.fromkeys([*sel_by_tl.keys(), *fav_by_tl.keys()]):
                     if src_tl.exists() and src_tl != tl_path:
                         src_plan = TimelinePlan.load_json(src_tl)
+                        sel_map = sel_by_tl.get(src_tl, {})
+                        fav_map = fav_by_tl.get(src_tl, {})
                         for c in src_plan.clips:
-                            if c.clip_id in cid_map:
-                                c.selected = cid_map[c.clip_id]
+                            if c.clip_id in sel_map:
+                                c.selected = sel_map[c.clip_id]
+                            if c.clip_id in fav_map:
+                                c.favorite = fav_map[c.clip_id]
+                                if c.favorite and c.clip_id not in sel_map:
+                                    c.selected = True
                         src_plan.save_json(src_tl)
             saved_plan = None
             if req.plan is not None and validated_plan_path is not None:

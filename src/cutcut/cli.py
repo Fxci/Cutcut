@@ -87,7 +87,13 @@ def _render_timeline_table(plan: TimelinePlan, *, show_markers: bool = False) ->
         table.add_column("击杀偏移 (s)")
 
     for idx, clip in enumerate(plan.clips, start=1):
-        status = "[green]√[/green]" if clip.selected else "[dim]×[/dim]"
+        status = (
+            "[green]√[/green][yellow]★[/yellow]"
+            if clip.selected and clip.favorite
+            else "[green]√[/green]"
+            if clip.selected
+            else "[dim]×[/dim]"
+        )
         row = [
             str(idx),
             status,

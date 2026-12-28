@@ -611,6 +611,7 @@ class MatchTimelineService:
             score=max(first.score, second.score),
             source="manual",
             selected=first.selected or second.selected,
+            favorite=first.favorite or second.favorite,
         )
         return self.recalculate_clip(match, merged)
 

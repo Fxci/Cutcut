@@ -1394,3 +1394,70 @@ def test_produce_inherits_config_defaults_and_doctor_checks_csgo_dir(
     doc_ready = client.get("/api/doctor").json()
     cs2_ready = next(it for it in doc_ready["items"] if it["key"] == "cs2")
     assert cs2_ready["status"] == "ok"
+
+
+def test_studio_favorite_clips_save_single_and_multi_match_and_ui_markers(
+    tmp_path: Path,
+) -> None:
+    from cutcut.demo.detector import detect_highlights
+
+    ws_root = tmp_path / "work"
+    out_root = tmp_path / "output"
+    match_a = build_sample_match()
+    match_a.demo_path = str(tmp_path / "match_a.dem")
+    match_b = build_sample_match()
+    match_b.demo_path = str(tmp_path / "match_b.dem")
+    tl1 = detect_highlights(match_a, players_filter=["Fxci"])
+    tl2 = detect_highlights(match_b, players_filter=["Fxci"])
+    assert len(tl1.clips) >= 2 and len(tl2.clips) >= 1
+    # Deselect clip 1 in match_a to verify marking favorite auto-selects it too
+    tl1.clips[1].selected = False
+    tl1_path = tl1.save_json(ws_root / "match_a" / "timeline.json")
+    tl2_path = tl2.save_json(ws_root / "match_b" / "timeline.json")
+
+    cfg = CutcutConfig(workspace_dir=str(ws_root), output_dir=str(out_root))
+    client = TestClient(create_app(cfg))
+
+    # 1. Single-match favorite save persists favorite=True and auto-enables selected=True
+    cid = tl1.clips[1].clip_id
+    resp = client.post(
+        "/api/studio/plan/save",
+        json={
+            "timeline_path": str(tl1_path),
+            "timeline_favorites": {cid: True},
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    reloaded = TimelinePlan.load_json(tl1_path)
+    assert reloaded.clips[1].favorite is True
+    assert reloaded.clips[1].selected is True
+
+    # 2. Multi-match in-memory preview syncs favorite flag back to source match timelines
+    ws_resp = client.post(
+        "/api/studio/load-workspace",
+        json={"timeline_paths": [str(tl1_path), str(tl2_path)]},
+    )
+    assert ws_resp.status_code == 200, ws_resp.text
+    ws_data = ws_resp.json()
+    m1_clip = next(c for c in ws_data["timeline"]["clips"] if c["clip_id"].startswith("m01_"))
+    m2_clip = next(c for c in ws_data["timeline"]["clips"] if c["clip_id"].startswith("m02_"))
+    assert any(c["favorite"] for c in ws_data["timeline"]["clips"] if c["source_match_index"] == 1)
+
+    save_multi = client.post(
+        "/api/studio/plan/save",
+        json={
+            "timeline_path": ws_data["timeline_path"],
+            "source_timeline_paths": ws_data["source_timeline_paths"],
+            "timeline_favorites": {m2_clip["clip_id"]: True, m1_clip["clip_id"]: True},
+        },
+    )
+    assert save_multi.status_code == 200, save_multi.text
+    tl2_after = TimelinePlan.load_json(tl2_path)
+    assert tl2_after.clips[0].favorite is True
+
+    # 3. Studio static assets expose favorite filter and toggle handler
+    html = client.get("/").text
+    js = client.get("/static/app.js").text
+    assert 'data-filter="favorite"' in html
+    assert "toggleClipFavorite" in js
+    assert "timeline_favorites" in js

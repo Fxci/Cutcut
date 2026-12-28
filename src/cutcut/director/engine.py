@@ -326,6 +326,7 @@ def _build_rule_director_plan(
     effects_on = style.effects_enabled
 
     # 1. Cull lower-scoring clips first when the style specifies a max target duration
+    #    (user-favorited clips are always locked in and never culled).
     dropped_clips: list[HighlightClip] = []
     if effects_on and style.target_max_duration_sec is not None:
         card_overhead = (
@@ -339,12 +340,12 @@ def _build_rule_director_plan(
         )
         gameplay_budget = max(10.0, style.target_max_duration_sec - card_overhead)
         if sum(c.duration_sec for c in selected) > gameplay_budget:
+            chosen_ids: set[str] = {c.clip_id for c in selected if c.favorite}
+            acc_dur = sum(c.duration_sec for c in selected if c.clip_id in chosen_ids)
             ranked = sorted(
-                selected,
+                (c for c in selected if c.clip_id not in chosen_ids),
                 key=lambda c: (-c.score, c.source_match_index, c.round_num, c.start_tick),
             )
-            chosen_ids: set[str] = set()
-            acc_dur = 0.0
             for c in ranked:
                 if not chosen_ids or acc_dur + c.duration_sec <= gameplay_budget:
                     chosen_ids.add(c.clip_id)
@@ -578,6 +579,7 @@ def _build_director_brief(
             "headshot_count": c.headshot_count,
             "clutch_vs": c.clutch_vs,
             "score": c.score,
+            "favorite": c.favorite,
             "tags": c.tags,
             "kill_markers": [m.model_dump() for m in c.kill_markers],
         }
@@ -623,10 +625,21 @@ def _build_director_prompt(
     min_keep_ratio = float(style_bp.get("min_keep_ratio", 0.75))
     target_min_dur = style_bp.get("target_min_duration_sec")
     target_max_dur = style_bp.get("target_max_duration_sec")
-    cand_count = len(brief.get("candidate_clips", []))
+    cand_clips = brief.get("candidate_clips", [])
+    cand_count = len(cand_clips)
+    fav_ids = [str(c["clip_id"]) for c in cand_clips if c.get("favorite")]
     min_keep_count = min(cand_count, max(1, math.ceil(cand_count * min_keep_ratio)))
     slowmo_sec = float(style_bp.get("outro_slowmo_sec", 0.0))
     slowmo_spd = float(style_bp.get("outro_slowmo_speed", 0.5))
+
+    favorite_rule = (
+        "   - **喜爱片段严禁淘汰（最高优先级硬约束）**：用户已将以下片段标记为喜爱"
+        f"（`favorite: true`）：`{', '.join(fav_ids)}`。"
+        "这些片段**必须保留（`keep: true`）且不得遗漏**；"
+        "如需控制总时长，请优先淘汰其他非喜爱片段；\n"
+        if fav_ids
+        else ""
+    )
 
     if target_min_dur is not None or target_max_dur is not None:
         lo_s = float(target_min_dur) if target_min_dur is not None else 60.0
@@ -716,6 +729,7 @@ def _build_director_prompt(
         "（以及附带的关键帧联系表图像，如有），输出完整的剪辑决策方案（DirectorPlan JSON）。\n\n"
         "编排原则与硬性约束：\n"
         f"{curation_header}"
+        f"{favorite_rule}"
         "   - **单杀段时长预算**：常规单杀片段控制在 **`2.0~3.2s`**"
         "（前摇 `0.9~1.4s`、后摇 `0.5~0.9s`；副歌/Drop 高能段收紧到 "
         "`0.6~1.0s` 前摇 + `0.4~0.7s` 后摇），不要套用千篇一律的 2.2s+1.6s 模板；\n"
@@ -911,6 +925,79 @@ def _sanitize_ai_clip(
     return merged
 
 
+def _enforce_favorite_clips(
+    sanitized_clips: list[dict[str, Any]],
+    clips_by_id: dict[str, HighlightClip],
+    baseline_by_id: dict[str, DirectedClipSpec],
+    timeline_plan: TimelinePlan,
+    style: StyleBlueprint,
+) -> int:
+    """Guarantee every user-favorited clip stays kept even if AI dropped or omitted it."""
+    fav_originals = [c for c in clips_by_id.values() if c.favorite]
+    if not fav_originals:
+        return 0
+
+    kept_items = [c for c in sanitized_clips if c.get("keep", True)]
+    kept_base_ids = {_base_clip_id(str(c["clip_id"])) for c in kept_items}
+    enforced: list[dict[str, Any]] = []
+
+    for orig in fav_originals:
+        if orig.clip_id in kept_base_ids:
+            continue
+
+        existing_dropped = next(
+            (
+                c
+                for c in sanitized_clips
+                if _base_clip_id(str(c["clip_id"])) == orig.clip_id and not c.get("keep", True)
+            ),
+            None,
+        )
+        if existing_dropped is not None:
+            prev_reason = str(existing_dropped.get("reason", "")).strip()
+            existing_dropped["keep"] = True
+            existing_dropped["reason"] = (
+                f"用户喜爱片段强制保留（原说明：{prev_reason}）"
+                if prev_reason
+                else "用户喜爱片段强制保留"
+            )
+            enforced.append(existing_dropped)
+        else:
+            base_spec = baseline_by_id.get(orig.clip_id)
+            seed: dict[str, Any] = (
+                base_spec.model_dump()
+                if base_spec is not None
+                else {"clip_id": orig.clip_id}
+            )
+            seed["keep"] = True
+            seed["transition_after"] = "hard_cut"
+            seed["transition_duration_sec"] = 0.0
+            seed["reason"] = "用户喜爱片段强制保留（AI 遗漏自动补回）"
+            added = _sanitize_ai_clip(
+                seed,
+                idx=len(sanitized_clips),
+                final_cid=orig.clip_id,
+                orig=orig,
+                base_spec=base_spec,
+                timeline_plan=timeline_plan,
+                style=style,
+            )
+            sanitized_clips.append(added)
+            enforced.append(added)
+        kept_base_ids.add(orig.clip_id)
+
+    if enforced:
+        kept_ordered = sorted(kept_items, key=lambda c: int(c.get("order_index", 0)))
+        if len(kept_ordered) >= 1:
+            new_kept = [*kept_ordered[:-1], *enforced, kept_ordered[-1]]
+        else:
+            new_kept = enforced
+        still_dropped = [c for c in sanitized_clips if not c.get("keep", True)]
+        for idx, item in enumerate([*new_kept, *still_dropped]):
+            item["order_index"] = idx
+    return len(enforced)
+
+
 def _restore_min_keep_clips(
     sanitized_clips: list[dict[str, Any]],
     clips_by_id: dict[str, HighlightClip],
@@ -1049,6 +1136,9 @@ def _reconcile_ai_plan(
     if not sanitized_clips:
         raise ValueError("AI 返回的 DirectorPlan 未包含任何有效的 candidate clip_id。")
 
+    enforced_fav_count = _enforce_favorite_clips(
+        sanitized_clips, clips_by_id, baseline_by_id, timeline_plan, style
+    )
     restored_count = _restore_min_keep_clips(sanitized_clips, clips_by_id, style)
 
     if not style.effects_enabled and style.ordering_strategy == "chronological":
@@ -1110,6 +1200,10 @@ def _reconcile_ai_plan(
         merged_card["accent_color"] = str(merged_card.get("accent_color") or base_card.accent_color)
         payload[card_key] = merged_card
     payload["clips"] = sanitized_clips
+    if enforced_fav_count > 0:
+        prev_note = str(payload.get("reasoning_summary", "")).strip()
+        fav_note = f"（已强制保留 {enforced_fav_count} 段用户喜爱片段）"
+        payload["reasoning_summary"] = f"{prev_note} {fav_note}".strip()
     if restored_count > 0:
         prev_note = str(payload.get("reasoning_summary", "")).strip()
         extra = (

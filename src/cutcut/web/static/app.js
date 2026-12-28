@@ -101,6 +101,7 @@
             map_name: tc?.source_map_name || ws.timeline?.map_name || "--",
             round_num: dc.round_num ?? tc?.round_num ?? 0,
             keep: Boolean(dc.keep),
+            favorite: Boolean(tc?.favorite),
             order_index: dc.order_index,
             trim_start_sec: dc.trim_start_sec,
             duration_sec: dc.duration_sec,
@@ -131,6 +132,7 @@
           map_name: tc.source_map_name || ws.timeline?.map_name || "--",
           round_num: tc.round_num,
           keep: false,
+          favorite: Boolean(tc.favorite),
           order_index: merged.length + idx + 1,
           trim_start_sec: tc.trim_start_sec || 0,
           duration_sec: tc.duration_sec,
@@ -164,6 +166,7 @@
         map_name: tc.source_map_name || ws.timeline?.map_name || "--",
         round_num: tc.round_num,
         keep: Boolean(tc.selected),
+        favorite: Boolean(tc.favorite),
         order_index: idx + 1,
         trim_start_sec: tc.trim_start_sec || 0,
         duration_sec: tc.duration_sec,
@@ -320,8 +323,11 @@
       $("monStatus").textContent = "已淘汰";
       $("monStatus").className = "hud-chip warn";
     } else if (isDrop) {
-      $("monStatus").textContent = "Drop 高潮压轴";
+      $("monStatus").textContent = active.favorite ? "★ 喜爱 · Drop 压轴" : "Drop 高潮压轴";
       $("monStatus").className = "hud-chip signal";
+    } else if (active.favorite) {
+      $("monStatus").textContent = "★ 喜爱必留";
+      $("monStatus").className = "hud-chip fav";
     } else {
       $("monStatus").textContent = "保留上片";
       $("monStatus").className = "hud-chip ok";
@@ -615,6 +621,7 @@
   function renderClipGallery() {
     const clips = getUnifiedClips();
     const kept = clips.filter((c) => c.keep);
+    const favorites = clips.filter((c) => c.favorite);
     const dropped = clips.filter((c) => !c.keep);
 
     const pills = $("clipFilterPills").querySelectorAll(".pill-btn");
@@ -622,6 +629,7 @@
       const f = btn.dataset.filter;
       btn.classList.toggle("active", f === state.clipFilter);
       if (f === "kept") btn.textContent = `已选上片（${kept.length}）`;
+      if (f === "favorite") btn.textContent = `★ 喜爱（${favorites.length}）`;
       if (f === "all") btn.textContent = `全部候选（${clips.length}）`;
       if (f === "dropped") btn.textContent = `已淘汰（${dropped.length}）`;
     });
@@ -629,9 +637,11 @@
     const filtered =
       state.clipFilter === "kept"
         ? kept
-        : state.clipFilter === "dropped"
-          ? dropped
-          : clips;
+        : state.clipFilter === "favorite"
+          ? favorites
+          : state.clipFilter === "dropped"
+            ? dropped
+            : clips;
 
     const grid = $("clipGallery");
     if (filtered.length === 0) {
@@ -668,14 +678,19 @@
                <span>${c.recorded ? "暂无缩略图" : "待录制原片"}</span>
              </div>`;
 
+        const flagCls = !c.keep ? "off" : c.favorite ? "fav" : "";
+        const flagText = !c.keep ? "已淘汰" : c.favorite ? "★ 喜爱必留" : "保留上片";
+
         return `
           <article
-            class="clip-card ${c.keep ? "" : "dropped"} ${isPreview ? "previewing" : ""}"
+            class="clip-card ${c.keep ? "" : "dropped"} ${c.favorite ? "favorited" : ""} ${
+              isPreview ? "previewing" : ""
+            }"
             data-clip-id="${esc(c.clip_id)}"
           >
             <div class="clip-img-wrap">
               ${thumbHtml}
-              <span class="clip-flag ${c.keep ? "" : "off"}">${c.keep ? "保留上片" : "已淘汰"}</span>
+              <span class="clip-flag ${flagCls}">${flagText}</span>
             </div>
             <div class="clip-info">
               <div class="clip-name">${esc(c.title)}</div>
@@ -683,11 +698,19 @@
               <div class="clip-note">${esc(c.reason || "等待 AI 导演分析画面与节奏。")}</div>
               <div class="clip-card-foot">
                 ${recPill}
-                <button
-                  class="clip-toggle-btn"
-                  type="button"
-                  data-toggle-id="${esc(c.clip_id)}"
-                >${c.keep ? "改为淘汰" : "恢复上片"}</button>
+                <div class="clip-card-actions">
+                  <button
+                    class="clip-fav-btn ${c.favorite ? "active" : ""}"
+                    type="button"
+                    data-fav-id="${esc(c.clip_id)}"
+                    title="标记为喜爱片段，AI 导演编排时不会淘汰该片段"
+                  >${c.favorite ? "★ 已喜爱" : "☆ 喜爱"}</button>
+                  <button
+                    class="clip-toggle-btn"
+                    type="button"
+                    data-toggle-id="${esc(c.clip_id)}"
+                  >${c.keep ? "改为淘汰" : "恢复上片"}</button>
+                </div>
               </div>
             </div>
           </article>
@@ -699,6 +722,12 @@
       card.addEventListener("click", () => selectClip(card.dataset.clipId));
       card.addEventListener("dblclick", () => toggleClipKeep(card.dataset.clipId));
     });
+    grid.querySelectorAll(".clip-fav-btn").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        toggleClipFavorite(btn.dataset.favId);
+      });
+    });
     grid.querySelectorAll(".clip-toggle-btn").forEach((btn) => {
       btn.addEventListener("click", (ev) => {
         ev.stopPropagation();
@@ -707,27 +736,9 @@
     });
   }
 
-  async function toggleClipKeep(clipId) {
+  async function saveClipState(tlSelected, tlFavorites) {
     const ws = state.workspace;
     if (!ws) return;
-
-    const tlSelected = {};
-    if (ws.plan?.clips) {
-      const target = ws.plan.clips.find((c) => c.clip_id === clipId);
-      if (target) target.keep = !target.keep;
-    } else if (ws.timeline?.clips) {
-      const target = ws.timeline.clips.find((c) => c.clip_id === clipId);
-      if (target) {
-        target.selected = !target.selected;
-        tlSelected[clipId] = target.selected;
-      }
-    }
-
-    renderClipGallery();
-    renderMonitor();
-    renderSequencer();
-    renderStep3Summary();
-
     try {
       await apiJson("/api/studio/plan/save", {
         method: "POST",
@@ -736,6 +747,7 @@
           source_timeline_paths: ws.source_timeline_paths || [],
           director_plan_path: ws.director_plan_path,
           timeline_selected: tlSelected,
+          timeline_favorites: tlFavorites,
           plan: ws.plan || null,
         }),
       });
@@ -749,6 +761,94 @@
     } catch (err) {
       showErrorBanner(`保存选片状态失败：${err.message}`);
     }
+  }
+
+  async function toggleClipFavorite(clipId) {
+    const ws = state.workspace;
+    if (!ws) return;
+
+    const baseId = clipId.replace(/__s\d+$/, "");
+    const tlClips = ws.timeline?.clips || [];
+    const tlTarget = tlClips.find((c) => c.clip_id === clipId) || tlClips.find((c) => c.clip_id === baseId);
+    if (!tlTarget) return;
+
+    const nextFav = !Boolean(tlTarget.favorite);
+    tlTarget.favorite = nextFav;
+    const tlFavorites = { [tlTarget.clip_id]: nextFav };
+    const tlSelected = {};
+
+    if (nextFav) {
+      if (!tlTarget.selected) {
+        tlTarget.selected = true;
+        tlSelected[tlTarget.clip_id] = true;
+      }
+      if (ws.plan?.clips) {
+        const planTarget = ws.plan.clips.find((c) => c.clip_id === clipId);
+        if (planTarget) {
+          planTarget.keep = true;
+        } else {
+          const matching = ws.plan.clips.filter(
+            (c) => c.clip_id.replace(/__s\d+$/, "") === tlTarget.clip_id
+          );
+          if (matching.length > 0 && !matching.some((c) => c.keep)) {
+            matching[0].keep = true;
+          }
+        }
+      }
+    }
+
+    renderClipGallery();
+    renderMonitor();
+    renderSequencer();
+    renderStep3Summary();
+    await saveClipState(tlSelected, tlFavorites);
+  }
+
+  async function toggleClipKeep(clipId) {
+    const ws = state.workspace;
+    if (!ws) return;
+
+    const baseId = clipId.replace(/__s\d+$/, "");
+    const tlClips = ws.timeline?.clips || [];
+    const tlTarget = tlClips.find((c) => c.clip_id === clipId) || tlClips.find((c) => c.clip_id === baseId);
+    const tlSelected = {};
+    const tlFavorites = {};
+
+    if (ws.plan?.clips) {
+      const target = ws.plan.clips.find((c) => c.clip_id === clipId);
+      if (target) {
+        target.keep = !target.keep;
+        if (!target.keep && tlTarget?.favorite) {
+          const anyKept = ws.plan.clips.some(
+            (c) => c.keep && c.clip_id.replace(/__s\d+$/, "") === tlTarget.clip_id
+          );
+          if (!anyKept) {
+            tlTarget.favorite = false;
+            tlFavorites[tlTarget.clip_id] = false;
+          }
+        }
+      } else if (tlTarget) {
+        tlTarget.selected = !tlTarget.selected;
+        tlSelected[tlTarget.clip_id] = tlTarget.selected;
+        if (!tlTarget.selected && tlTarget.favorite) {
+          tlTarget.favorite = false;
+          tlFavorites[tlTarget.clip_id] = false;
+        }
+      }
+    } else if (tlTarget) {
+      tlTarget.selected = !tlTarget.selected;
+      tlSelected[tlTarget.clip_id] = tlTarget.selected;
+      if (!tlTarget.selected && tlTarget.favorite) {
+        tlTarget.favorite = false;
+        tlFavorites[tlTarget.clip_id] = false;
+      }
+    }
+
+    renderClipGallery();
+    renderMonitor();
+    renderSequencer();
+    renderStep3Summary();
+    await saveClipState(tlSelected, tlFavorites);
   }
 
   /* ============================================================

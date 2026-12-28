@@ -246,6 +246,7 @@ class SaveStudioPlanRequest(BaseModel):
     source_timeline_paths: list[str] = Field(default_factory=list)
     director_plan_path: str | None = None
     timeline_selected: dict[str, bool] = Field(default_factory=dict)
+    timeline_favorites: dict[str, bool] = Field(default_factory=dict)
     plan: DirectorPlan | None = None
 
 

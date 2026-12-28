@@ -1128,6 +1128,10 @@ textarea {
   border-color: var(--ink);
 }
 
+.clip-card.favorited {
+  border-color: #D97706;
+}
+
 .clip-card.previewing {
   border-color: var(--signal);
   box-shadow: 0 0 0 2px rgba(201, 59, 19, 0.25);
@@ -1183,6 +1187,12 @@ textarea {
   background: var(--warn);
 }
 
+.clip-flag.fav,
+.hud-chip.fav {
+  background: #B45309;
+  color: #FFFFFF;
+}
+
 .clip-info {
   padding: 12px 14px;
   display: flex;
@@ -1224,6 +1234,35 @@ textarea {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.clip-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.clip-fav-btn {
+  border: 1px solid var(--seam-strong);
+  background: #FFFFFF;
+  color: var(--ink-muted);
+  border-radius: 5px;
+  padding: 4px 9px;
+  min-height: 30px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.clip-fav-btn:hover {
+  border-color: #D97706;
+  color: #B45309;
+}
+
+.clip-fav-btn.active {
+  background: #FEF3C7;
+  border-color: #D97706;
+  color: #92400E;
 }
 
 .clip-toggle-btn {
