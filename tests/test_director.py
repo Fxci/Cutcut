@@ -2046,3 +2046,353 @@ def test_analyze_audio_pcm_guard_cache_and_chunked_stft_parity(
     assert chunked_res.drop_sec == unchunked_res.drop_sec
     assert chunked_res.beats_sec == unchunked_res.beats_sec
     assert chunked_res.strong_beats_sec == unchunked_res.strong_beats_sec
+
+
+def test_producer_silent_clip_injection_all_branches_and_produce(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cutcut.composer import ffmpeg as ffmpeg_mod
+
+    src = tmp_path / "silent.mp4"
+    src.write_bytes(b"video-only")
+    out = tmp_path / "prep.mp4"
+
+    # 1. Normal 16:9 (speed == 1.0 and speed != 1.0)
+    prod_16 = DirectorProducer(RenderConfig(encoder="h264_nvenc", fps=60))
+    for speed in (1.0, 1.25):
+        cmd = prod_16.build_prepare_clip_command(
+            src,
+            out,
+            trim_start_sec=0.5,
+            duration_sec=4.0,
+            speed=speed,
+            encoder="h264_nvenc",
+            has_audio=False,
+        )
+        joined = " ".join(cmd)
+        assert "anullsrc=channel_layout=stereo:sample_rate=48000" in joined
+        assert "-map" in cmd and "1:a" in cmd
+        assert "0:a" not in joined
+
+    # 2. 9:16 blur_pad (speed == 1.0 and speed != 1.0)
+    prod_blur = DirectorProducer(
+        RenderConfig(encoder="h264_nvenc", fps=60),
+        aspect_ratio="9:16",
+        vertical_layout="blur_pad",
+    )
+    cmd_blur_1x = prod_blur.build_prepare_clip_command(
+        src,
+        out,
+        trim_start_sec=0.5,
+        duration_sec=4.0,
+        speed=1.0,
+        encoder="h264_nvenc",
+        has_audio=False,
+    )
+    assert "anullsrc=channel_layout=stereo:sample_rate=48000" in " ".join(cmd_blur_1x)
+    assert "1:a" in cmd_blur_1x
+    assert "0:a" not in " ".join(cmd_blur_1x)
+
+    cmd_blur_fast = prod_blur.build_prepare_clip_command(
+        src,
+        out,
+        trim_start_sec=0.5,
+        duration_sec=4.0,
+        speed=1.2,
+        encoder="h264_nvenc",
+        has_audio=False,
+    )
+    fc_blur_fast = cmd_blur_fast[cmd_blur_fast.index("-filter_complex") + 1]
+    assert "anullsrc=channel_layout=stereo:sample_rate=48000" in " ".join(cmd_blur_fast)
+    assert "[1:a]atempo=1.200000[aout]" in fc_blur_fast
+    assert "0:a" not in " ".join(cmd_blur_fast)
+
+    # 3. tail_slowmo in both linear 16:9 and complex 9:16 blur_pad
+    for prod in (prod_16, prod_blur):
+        cmd_slow = prod.build_prepare_clip_command(
+            src,
+            out,
+            trim_start_sec=0.5,
+            duration_sec=5.0,
+            speed=1.02,
+            encoder="h264_nvenc",
+            tail_slowmo_sec=0.8,
+            tail_slowmo_speed=0.5,
+            has_audio=False,
+        )
+        fc_slow = cmd_slow[cmd_slow.index("-filter_complex") + 1]
+        assert "anullsrc=channel_layout=stereo:sample_rate=48000" in " ".join(cmd_slow)
+        assert "[1:a]asplit=2[as1][as2]" in fc_slow
+        assert "0:a" not in " ".join(cmd_slow)
+
+    # 4. Non-dry-run produce() auto-detects silent MP4 via mocked ffprobe
+    monkeypatch.setattr(
+        ffmpeg_mod,
+        "default_ffmpeg_runner",
+        lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+    )
+
+    def _fake_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        if "-show_entries" in cmd:
+            payload = json.dumps(
+                {
+                    "streams": [
+                        {"codec_type": "video", "duration": "3.0"},
+                        {"codec_type": "audio", "duration": "3.0"},
+                    ]
+                }
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout=payload, stderr="")
+        dest = Path(cmd[-1])
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"mp4")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    plan = DirectorPlan(
+        demo_path="silent.dem",
+        intro=IntroCardSpec(enabled=False, duration_sec=0.0, fade_sec=0.0),
+        outro=OutroCardSpec(enabled=False, duration_sec=0.0, fade_sec=0.0),
+        clips=[
+            DirectedClipSpec(
+                clip_id="c1",
+                source_path=str(src),
+                order_index=0,
+                duration_sec=3.0,
+                transition_after="flash_black",
+                transition_duration_sec=0.2,
+            ),
+            DirectedClipSpec(
+                clip_id="c2",
+                source_path=str(src),
+                order_index=1,
+                duration_sec=3.0,
+                transition_after="hard_cut",
+                transition_duration_sec=0.0,
+            ),
+        ],
+    )
+    prod_run = DirectorProducer(RenderConfig(encoder="libx264", fps=60), runner=_fake_runner)
+    _, cmds = prod_run.produce(plan, tmp_path / "out.mp4", work_dir=tmp_path / "stage")
+    for prep_cmd in cmds[:2]:
+        joined = " ".join(prep_cmd)
+        assert "anullsrc=channel_layout=stereo:sample_rate=48000" in joined
+        assert "1:a" in prep_cmd
+        assert "0:a" not in joined
+
+
+@pytest.mark.skipif(
+    not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="requires FFmpeg"
+)
+def test_producer_renders_real_video_only_mp4_with_blur_pad_and_slowmo(tmp_path: Path) -> None:
+    silent_src = tmp_path / "video_only.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x90:r=60:d=3",
+            "-an",
+            "-c:v",
+            "libx264",
+            str(silent_src),
+        ],
+        check=True,
+    )
+    plan = DirectorPlan(
+        demo_path="silent_real.dem",
+        intro=IntroCardSpec(enabled=False, duration_sec=0.0, fade_sec=0.0),
+        outro=OutroCardSpec(enabled=False, duration_sec=0.0, fade_sec=0.0),
+        clips=[
+            DirectedClipSpec(
+                clip_id="s1",
+                source_path=str(silent_src),
+                order_index=0,
+                trim_start_sec=0.2,
+                duration_sec=1.2,
+                speed=1.2,
+                transition_after="flash_black",
+                transition_duration_sec=0.15,
+            ),
+            DirectedClipSpec(
+                clip_id="s2",
+                source_path=str(silent_src),
+                order_index=1,
+                trim_start_sec=0.2,
+                duration_sec=1.5,
+                speed=1.0,
+                tail_slowmo_sec=0.5,
+                tail_slowmo_speed=0.5,
+                transition_after="hard_cut",
+                transition_duration_sec=0.0,
+            ),
+        ],
+    )
+    prod = DirectorProducer(
+        RenderConfig(encoder="libx264", fps=60),
+        width=90,
+        height=160,
+        aspect_ratio="9:16",
+        vertical_layout="blur_pad",
+    )
+    out_mp4, _ = prod.produce(plan, tmp_path / "silent_merged.mp4", work_dir=tmp_path / "stage")
+    assert out_mp4.exists()
+    assert prod._video_duration(out_mp4, check_audio=True) > 2.5
+
+
+def test_producer_sanitizes_traversal_clip_ids_inside_staging(tmp_path: Path) -> None:
+    plan = DirectorPlan(
+        demo_path="evil.dem",
+        intro=IntroCardSpec(enabled=False, duration_sec=0.0, fade_sec=0.0),
+        outro=OutroCardSpec(enabled=False, duration_sec=0.0, fade_sec=0.0),
+        clips=[
+            DirectedClipSpec(
+                clip_id="../../escape",
+                source_path=str(tmp_path / "raw1.mp4"),
+                order_index=0,
+                duration_sec=3.0,
+            ),
+            DirectedClipSpec(
+                clip_id="../../..",
+                source_path=str(tmp_path / "raw2.mp4"),
+                order_index=1,
+                duration_sec=3.0,
+            ),
+        ],
+    )
+    staging = tmp_path / "director_stage"
+    prod = DirectorProducer(RenderConfig(encoder="libx264", fps=60))
+    _, cmds = prod.produce(plan, tmp_path / "out.mp4", work_dir=staging, dry_run=True)
+
+    staging_root = staging.resolve()
+    prep_outputs = [Path(cmd[-1]) for cmd in cmds[:2]]
+    assert len({p.name for p in prep_outputs}) == 2
+    for p in prep_outputs:
+        assert p.resolve().is_relative_to(staging_root)
+        assert ".." not in p.name
+
+
+def test_xfade_boundary_parity_and_beat_alignment_strong_beats_with_tail_slowmo(
+    tmp_path: Path,
+) -> None:
+    import re
+
+    from cutcut.director.producer import _clip_output_duration_sec
+
+    plan = DirectorPlan(
+        demo_path="parity.dem",
+        intro=IntroCardSpec(enabled=True, duration_sec=1.15, fade_sec=0.2),
+        outro=OutroCardSpec(enabled=True, duration_sec=1.8, fade_sec=0.2),
+        clips=[
+            DirectedClipSpec(
+                clip_id="c1",
+                source_path=str(tmp_path / "c1.mp4"),
+                order_index=0,
+                duration_sec=3.33,
+                speed=1.03,
+                transition_after="hard_cut",
+                transition_duration_sec=0.0,
+            ),
+            DirectedClipSpec(
+                clip_id="c2",
+                source_path=str(tmp_path / "c2.mp4"),
+                order_index=1,
+                duration_sec=4.17,
+                speed=0.97,
+                transition_after="whip_left",
+                transition_duration_sec=0.22,
+            ),
+            DirectedClipSpec(
+                clip_id="c3",
+                source_path=str(tmp_path / "c3.mp4"),
+                order_index=2,
+                duration_sec=4.8,
+                speed=1.0,
+                tail_slowmo_sec=0.9,
+                tail_slowmo_speed=0.5,
+                transition_after="crossfade",
+                transition_duration_sec=0.3,
+            ),
+        ],
+    )
+
+    alignments = compute_clip_beat_alignments(plan, fps=60)
+    assert len(alignments) == 3
+
+    prod = DirectorProducer(RenderConfig(encoder="libx264", fps=60))
+    segments = [
+        (tmp_path / "00_intro.mp4", plan.intro.duration_sec, "flash_black", 0.25),
+        *[
+            (
+                tmp_path / f"{c.clip_id}.mp4",
+                _clip_output_duration_sec(c, fps=60),
+                c.transition_after,
+                c.transition_duration_sec,
+            )
+            for c in plan.active_clips
+        ],
+        (tmp_path / "99_outro.mp4", plan.outro.duration_sec, "hard_cut", 0.0),
+    ]
+    merge_cmd = prod.build_transition_merge_command(segments, tmp_path / "merged.mp4", "libx264")
+    fc = merge_cmd[merge_cmd.index("-filter_complex") + 1]
+    xfade_offsets = [float(m) for m in re.findall(r"offset=([0-9]+\.[0-9]+)", fc)]
+    # 5 segments (intro + 3 clips + outro) => 4 boundaries; first 3 are the 3 clip start times
+    assert len(xfade_offsets) == 4
+    for row, offset in zip(alignments, xfade_offsets[:3], strict=True):
+        assert row.start_sec == pytest.approx(round(offset, 4), abs=1e-6)
+
+    # align_plan_to_beats: prefers strong_beats_sec within max_shift_sec AND respects tail_slowmo
+    beats = [1.0, 1.5, 2.0, 2.18, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0]
+    strong_beats = [2.0, 4.0]
+    plan_align = DirectorPlan(
+        demo_path="beats.dem",
+        bgm_path=str(tmp_path / "bgm.mp3"),
+        bgm_start_offset_sec=0.0,
+        bgm_volume=0.8,
+        intro=IntroCardSpec(enabled=False, duration_sec=0.0, fade_sec=0.0),
+        outro=OutroCardSpec(enabled=False, duration_sec=0.0, fade_sec=0.0),
+        clips=[
+            DirectedClipSpec(
+                clip_id="prefer_strong",
+                source_path=str(tmp_path / "p1.mp4"),
+                order_index=0,
+                trim_start_sec=2.0,
+                duration_sec=4.0,
+                speed=1.0,
+                # kill at 2.15s is closer to weak beat 2.18 (+0.03s) than strong beat 2.0 (-0.15s),
+                # but strong beat 2.0 is within max_shift_sec=0.25 so it must lock to 2.0.
+                kill_offsets_sec=[2.15],
+                transition_after="hard_cut",
+                transition_duration_sec=0.0,
+            ),
+            DirectedClipSpec(
+                clip_id="slowmo_guard",
+                source_path=str(tmp_path / "p2.mp4"),
+                order_index=1,
+                trim_start_sec=2.0,
+                duration_sec=5.0,
+                speed=1.0,
+                tail_slowmo_sec=1.5,
+                tail_slowmo_speed=0.5,
+                # normal_limit = 3.5s, kill at 3.30s -> cannot shift negative beyond -0.05s
+                # because kill_offset - shift must stay <= normal_limit - 0.15 = 3.35s!
+                kill_offsets_sec=[3.30],
+                transition_after="hard_cut",
+                transition_duration_sec=0.0,
+            ),
+        ],
+    )
+    # Clip 2 starts at 4.0s, kill_bgm=7.30s; strong beat at 7.50s (+0.20s -> shift -0.20s)
+    beats_ext = [*beats, 7.50]
+    strong_ext = [*strong_beats, 7.50]
+    aligned = align_plan_to_beats(
+        plan_align, beats_ext, strong_beats_sec=strong_ext, fps=60, max_shift_sec=0.25
+    )
+    assert aligned[0].target_beat_sec == 2.0
+    assert aligned[0].error_ms is not None and abs(aligned[0].error_ms) <= 2.0
+    # Second clip's negative shift is clamped by tail_slowmo normal_limit guard
+    c2 = plan_align.active_clips[1]
+    assert c2.kill_offsets_sec[-1] <= (c2.duration_sec - c2.tail_slowmo_sec - 0.15) + 1e-6
+    assert aligned[1].applied_shift_sec == pytest.approx(-0.05, abs=0.005)

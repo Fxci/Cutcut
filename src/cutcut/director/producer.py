@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -13,9 +14,16 @@ from cutcut.composer.ffmpeg import (
     FFmpegComposer,
     RunnerFn,
     VerticalLayout,
-    _default_runner,
+    audio_codec_args,
     build_framing_filter,
+    default_ffmpeg_runner,
+    probe_has_audio,
     resolve_aspect_dimensions,
+    run_ffmpeg_checked,
+    safe_staging_path,
+    sanitize_filename_token,
+    video_codec_args,
+    write_concat_list,
 )
 from cutcut.config import RenderConfig
 from cutcut.director.models import DirectedClipSpec, DirectorPlan, TransitionType
@@ -104,6 +112,45 @@ def _select_anchor_kill_offset(
     return clip.kill_offsets_sec[0]
 
 
+def _iter_xfade_boundaries(
+    timings: Sequence[tuple[float, TransitionType, float]],
+    *,
+    fps: int = 60,
+    all_hard: bool = False,
+) -> Iterator[tuple[int, int, int, TransitionType]]:
+    """Yield `(idx, start_frame, overlap_frames, prev_transition)` for each segment.
+
+    Shared by `compute_clip_beat_alignments` and `build_transition_merge_command` so
+    reported beat timings and FFmpeg xfade offsets execute identical 60fps rounding math.
+    """
+    if not timings:
+        return
+    running_dur = timings[0][0]
+    end_frame = round(running_dur * fps)
+    yield (0, 0, 0, "hard_cut")
+
+    for idx in range(1, len(timings)):
+        seg_dur = timings[idx][0]
+        prev_trans = timings[idx - 1][1]
+        prev_trans_dur = timings[idx - 1][2]
+        if all_hard:
+            start_frame = end_frame
+            overlap_frames = 0
+            running_dur += seg_dur
+            end_frame = start_frame + round(seg_dur * fps)
+        else:
+            # Keep hard_cut ultra-crisp (0.04s) while honoring stylized transitions
+            raw_dur = 0.04 if prev_trans == "hard_cut" else max(0.08, prev_trans_dur)
+            eff_dur = min(raw_dur, max(0.04, running_dur * 0.35), max(0.04, seg_dur * 0.35))
+            # Round cumulative positions, not every cut, to avoid drifting off beat.
+            running_dur -= eff_dur
+            start_frame = max(0, min(end_frame - 1, round(running_dur * fps)))
+            overlap_frames = end_frame - start_frame
+            running_dur += seg_dur
+            end_frame = start_frame + round(seg_dur * fps)
+        yield (idx, start_frame, overlap_frames, prev_trans)
+
+
 def compute_clip_beat_alignments(
     plan: DirectorPlan,
     *,
@@ -117,30 +164,13 @@ def compute_clip_beat_alignments(
         return []
 
     clips_by_id = {c.clip_id: c for c in plan.active_clips}
-    all_hard = all(trans == "hard_cut" for _, _, trans, _ in segs[:-1])
+    timings = [(dur, trans, tdur) for _, dur, trans, tdur in segs]
+    all_hard = all(trans == "hard_cut" for _, trans, _ in timings[:-1])
     shifts = shifts_by_clip or {}
 
     results: list[ClipBeatAlignment] = []
-    running_dur = segs[0][1]
-    end_frame = round(running_dur * fps)
-
-    for idx, (seg_id, seg_dur, _, _) in enumerate(segs):
-        if idx == 0:
-            start_frame = 0
-        elif all_hard:
-            start_frame = end_frame
-            running_dur += seg_dur
-            end_frame = start_frame + round(seg_dur * fps)
-        else:
-            prev_trans = segs[idx - 1][2]
-            prev_trans_dur = segs[idx - 1][3]
-            raw_dur = 0.04 if prev_trans == "hard_cut" else max(0.08, prev_trans_dur)
-            eff_dur = min(raw_dur, max(0.04, running_dur * 0.35), max(0.04, seg_dur * 0.35))
-            running_dur -= eff_dur
-            start_frame = max(0, min(end_frame - 1, round(running_dur * fps)))
-            running_dur += seg_dur
-            end_frame = start_frame + round(seg_dur * fps)
-
+    for idx, start_frame, _, _ in _iter_xfade_boundaries(timings, fps=fps, all_hard=all_hard):
+        seg_id, seg_dur, _, _ = segs[idx]
         clip = clips_by_id.get(seg_id)
         if clip is None:
             continue
@@ -373,7 +403,7 @@ class DirectorProducer:
         height: int = 1080,
         aspect_ratio: AspectTarget = "16:9",
         vertical_layout: VerticalLayout | None = None,
-        runner: RunnerFn = _default_runner,
+        runner: RunnerFn = default_ffmpeg_runner,
     ) -> None:
         self.config = render_config
         self.aspect_ratio: AspectTarget = aspect_ratio
@@ -389,49 +419,10 @@ class DirectorProducer:
         self._composer = FFmpegComposer(render_config, runner=runner)
 
     def _encode_args(self, encoder: str) -> list[str]:
-        eff_enc = "libx264" if encoder == "copy" else encoder
-        fps = self.config.fps or 60
-        if eff_enc.endswith("_nvenc"):
-            return [
-                "-c:v",
-                eff_enc,
-                "-preset",
-                self.config.nvenc_preset,
-                "-rc",
-                "vbr",
-                "-cq",
-                str(self.config.cq),
-                "-b:v",
-                "0",
-                "-pix_fmt",
-                "yuv420p",
-                "-r",
-                str(fps),
-            ]
-        return [
-            "-c:v",
-            eff_enc,
-            "-preset",
-            "medium",
-            "-crf",
-            str(self.config.crf),
-            "-pix_fmt",
-            "yuv420p",
-            "-r",
-            str(fps),
-        ]
+        return video_codec_args(self.config, encoder, allow_copy=False, default_fps=60)
 
     def _audio_args(self) -> list[str]:
-        return [
-            "-c:a",
-            self.config.audio_codec,
-            "-b:a",
-            self.config.audio_bitrate,
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-        ]
+        return audio_codec_args(self.config, allow_copy=False, include_normalize=False)
 
     def build_card_video_command(
         self,
@@ -490,6 +481,7 @@ class DirectorProducer:
         encoder: str,
         tail_slowmo_sec: float = 0.0,
         tail_slowmo_speed: float = 1.0,
+        has_audio: bool = True,
     ) -> list[str]:
         fps = self.config.fps or 60
         frame_expr, is_complex_frame = build_framing_filter(
@@ -500,6 +492,8 @@ class DirectorProducer:
             in_label="vpre",
             out_label="vframe",
         )
+        tail_slowmo = _has_tail_slowmo(duration_sec, tail_slowmo_sec, tail_slowmo_speed)
+        audio_in = "0:a" if has_audio else "1:a"
 
         cmd = [
             self.config.ffmpeg_path,
@@ -512,7 +506,29 @@ class DirectorProducer:
             cmd.extend(["-ss", f"{trim_start_sec:.3f}"])
         cmd.extend(["-i", str(source_path)])
 
-        if _has_tail_slowmo(duration_sec, tail_slowmo_sec, tail_slowmo_speed):
+        if not has_audio:
+            if tail_slowmo:
+                normal_src = duration_sec - tail_slowmo_sec
+                raw_out = normal_src / speed + tail_slowmo_sec / tail_slowmo_speed
+                out_dur = max(1, round(raw_out * fps)) / fps
+                anull_dur = round(max(duration_sec, out_dur) + 0.05, 3)
+            elif duration_sec > 0:
+                out_dur = max(1, round(duration_sec / speed * fps)) / fps
+                anull_dur = round(max(duration_sec, out_dur, out_dur * speed) + 0.05, 3)
+            else:
+                anull_dur = 1.0
+            cmd.extend(
+                [
+                    "-f",
+                    "lavfi",
+                    "-t",
+                    f"{anull_dur:.3f}",
+                    "-i",
+                    "anullsrc=channel_layout=stereo:sample_rate=48000",
+                ]
+            )
+
+        if tail_slowmo:
             normal_src = duration_sec - tail_slowmo_sec
             raw_out = normal_src / speed + tail_slowmo_sec / tail_slowmo_speed
             frames = max(1, round(raw_out * fps))
@@ -531,7 +547,7 @@ class DirectorProducer:
                 concat_v = "[vpre]"
             filter_complex = (
                 f"[0:v]split=2[vs1][vs2];"
-                f"[0:a]asplit=2[as1][as2];"
+                f"[{audio_in}]asplit=2[as1][as2];"
                 f"[vs1]trim=start=0:end={normal_src:.6f},{v1_pts}[v1];"
                 f"[as1]atrim=start=0:end={normal_src:.6f},asetpts=PTS-STARTPTS{a1_tempo}[a1];"
                 f"[vs2]trim=start={normal_src:.6f}:end={duration_sec:.6f},"
@@ -568,9 +584,9 @@ class DirectorProducer:
                 fc_parts.append(frame_expr.replace("[vpre]", "[0:v]", 1))
             fc_parts.append(f"[vframe]fps={fps},format=yuv420p[vout]")
 
-            audio_map = "0:a"
+            audio_map = audio_in
             if abs(speed - 1.0) > 1e-4:
-                fc_parts.append(f"[0:a]{_atempo_chain(speed)}[aout]")
+                fc_parts.append(f"[{audio_in}]{_atempo_chain(speed)}[aout]")
                 audio_map = "[aout]"
 
             if duration_sec > 0:
@@ -609,6 +625,8 @@ class DirectorProducer:
         cmd.extend(["-vf", ",".join(vf_parts)])
         if af_parts:
             cmd.extend(["-af", ",".join(af_parts)])
+        if not has_audio:
+            cmd.extend(["-map", "0:v", "-map", "1:a"])
         cmd.extend(self._encode_args(encoder))
         cmd.extend(self._audio_args())
         cmd.extend(["-movflags", "+faststart", str(output_mp4)])
@@ -642,22 +660,15 @@ class DirectorProducer:
             )
         v_prev = "0:v"
         a_prev = "audio0"
-        running_dur = segments[0][1]
-        end_frame = round(running_dur * fps)
+        timings = [(dur, trans, tdur) for _, dur, trans, tdur in segments]
 
-        for idx in range(1, len(segments)):
-            _, next_dur, _, _ = segments[idx]
-            prev_trans = segments[idx - 1][2]
-            prev_trans_dur = segments[idx - 1][3]
-
-            # Keep hard_cut ultra-crisp (0.04s) while honoring stylized transitions
-            raw_dur = 0.04 if prev_trans == "hard_cut" else max(0.08, prev_trans_dur)
-            eff_dur = min(raw_dur, max(0.04, running_dur * 0.35), max(0.04, next_dur * 0.35))
-            # Round cumulative positions, not every cut, to avoid drifting off beat.
-            running_dur -= eff_dur
-            start_frame = max(0, min(end_frame - 1, round(running_dur * fps)))
+        for idx, start_frame, overlap_frames, prev_trans in _iter_xfade_boundaries(
+            timings, fps=fps, all_hard=False
+        ):
+            if idx == 0:
+                continue
             offset = start_frame / fps
-            overlap = (end_frame - start_frame) / fps
+            overlap = overlap_frames / fps
             xfade_name = _XFADE_MAP.get(prev_trans, "fade")
 
             v_out = f"v{idx}"
@@ -671,8 +682,6 @@ class DirectorProducer:
             )
             v_prev = v_out
             a_prev = a_out
-            running_dur += next_dur
-            end_frame = start_frame + round(next_dur * fps)
 
         cmd.extend(
             [
@@ -770,13 +779,7 @@ class DirectorProducer:
         return cmd
 
     def _run_checked(self, cmd: list[str]) -> None:
-        proc = self._runner(cmd)
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"FFmpeg produce command failed (exit {proc.returncode}):\n"
-                f"CMD: {' '.join(cmd)}\n"
-                f"STDERR: {(proc.stderr or '').strip()}"
-            )
+        run_ffmpeg_checked(cmd, runner=self._runner, label="FFmpeg produce command")
 
     def _video_duration(self, path: Path, *, check_audio: bool = False) -> float:
         """Use the actual video stream, not the longest stream in the container."""
@@ -864,7 +867,13 @@ class DirectorProducer:
             src = Path(clip.source_path)
             if not dry_run and not src.exists():
                 raise FileNotFoundError(f"未找到片段原片: {src}")
-            prep_mp4 = staging / f"{idx:02d}_{clip.clip_id}.mp4"
+            safe_id = sanitize_filename_token(clip.clip_id)
+            prep_mp4 = safe_staging_path(staging, f"{idx:02d}_{safe_id}.mp4")
+            has_audio = (
+                True
+                if dry_run
+                else probe_has_audio(src, ffprobe_bin=self.config.ffprobe_path)
+            )
             cmd = self.build_prepare_clip_command(
                 src,
                 prep_mp4,
@@ -874,6 +883,7 @@ class DirectorProducer:
                 encoder=encoder,
                 tail_slowmo_sec=clip.tail_slowmo_sec,
                 tail_slowmo_speed=clip.tail_slowmo_speed,
+                has_audio=has_audio,
             )
             commands.append(cmd)
             if not dry_run:
@@ -918,12 +928,10 @@ class DirectorProducer:
             if not dry_run:
                 shutil.copy2(segments[0][0], merged_target)
         elif all_hard:
-            concat_file = staging / "director_concat.txt"
-            lines = [
-                "file '" + seg_path.resolve().as_posix().replace("'", "'\\''") + "'"
-                for seg_path, _, _, _ in segments
-            ]
-            concat_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            concat_file = write_concat_list(
+                staging / "director_concat.txt",
+                [seg_path for seg_path, _, _, _ in segments],
+            )
             merge_cmd = self._composer.build_concat_command(concat_file, merged_target)
             commands.append(merge_cmd)
             if not dry_run:

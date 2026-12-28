@@ -62,7 +62,9 @@ def test_aspect_helpers_and_framing_filters() -> None:
         width=1080, height=1920, aspect_ratio="9:16", vertical_layout="blur_pad"
     )
     assert complex_blur
-    assert "gblur=sigma=24" in expr_blur
+    assert "scale=270:480:force_original_aspect_ratio=increase" in expr_blur
+    assert "gblur=sigma=6" in expr_blur
+    assert "scale=1080:1920:flags=fast_bilinear" in expr_blur
     assert "overlay=(W-w)/2:(H-h)/2" in expr_blur
 
 
@@ -95,8 +97,26 @@ def test_vertical_title_card_and_producer_9x16_commands(tmp_path: Path) -> None:
     )
     assert "-filter_complex" in cmd_normal
     fc = cmd_normal[cmd_normal.index("-filter_complex") + 1]
-    assert "gblur=sigma=24" in fc
-    assert "scale=1080:1920:force_original_aspect_ratio=increase" in fc
+    assert "gblur=sigma=6" in fc
+    assert "scale=270:480:force_original_aspect_ratio=increase" in fc
+    assert "scale=1080:1920:flags=fast_bilinear" in fc
+
+    cmd_fast_blur = prod_blur.build_prepare_clip_command(
+        tmp_path / "in.mp4",
+        tmp_path / "out_fast_blur.mp4",
+        trim_start_sec=0.5,
+        duration_sec=4.0,
+        speed=1.2,
+        encoder="h264_nvenc",
+    )
+    fc_fast_blur = cmd_fast_blur[cmd_fast_blur.index("-filter_complex") + 1]
+    assert "[0:v]settb=AVTB,setpts=(PTS-STARTPTS)/1.2[vpre]" in fc_fast_blur
+    assert "[vpre]split=2[_bg][_fg]" in fc_fast_blur
+    assert "scale=270:480:force_original_aspect_ratio=increase" in fc_fast_blur
+    assert "gblur=sigma=6" in fc_fast_blur
+    assert "scale=1080:1920:flags=fast_bilinear" in fc_fast_blur
+    assert "[0:a]atempo=1.200000[aout]" in fc_fast_blur
+    assert "-map" in cmd_fast_blur and "[aout]" in cmd_fast_blur
 
     cmd_slow = prod_blur.build_prepare_clip_command(
         tmp_path / "in.mp4",
@@ -110,7 +130,8 @@ def test_vertical_title_card_and_producer_9x16_commands(tmp_path: Path) -> None:
     )
     fc_slow = cmd_slow[cmd_slow.index("-filter_complex") + 1]
     assert "concat=n=2:v=1:a=1[vpre][acat]" in fc_slow
-    assert "gblur=sigma=24" in fc_slow
+    assert "gblur=sigma=6" in fc_slow
+    assert "flags=fast_bilinear" in fc_slow
 
     # Crop 9:16 uses linear -vf crop
     prod_crop = DirectorProducer(
@@ -145,7 +166,12 @@ def test_vertical_title_card_and_producer_9x16_commands(tmp_path: Path) -> None:
         aspect_ratio="9:16",
         vertical_layout="blur_pad",
     )
-    assert any("-filter_complex" in c and "gblur=sigma=24" in " ".join(c) for c in cmds)
+    assert any(
+        "-filter_complex" in c
+        and "gblur=sigma=6" in " ".join(c)
+        and "flags=fast_bilinear" in " ".join(c)
+        for c in cmds
+    )
 
 
 def test_cli_produce_and_render_dual_aspect_dry_run(tmp_path: Path) -> None:
@@ -205,7 +231,8 @@ def test_cli_produce_and_render_dual_aspect_dry_run(tmp_path: Path) -> None:
         ],
     )
     assert res_prod.exit_code == 0, res_prod.stdout
-    assert "gblur=sigma=24" in res_prod.stdout
+    assert "gblur=sigma=6" in res_prod.stdout
+    assert "flags=fast_bilinear" in res_prod.stdout
     assert "_fragmovie_9x16.mp4" in res_prod.stdout
 
 
